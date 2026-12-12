@@ -264,6 +264,47 @@ fn canonical_parent_preserves_a_dynamic_filename() {
 }
 
 #[test]
+fn strict_selection_keeps_the_fixture_prefix_of_a_canonicalized_pattern() {
+    let r = repo();
+    // Strict mode would otherwise select every caller of the fixture loader.
+    r.write(
+        LOADER,
+        "pub fn load(_: &std::path::Path) -> String { String::new() }",
+    );
+    r.write(
+        RENDER,
+        r#"fn render(case: &str) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures").join(case).canonicalize().unwrap();
+    std::fs::read(dir.join("data.json")).unwrap();
+}
+#[test] fn example() { render("one"); }"#,
+    );
+    let input = "crates/report/fixtures/one/data.json";
+    r.write(input, "before");
+    r.run(&["graph", "build"], &[]);
+    r.write(input, "after");
+    let selected = |file: &str| {
+        r.write("changes.txt", &format!("M\t{file}\n"));
+        r.run(
+            &[
+                "affected",
+                "--strict",
+                "--tests",
+                "cargo-test",
+                "--changed-from",
+                "changes.txt",
+            ],
+            &[],
+        )
+        .lines()
+        .any(|path| path == RENDER)
+    };
+    assert!(selected(input));
+    assert!(!selected("docs/notes.md"));
+}
+
+#[test]
 fn canonical_pattern_parent_selects_edits_to_the_actual_input() {
     let r = repo();
     r.write(
