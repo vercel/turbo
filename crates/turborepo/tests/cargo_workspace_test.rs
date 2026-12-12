@@ -2419,6 +2419,57 @@ fn workspace_test_command(dir: &Path) -> String {
     task["command"].as_str().expect("a command").to_owned()
 }
 
+#[cfg(windows)]
+#[test]
+fn test_inferred_workspace_test_keeps_root_listing_changes() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    fs::write(
+        dir.join("crates/app/src/main.rs"),
+        r#"fn main() {}
+#[test] fn root() { std::fs::read_dir("../..").unwrap(); }"#,
+    )
+    .unwrap();
+    commit_changes(dir);
+    fs::write(dir.join("new-fixture.txt"), "added").unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked --exclude lib-a"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn test_inferred_workspace_test_falls_back_for_fixture_junctions() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates").join("app");
+    let actual = app.join("fixtures").join("actual");
+    fs::create_dir_all(&actual).unwrap();
+    fs::write(actual.join("data.txt"), "before").unwrap();
+    fs::write(
+        app.join("src/main.rs"),
+        r#"fn main() {}
+#[test] fn fixture() { std::fs::read_to_string("fixtures/alias/data.txt").unwrap(); }"#,
+    )
+    .unwrap();
+    fs::write(app.join(".gitignore"), "/fixtures/alias/\n").unwrap();
+    commit_changes(dir);
+    // Warm the graph while the alias is missing. The junction itself is
+    // ignored by Git, so the only change is to the file behind it.
+    fs::write(actual.join("data.txt"), "after").unwrap();
+    assert_eq!(workspace_test_command(dir), "<OPT OUT>");
+    create_directory_link(&actual, &app.join("fixtures").join("alias"));
+    for _ in 0..2 {
+        assert_eq!(
+            workspace_test_command(dir),
+            "cargo test --workspace --locked"
+        );
+    }
+}
+
 #[test]
 fn test_inferred_workspace_test_tracks_runtime_fixture_reads() {
     let tempdir = cargo_tempdir();

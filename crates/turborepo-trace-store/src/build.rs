@@ -191,6 +191,8 @@ pub fn options_digest_for(opts: &GraphOptions, tracer: &Tracer, build_id: &str) 
         h.update(s.as_bytes());
     };
     put("turbotrace-graph");
+    #[cfg(windows)]
+    put("confined-listings-2");
     put(env!("CARGO_PKG_VERSION"));
     put(build_id);
     put(&shard::FORMAT_VERSION.to_string());
@@ -2920,6 +2922,17 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
         lock_hashes,
         entries_out,
     );
+    // Never publish a graph that treated a Windows junction or symlink as
+    // a missing input. Selection falls back to the full workspace on error.
+    #[cfg(windows)]
+    if let Some(dir) = cx.fs().incomplete_listing() {
+        return Err(Error::io(
+            dir,
+            std::io::Error::other(
+                "incomplete Windows directory listing (reparse point or unreadable metadata)",
+            ),
+        ));
+    }
     flush_shards(&cx)?;
     mark("build: flush shards");
     manifest.files = crate::manifest::write_files(&store, &files);

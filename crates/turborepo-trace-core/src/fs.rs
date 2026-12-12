@@ -273,6 +273,8 @@ pub struct DirCache {
     record: bool,
     /// The tree the cache's users are confined to ([`DirCache::confine`]).
     confine: OnceLock<Confine>,
+    #[cfg(windows)]
+    incomplete_listing: OnceLock<PathBuf>,
     /// A directory the cache does not show ([`DirCache::hide`]).
     hidden: OnceLock<PathBuf>,
     /// A base and a name: the directories of that name below the base are not
@@ -632,6 +634,13 @@ impl DirCache {
         });
     }
 
+    /// A Windows listing that could not safely represent all its entries.
+    /// Its consumers must not use the graph to exclude tests.
+    #[cfg(windows)]
+    pub fn incomplete_listing(&self) -> Option<&Path> {
+        self.incomplete_listing.get().map(PathBuf::as_path)
+    }
+
     /// A confined Windows trace may only query the local checkout. In
     /// particular, do not ask the OS to resolve a network or device prefix
     /// to decide whether it belongs to the checkout.
@@ -865,7 +874,11 @@ impl DirCache {
                     use std::os::windows::fs::MetadataExt;
                     // Do not follow reparse points, including directory junctions.
                     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-                    if e.metadata().ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    if !e
+                        .metadata()
+                        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+                    {
+                        let _ = self.incomplete_listing.set(dir.to_owned());
                         return None;
                     }
                 }
@@ -932,6 +945,15 @@ impl DirCache {
 
     fn stat_or_link(&self, path: &Path) -> Result<Stat, bool> {
         let path = normalize_if_needed(path);
+        // The confined root is already canonical. Its parent is outside the
+        // checkout and must never be listed to establish the root's type.
+        #[cfg(windows)]
+        if self.base() == Some(path.as_ref()) && self.permits_lookup(&path) {
+            return Ok(Stat {
+                kind: FileKind::Dir,
+                is_symlink: false,
+            });
+        }
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             // The root directory (or an empty path).
             return if path.as_os_str() == "/" {
@@ -1612,6 +1634,7 @@ mod tests {
         assert!(cache.stat(&outside).is_none());
         assert!(cache.list(tmp.path()).is_none());
         assert!(cache.link_info(&outside).is_none());
+        assert!(cache.is_dir(&base));
         assert_eq!(cache.stats().dirs_read, 0);
         assert_eq!(cache.stats().links_resolved, 0);
         fs::write(base.join("inside.rs"), "").unwrap();
