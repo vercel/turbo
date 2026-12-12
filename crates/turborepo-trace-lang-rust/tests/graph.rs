@@ -71,6 +71,51 @@ fn observations(rels: &[&str]) -> Vec<FileObs> {
 }
 
 #[test]
+fn confined_module_and_embed_lookups_stay_in_the_checkout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().canonicalize().unwrap();
+    let root = parent.join("checkout");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(parent.join("outside.rs"), "").unwrap();
+    std::fs::write(parent.join("outside.txt"), "").unwrap();
+    std::fs::write(root.join("inside.rs"), "").unwrap();
+    let path = root.join("lib.rs");
+    std::fs::write(
+        &path,
+        r#"
+        #[path = "inside.rs"] mod inside;
+        #[path = "../outside.rs"] mod outside;
+        const DATA: &str = include_str!("../outside.txt");
+    "#,
+    )
+    .unwrap();
+    let tracer = Tracer::builder()
+        .base(&root)
+        .cwd(&root)
+        .confined(true)
+        .record(true)
+        .language(RustLanguage::new())
+        .build()
+        .unwrap();
+    let files = tracer.analyze(vec![AnalyzeInput { path, cached: None }]);
+    let targets: Vec<_> = files[0]
+        .edges
+        .iter()
+        .flat_map(|edge| &edge.succ)
+        .map(|id| tracer.path_of(*id).to_path_buf())
+        .collect();
+    assert!(targets.contains(&root.join("inside.rs")), "{targets:?}");
+    for name in ["outside.rs", "outside.txt"] {
+        let outside = parent.join(name);
+        assert!(!targets.contains(&outside));
+        for group in &files[0].groups {
+            assert!(!group.observations.missing.contains(&outside));
+            assert!(!group.observations.reads.contains(&outside));
+        }
+    }
+}
+
+#[test]
 fn probes_and_config_reads_are_recorded_per_file() {
     let root = basic();
     // Two files of the same package: the second hits the memoized package lookup,
