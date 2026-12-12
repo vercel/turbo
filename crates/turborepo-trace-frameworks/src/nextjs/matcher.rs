@@ -543,19 +543,20 @@ impl<'a> Matcher<'a> {
         }
         let mut w = Work::default();
         self.resolve(pat.clone(), soft, 0, &mut w, &mut m);
-        m.candidates = if w.exhausted {
-            // The walk stopped before it reached every path the rules lead to, so
-            // the candidates it collected may be missing routes. Every route of
-            // the app is a candidate instead: a consumer that acts on them then
-            // selects too much, never too little.
+        if w.exhausted {
+            // The walk stopped before it followed every rule, so neither the
+            // routes nor the candidates it collected are complete. Every route of
+            // the app is both instead: a caller that acts on them then selects too
+            // much, never too little, whichever of the two it reads.
             m.ambiguities.push(Ambiguity::RuleBudget);
-            self.table.routes.iter().map(|r| r.id.clone()).collect()
+            m.routes = self.table.routes.iter().map(|r| r.id.clone()).collect();
+            m.candidates = m.routes.clone();
         } else {
-            w.candidates
-        };
+            m.candidates = w.candidates;
+            m.candidates.extend(m.routes.clone());
+        }
         m.routes.sort();
         m.routes.dedup();
-        m.candidates.extend(m.routes.clone());
         m.candidates.sort();
         m.candidates.dedup();
         if m.outcome == Outcome::NotFound && !m.routes.is_empty() {
@@ -996,6 +997,13 @@ mod tests {
         }
     }
 
+    fn handler(id: &str, segs: Vec<Seg>) -> Route {
+        Route {
+            kind: RouteKind::Handler,
+            ..page(id, segs)
+        }
+    }
+
     fn matched(config: &NextConfig, table: &RouteTable, url: &str) -> UrlMatch {
         let mfe = Microfrontends::default();
         let middleware = Middleware::default();
@@ -1077,6 +1085,48 @@ mod tests {
         let m = matched(&config, &table, "/a");
         assert_eq!(m.routes, ["page:app/a/page.tsx"]);
         assert_eq!(m.candidates, ["page:app/a/page.tsx", "page:app/b/page.tsx"]);
+    }
+
+    /// Undecided branches can spend the work budget before the match's own walk
+    /// reaches a handler an unconditional rule points at. Both answers are then
+    /// every route, so no caller, whatever policy it reads, can miss a change
+    /// to that handler.
+    #[test]
+    fn an_exhausted_budget_answers_with_every_route() {
+        let mut table = page_table();
+        table.routes.push(handler(
+            "route:app/api/b/route.ts",
+            vec![Seg::Static("api".into()), Seg::Static("b".into())],
+        ));
+        let mut plain = rule("/a", "/api/b", "unused");
+        plain.has = Vec::new();
+        let mut redirects: Vec<Rule> = (0..1200)
+            .map(|i| rule("/a", &format!("/m{i}"), &format!("c{i}")))
+            .collect();
+        redirects.push(plain);
+        let config = NextConfig {
+            rules_complete: true,
+            redirects,
+            ..NextConfig::default()
+        };
+        let m = matched(&config, &table, "/a");
+        assert!(
+            m.ambiguities.contains(&Ambiguity::RuleBudget),
+            "{:?}",
+            m.ambiguities
+        );
+        // The undecided branches spend the budget before the handler is resolved.
+        // Both answers must then be every route, whatever policy a caller reads:
+        // the handler included, so a caller cannot miss a change to it.
+        assert!(
+            m.routes.contains(&"route:app/api/b/route.ts".to_string()),
+            "routes: {:?}",
+            m.routes
+        );
+        assert_eq!(
+            m.candidates,
+            ["page:app/a/page.tsx", "route:app/api/b/route.ts"]
+        );
     }
 
     /// Rules that each add a segment branch at every level. The walk stops at
