@@ -2486,6 +2486,24 @@ fn wild_from(reason: &str, src: Source) -> Vec<Tpl> {
     vec![vec![Piece::wild_from(reason, src)]]
 }
 
+/// The unknown that stands in for the all-unknown value `v` of `reason`: an
+/// unknown that may hold `/` keeps spanning segments. A wrapper such as a
+/// template interpolation or `String(x)` does not narrow the value it wraps.
+fn unknown_of(reason: &str, v: &[Tpl], src: Source) -> Vec<Tpl> {
+    if v.iter()
+        .flatten()
+        .any(|p| matches!(p, Piece::Wild { multi: true, .. }))
+    {
+        vec![vec![Piece::Wild {
+            multi: true,
+            reason: reason.to_string(),
+            src,
+        }]]
+    } else {
+        wild_from(reason, src)
+    }
+}
+
 /// The unknown value that stands in for a value past [`MAX_LIT_BYTES`]. An
 /// unknown of unbounded length may hold `/` anywhere, so it spans segments.
 fn too_large(src: Source) -> Tpl {
@@ -3213,23 +3231,11 @@ impl<'a, 'r> Eval<'a, 'r> {
                 {
                     let sub = self.ev(f, s, k, depth + 1);
                     let sub = if sub.is_empty() || all_unknown(&sub) {
-                        let src = source_of(&sub).max(self.src(f, s, k));
-                        let reason = f.range_text(s, k);
-                        // An unknown that may hold `/` keeps spanning segments:
-                        // interpolating it into a template does not narrow it.
-                        if sub
-                            .iter()
-                            .flatten()
-                            .any(|p| matches!(p, Piece::Wild { multi: true, .. }))
-                        {
-                            vec![vec![Piece::Wild {
-                                multi: true,
-                                reason,
-                                src,
-                            }]]
-                        } else {
-                            wild_from(&reason, src)
-                        }
+                        unknown_of(
+                            &f.range_text(s, k),
+                            &sub,
+                            source_of(&sub).max(self.src(f, s, k)),
+                        )
                     } else {
                         sub
                     };
@@ -4089,7 +4095,7 @@ impl<'a, 'r> Eval<'a, 'r> {
                 let (x, y) = first_arg(&Some(*args))?;
                 let v = self.ev(f, x, y, depth + 1);
                 return Some(if all_unknown(&v) {
-                    wild_from(root, source_of(&v).max(self.src(f, x, y)))
+                    unknown_of(root, &v, source_of(&v).max(self.src(f, x, y)))
                 } else {
                     v
                 });
@@ -4552,6 +4558,22 @@ mod tests {
     /// 13 literal doublings would be 8192 bytes if the literal were grown. The
     /// chain is short enough that evaluation reaches `a0` instead of stopping
     /// at a depth limit, so the assertion is about the size guard.
+    #[test]
+    fn a_string_wrapper_keeps_an_oversized_value_spanning_segments() {
+        let code = format!(
+            "const s = 'one/two?q=' + '{}';\nconst b = s.replace('q=', \
+             'token=');\nsink(`/api/${{String(b)}}`)",
+            "x".repeat(5_000)
+        );
+        let v = eval_call(&code, "sink");
+        assert!(
+            v.iter()
+                .flatten()
+                .any(|p| matches!(p, Piece::Wild { multi: true, .. })),
+            "{v:?}"
+        );
+    }
+
     #[test]
     fn chained_concatenations_stay_small() {
         let mut code = String::from("const a0 = 'x';\n");
