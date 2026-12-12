@@ -222,7 +222,8 @@ enum Anchor {
     CrateRoot,
     /// Byte length of the prefix resolved by `canonicalize`. Later joins
     /// remain lexical until another call to `canonicalize`.
-    CanonicalCrateRoot(usize),
+    /// `None` means the prefix itself contains an unknown component.
+    CanonicalCrateRoot(Option<usize>),
     /// `env!("OUT_DIR")`.
     OutDir,
 }
@@ -272,9 +273,17 @@ impl Ev {
         }
     }
 
-    fn canonical_parent(mut self, end: usize) -> Self {
+    fn canonical_parent(mut self, end: Option<usize>) -> Self {
+        let Some(end) = end else {
+            return Self::unknown("parent of a computed canonical path");
+        };
         let Value::Str(path) = &mut self.val else {
-            return Self::unknown("parent of a computed path");
+            // A wildcard introduced after a known canonical prefix can still
+            // have a literal final component, as in `join(format!("{case}/leaf"))`.
+            return match path::dirname(self.val, true) {
+                Some(val) => Self { val, ..self },
+                None => Self::unknown("parent of a computed path"),
+            };
         };
         let Some(suffix) = path.get(end..) else {
             return Self::unknown("unknown canonical prefix");
@@ -288,7 +297,7 @@ impl Ev {
                 path.push('/');
             }
             path.push_str("..");
-            self.anchor = Anchor::CanonicalCrateRoot(path.len());
+            self.anchor = Anchor::CanonicalCrateRoot(Some(path.len()));
         }
         self
     }
@@ -1542,12 +1551,9 @@ impl<'a> Rec<'a> {
                             Anchor::CrateRoot | Anchor::CanonicalCrateRoot(_)
                         ) =>
                 {
-                    match ev.val.as_str() {
-                        Some(s) => Ev {
-                            anchor: Anchor::CanonicalCrateRoot(s.len()),
-                            ..ev
-                        },
-                        None => Ev::unknown(self.text(start, *i)),
+                    Ev {
+                        anchor: Anchor::CanonicalCrateRoot(ev.val.as_str().map(str::len)),
+                        ..ev
                     }
                 }
                 ("parent", None) if let Anchor::CanonicalCrateRoot(end) = ev.anchor => {

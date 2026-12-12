@@ -297,6 +297,25 @@ fn canonicalizing_a_fixture_directory_does_not_glob_its_siblings() {
 }
 
 #[test]
+fn canonical_paths_keep_known_directories_around_dynamic_components() {
+    assert_eq!(
+        refs(
+            r#"fn f(case: &str) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(case).canonicalize().unwrap();
+    std::fs::read(dir.join("data.json"));
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").canonicalize().unwrap()
+        .join(format!("{case}/leaf")).parent().unwrap().join("data.json"));
+}"#
+        ),
+        [
+            "asset crate_root fixtures/* [] runtime",
+            "fs_read crate_root fixtures/*/data.json [] runtime",
+            "fs_read crate_root fixtures/*/data.json [] runtime",
+        ]
+    );
+}
+
+#[test]
 fn runtime_reads() {
     let src = r#"
 use std::fs::read_to_string as rts;
