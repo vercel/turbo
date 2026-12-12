@@ -9,7 +9,7 @@ use miette::{NamedSource, SourceSpan};
 use oxc_ast::ast::{Comment, Statement};
 use oxc_span::Span;
 use tracing::debug;
-use turbo_trace::{ImportType, Tracer};
+use turbo_trace::{ImportKind, Tracer};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, PathRelation, RelativeUnixPath};
 use turborepo_errors::Spanned;
 use turborepo_repository::{
@@ -307,7 +307,7 @@ pub(crate) fn check_import(
     package_name: &PackageName,
     package_root: &AbsoluteSystemPath,
     import: &str,
-    import_type: &ImportType,
+    import_kind: ImportKind,
     span: &Span,
     statement_span: &Span,
     file_path: &AbsoluteSystemPath,
@@ -379,7 +379,7 @@ pub(crate) fn check_import(
         if BoundariesChecker::is_potential_package_name(import) {
             check_package_import(
                 import,
-                *import_type,
+                import_kind,
                 span,
                 file_path,
                 file_content,
@@ -494,7 +494,7 @@ pub(crate) fn get_package_name(import: &str) -> &str {
 
 pub(crate) fn check_package_import(
     import: &str,
-    import_type: ImportType,
+    import_kind: ImportKind,
     span: SourceSpan,
     file_path: &AbsoluteSystemPath,
     file_content: &Arc<str>,
@@ -503,7 +503,7 @@ pub(crate) fn check_package_import(
 ) -> Option<BoundariesDiagnostic> {
     let package_name = get_package_name(import);
 
-    if package_name.starts_with("@types/") && matches!(import_type, ImportType::Value) {
+    if package_name.starts_with("@types/") && import_kind.is_value() {
         return Some(BoundariesDiagnostic::NotTypeOnlyImport {
             path: file_path.to_owned(),
             import: import.to_string(),
@@ -529,15 +529,14 @@ pub(crate) fn check_package_import(
         let is_types_dependency = dependency_locations.is_dependency(&types_package_node);
 
         if is_types_dependency {
-            return match import_type {
-                ImportType::Type => None,
-                ImportType::Value => Some(BoundariesDiagnostic::NotTypeOnlyImport {
+            return import_kind
+                .is_value()
+                .then(|| BoundariesDiagnostic::NotTypeOnlyImport {
                     path: file_path.to_owned(),
                     import: import.to_string(),
                     span,
                     text: NamedSource::new(file_path.as_str(), file_content.clone()),
-                }),
-            };
+                });
         }
 
         if dependency_locations.ambient_modules.matches(import)
@@ -779,7 +778,7 @@ mod test {
         let span = SourceSpan::new(0.into(), file_content.len());
         let result = check_package_import(
             "bun",
-            ImportType::Value,
+            ImportKind::StaticValue,
             span,
             &file_path,
             &file_content,
@@ -829,7 +828,7 @@ mod test {
         let span = SourceSpan::new(0.into(), file_content.len());
         let result = check_package_import(
             "vscode",
-            ImportType::Value,
+            ImportKind::StaticValue,
             span,
             &file_path,
             &file_content,
@@ -881,20 +880,31 @@ mod test {
         };
 
         let span = SourceSpan::new(0.into(), file_content.len());
-        let result = check_package_import(
-            import,
-            ImportType::Value,
-            span,
-            &file_path,
-            &file_content,
-            dependency_locations,
-            &resolver,
-        );
+        for (import_kind, expect_diagnostic) in [
+            (ImportKind::StaticValue, true),
+            (ImportKind::DynamicValue, true),
+            (ImportKind::Require, true),
+            (ImportKind::TypeOnly, false),
+        ] {
+            let result = check_package_import(
+                import,
+                import_kind,
+                span,
+                &file_path,
+                &file_content,
+                dependency_locations,
+                &resolver,
+            );
 
-        assert!(matches!(
-            result,
-            Some(BoundariesDiagnostic::NotTypeOnlyImport { .. })
-        ));
+            if expect_diagnostic {
+                assert!(
+                    matches!(result, Some(BoundariesDiagnostic::NotTypeOnlyImport { .. })),
+                    "{import} as {import_kind:?}"
+                );
+            } else {
+                assert!(result.is_none(), "{import} as {import_kind:?}");
+            }
+        }
     }
 
     fn write_alias_fixture(root: &AbsoluteSystemPath, tsconfig: &str) {
@@ -1537,7 +1547,7 @@ mod test {
         for import in ["undeclared-a", "undeclared-b"] {
             if let Some(diag) = check_package_import(
                 import,
-                ImportType::Value,
+                ImportKind::StaticValue,
                 SourceSpan::new(0.into(), 0),
                 &file_path,
                 &file_content,
