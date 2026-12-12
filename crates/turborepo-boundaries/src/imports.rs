@@ -134,6 +134,7 @@ impl AmbientModules {
             matches!(
                 statement,
                 Statement::ImportDeclaration(_)
+                    | Statement::TSImportEqualsDeclaration(_)
                     | Statement::ExportAllDeclaration(_)
                     | Statement::ExportDefaultDeclaration(_)
                     | Statement::ExportNamedDeclaration(_)
@@ -694,6 +695,16 @@ mod test {
         modules.collect_from(&format!("declare module {pattern:?};"));
         assert_eq!(modules.matches(import), expected);
         assert!(!modules.matching_limit_exceeded());
+    }
+
+    #[test]
+    fn import_equals_declaration_makes_a_declaration_file_a_module() {
+        let mut modules = AmbientModules::default();
+        modules.collect_from(
+            "import fs = require('node:fs');\ndeclare module 'react' { interface Attributes { \
+             custom?: string } }",
+        );
+        assert!(!modules.matches("react"));
     }
 
     #[test]
