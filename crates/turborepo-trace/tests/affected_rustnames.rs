@@ -264,6 +264,52 @@ fn canonical_parent_preserves_a_dynamic_filename() {
 }
 
 #[test]
+fn canonical_pattern_parent_selects_edits_to_the_actual_input() {
+    let r = repo();
+    r.write(
+        LOADER,
+        "pub fn load(_: &std::path::Path) -> String { String::new() }",
+    );
+    r.write(
+        RENDER,
+        r#"fn render(case: &str) {
+    std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures").canonicalize().unwrap()
+        .join(format!("{case}/leaf/")).parent().unwrap().join("input.txt")).unwrap();
+}
+#[test] fn example() { render("render"); }"#,
+    );
+    r.write("fixtures/render/input.txt", "before");
+    r.run(&["graph", "build"], &[]);
+    r.write("fixtures/render/input.txt", "after");
+    r.write("changes.txt", "M\tfixtures/render/input.txt\n");
+    let doc: serde_json::Value = serde_json::from_str(&r.run(
+        &[
+            "affected",
+            "--tests",
+            "cargo-test",
+            "--changed-from",
+            "changes.txt",
+            "--format",
+            "selection",
+            "--mode",
+            "enforce",
+        ],
+        &[],
+    ))
+    .unwrap();
+    let selected: Vec<_> = doc["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|pkg| pkg["selected"].as_array().unwrap())
+        .map(|item| item["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(selected, [RENDER]);
+    assert!(r.affected("docs/notes.md").is_empty());
+}
+
+#[test]
 fn the_tests_of_a_crate_run_in_its_directory() {
     let r = repo();
     // The unit test passes `templates`, the integration test a directory below

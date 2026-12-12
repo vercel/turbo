@@ -316,6 +316,22 @@ fn canonical_paths_keep_known_directories_around_dynamic_components() {
 }
 
 #[test]
+fn canonical_pattern_parent_ignores_trailing_separators_and_dots() {
+    for suffix in ["leaf/", "leaf//", "leaf/.", "leaf/./"] {
+        let src = r#"fn f(case: &str) {
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").canonicalize().unwrap()
+        .join(format!("{case}/LEAF")).parent().unwrap().join("data.json"));
+}"#
+        .replace("LEAF", suffix);
+        assert_eq!(
+            refs(&src),
+            ["fs_read crate_root fixtures/*/data.json [] runtime"],
+            "{suffix}"
+        );
+    }
+}
+
+#[test]
 fn runtime_reads() {
     let src = r#"
 use std::fs::read_to_string as rts;

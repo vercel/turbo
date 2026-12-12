@@ -277,13 +277,27 @@ impl Ev {
         let Some(end) = end else {
             return Self::unknown("parent of a computed canonical path");
         };
-        let Value::Str(path) = &mut self.val else {
-            // A wildcard introduced after a known canonical prefix can still
-            // have a literal final component, as in `join(format!("{case}/leaf"))`.
-            return match path::dirname(self.val, true) {
-                Some(val) => Self { val, ..self },
-                None => Self::unknown("parent of a computed path"),
+        if let Value::Pattern(mut parts) = self.val {
+            // Only the complete components after the last wildcard are known.
+            // `Path::parent` skips trailing separators and `.` before popping.
+            let Some(PatPart::Lit(tail)) = parts.last_mut() else {
+                return Self::unknown("parent of a computed path");
             };
+            let Some(start) = tail.find('/') else {
+                return Self::unknown("parent of a computed component");
+            };
+            let Some(parent) = Path::new(&tail[start..]).parent() else {
+                return Self::unknown("parent of a computed component");
+            };
+            tail.truncate(start + parent.as_os_str().len());
+            tail.truncate(tail.trim_end_matches('/').len());
+            return Self {
+                val: Value::pattern(parts),
+                ..self
+            };
+        }
+        let Value::Str(path) = &mut self.val else {
+            return Self::unknown("parent of a computed path");
         };
         let Some(suffix) = path.get(end..) else {
             return Self::unknown("unknown canonical prefix");
