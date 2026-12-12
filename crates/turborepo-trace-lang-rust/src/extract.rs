@@ -220,10 +220,9 @@ enum Anchor {
     FileDir,
     /// `env!("CARGO_MANIFEST_DIR")`.
     CrateRoot,
-    /// Byte length of the prefix resolved by `canonicalize`. Later joins
-    /// remain lexical until another call to `canonicalize`.
-    /// `None` means the prefix itself contains an unknown component.
-    CanonicalCrateRoot(Option<usize>),
+    /// The end of the canonical prefix, as a literal part and byte offset.
+    /// A later join can extend that literal or add new pattern parts.
+    CanonicalCrateRoot { part: usize, end: usize },
     /// `env!("OUT_DIR")`.
     OutDir,
 }
@@ -273,47 +272,61 @@ impl Ev {
         }
     }
 
-    fn canonical_parent(mut self, end: Option<usize>) -> Self {
-        let Some(end) = end else {
-            return Self::unknown("parent of a computed canonical path");
+    fn canonicalize(mut self) -> Self {
+        let (part, end) = match &self.val {
+            Value::Str(path) => (0, path.len()),
+            Value::Pattern(parts) => match parts.last() {
+                Some(PatPart::Lit(tail)) => (parts.len() - 1, tail.len()),
+                // A join after a wildcard starts a new literal.
+                _ => (parts.len(), 0),
+            },
+            _ => return Self::unknown("unknown canonical path"),
         };
-        if let Value::Pattern(mut parts) = self.val {
-            // Only the complete components after the last wildcard are known.
-            // `Path::parent` skips trailing separators and `.` before popping.
-            let Some(PatPart::Lit(tail)) = parts.last_mut() else {
-                return Self::unknown("parent of a computed path");
-            };
-            let Some(start) = tail.find('/') else {
-                return Self::unknown("parent of a computed component");
-            };
-            let Some(parent) = Path::new(&tail[start..]).parent() else {
-                return Self::unknown("parent of a computed component");
-            };
-            tail.truncate(start + parent.as_os_str().len());
-            tail.truncate(tail.trim_end_matches('/').len());
-            return Self {
-                val: Value::pattern(parts),
-                ..self
-            };
-        }
-        let Value::Str(path) = &mut self.val else {
-            return Self::unknown("parent of a computed path");
+        self.anchor = Anchor::CanonicalCrateRoot { part, end };
+        self
+    }
+
+    fn canonical_parent(mut self, part: usize, end: usize) -> Self {
+        let (index, tail) = match &mut self.val {
+            Value::Str(path) => (0, path),
+            Value::Pattern(parts) => {
+                let index = parts.len().saturating_sub(1);
+                let Some(PatPart::Lit(tail)) = parts.last_mut() else {
+                    return Self::unknown("parent of a computed path");
+                };
+                (index, tail)
+            }
+            _ => return Self::unknown("parent of a computed path"),
         };
-        let Some(suffix) = path.get(end..) else {
+        // Only a slash starts a new component. Text like `.bak` extends
+        // the last component of the canonical path instead.
+        let offset = if part == index { end } else { 0 };
+        let Some(suffix) = tail.get(offset..) else {
             return Self::unknown("unknown canonical prefix");
         };
-        // `parent()` strips a joined component without following its symlinks.
-        if let Some(parent) = Path::new(suffix).parent() {
-            path.truncate(end + parent.as_os_str().len());
+        let start = if index == 0 && end == 0 {
+            Some(0)
         } else {
-            // At the canonical boundary, defer the climb to the resolver.
-            if !path.is_empty() {
-                path.push('/');
+            suffix.find('/')
+        };
+        if let Some(start) = start
+            && let Some(parent) = Path::new(&suffix[start..]).parent()
+        {
+            // Rust skips trailing separators and dots before taking a parent.
+            tail.truncate(offset + start + parent.as_os_str().len());
+            tail.truncate(tail.trim_end_matches('/').len().max(offset));
+            if let Value::Pattern(parts) = self.val {
+                self.val = Value::pattern(parts);
             }
-            path.push_str("..");
-            self.anchor = Anchor::CanonicalCrateRoot(Some(path.len()));
+            return self;
         }
-        self
+        // The climb reaches the canonical prefix. Resolve its links before
+        // climbing, or leave the path uncertain if the prefix is dynamic.
+        if index != 0 {
+            return Self::unknown("parent of a computed canonical path");
+        }
+        tail.truncate(end);
+        self.join(Self::str("..")).canonicalize()
     }
 
     /// String concatenation (`concat!`, `format!`, `+`): the shared
@@ -1094,7 +1107,7 @@ impl<'a> Rec<'a> {
         }
         if matches!(
             ev.anchor,
-            Anchor::CrateRoot | Anchor::CanonicalCrateRoot(_) | Anchor::FileDir
+            Anchor::CrateRoot | Anchor::CanonicalCrateRoot { .. } | Anchor::FileDir
         ) {
             let n = path::normalize(ev.val.clone(), true);
             let file = (ev.anchor == Anchor::FileDir).then_some(self.file_name.as_str());
@@ -1453,7 +1466,7 @@ impl<'a> Rec<'a> {
                         format!("{spec} is generated by the build script"),
                     ));
             }
-            Anchor::CrateRoot | Anchor::CanonicalCrateRoot(_) => {
+            Anchor::CrateRoot | Anchor::CanonicalCrateRoot { .. } => {
                 (Base::Language(CRATE_ROOT), strip_root(ev.val))
             }
             Anchor::FileDir => (Base::FileDir, ev.val),
@@ -1562,16 +1575,13 @@ impl<'a> Rec<'a> {
                     if self.punct(start + 2, b'(')
                         && matches!(
                             ev.anchor,
-                            Anchor::CrateRoot | Anchor::CanonicalCrateRoot(_)
+                            Anchor::CrateRoot | Anchor::CanonicalCrateRoot { .. }
                         ) =>
                 {
-                    Ev {
-                        anchor: Anchor::CanonicalCrateRoot(ev.val.as_str().map(str::len)),
-                        ..ev
-                    }
+                    ev.canonicalize()
                 }
-                ("parent", None) if let Anchor::CanonicalCrateRoot(end) = ev.anchor => {
-                    ev.canonical_parent(end)
+                ("parent", None) if let Anchor::CanonicalCrateRoot { part, end } = ev.anchor => {
+                    ev.canonical_parent(part, end)
                 }
                 ("parent", None) => match path::dirname(ev.val.clone(), ev.anchor != Anchor::Rel) {
                     Some(v) => Ev { val: v, ..ev },

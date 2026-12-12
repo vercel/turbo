@@ -276,7 +276,7 @@ fn strict_selection_keeps_the_fixture_prefix_of_a_canonicalized_pattern() {
         r#"fn render(case: &str) {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("fixtures").join(case).canonicalize().unwrap();
-    std::fs::read(dir.join("data.json")).unwrap();
+    std::fs::read(dir.join("leaf").parent().unwrap().join("data.json")).unwrap();
 }
 #[test] fn example() { render("one"); }"#,
     );

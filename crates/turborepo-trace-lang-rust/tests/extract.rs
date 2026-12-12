@@ -332,6 +332,26 @@ fn canonical_pattern_parent_ignores_trailing_separators_and_dots() {
 }
 
 #[test]
+fn canonical_parents_distinguish_joined_leaves_from_filename_suffixes() {
+    assert_eq!(
+        refs(
+            r#"fn f(case: &str) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(case).canonicalize().unwrap();
+    std::fs::read(dir.join("leaf").parent().unwrap().join("data.json"));
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/project").canonicalize().unwrap();
+    std::fs::read(PathBuf::from(format!("{}.bak", base.display())).parent().unwrap().join("input.txt"));
+}"#
+        ),
+        [
+            "asset crate_root fixtures/* [] runtime",
+            "fs_read crate_root fixtures/*/data.json [] runtime",
+            "asset crate_root fixtures/project [] runtime",
+            "fs_read crate_root fixtures/project/../input.txt [] runtime",
+        ]
+    );
+}
+
+#[test]
 fn runtime_reads() {
     let src = r#"
 use std::fs::read_to_string as rts;
