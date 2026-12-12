@@ -1115,6 +1115,10 @@ pub struct TaskDefinition {
     // affect. Never from turbo.json, and never with an argv `command`. Part
     // of the task's hash.
     pub added_args: Vec<String>,
+
+    /// Dry-run information for Cargo shards. Missing packages require all
+    /// targets. Only selectors in `added_args` change this task's execution.
+    pub cargo_test_binaries: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// A task's resolved `command` override.
@@ -1150,6 +1154,7 @@ impl Default for TaskDefinition {
             experimental_ci: Default::default(),
             command: Default::default(),
             added_args: Default::default(),
+            cargo_test_binaries: Default::default(),
         }
     }
 }

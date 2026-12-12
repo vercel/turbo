@@ -3,6 +3,7 @@ import test from "node:test";
 
 import {
   SKIP,
+  selectionFromDryRun,
   cargoShardArgs,
   cratesFromDryRun,
   parseShard,
@@ -66,7 +67,9 @@ test("skips every shard when no Cargo tests are affected", () => {
 test("returns no crates when turbo skipped the inferred test task", () => {
   assert.deepEqual(
     cratesFromDryRun(
-      { tasks: [{ taskId: "turborepo-crates#test", command: "<NONEXISTENT>" }] },
+      {
+        tasks: [{ taskId: "turborepo-crates#test", command: "<NONEXISTENT>" }]
+      },
       CRATES
     ),
     []
@@ -104,6 +107,59 @@ test("skips empty shards and drops trace crates on Windows", () => {
     }),
     "-p turbo -p wax"
   );
+});
+
+test("only passes the integration targets owned by this shard", () => {
+  const task = {
+    taskId: "turborepo-crates#test",
+    command: "cargo test --workspace --locked --exclude wax",
+    resolvedTaskDefinition: {
+      cargoTestBinaries: { turbo: ["watch", "affected"], wax: ["excluded"] }
+    }
+  };
+  const dry = { tasks: [task] };
+  const crates = ["turbo", "turborepo-cache", "wax"];
+  const shard = (index, total) =>
+    cargoShardArgs({
+      ...selectionFromDryRun(dry, crates),
+      shard: index,
+      total,
+      windows: false
+    });
+  assert.equal(shard(1, 2), "-p turbo --test affected --test watch");
+  assert.equal(shard(2, 2), "-p turborepo-cache");
+  // --test would silently suppress the other crate's unit tests and doctests.
+  assert.equal(
+    shard(1, 1),
+    "-p turborepo-cache\n-p turbo --test affected --test watch"
+  );
+  task.resolvedTaskDefinition.cargoTestBinaries["turborepo-cache"] = [
+    "watch",
+    "roundtrip"
+  ];
+  assert.equal(
+    shard(1, 1),
+    "-p turbo -p turborepo-cache --test affected --test roundtrip --test watch"
+  );
+  delete task.resolvedTaskDefinition;
+  assert.equal(shard(1, 2), "-p turbo");
+});
+
+test("unsafe or incomplete target lists keep the whole crate", () => {
+  for (const names of [
+    [],
+    [""],
+    ["bad name"],
+    ["--flag"],
+    ["*"],
+    ["a\nb"],
+    "name"
+  ]) {
+    assert.equal(
+      cargoShardArgs({ crates: ["turbo"], binaries: { turbo: names } }),
+      "-p turbo"
+    );
+  }
 });
 
 test("parses and validates --shard", () => {
