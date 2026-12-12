@@ -15,7 +15,11 @@ For pull requests authored by an eligible `vercel/turbo-oss` maintainer, default
 
 The public CLI, config, schema, and package API rule does not apply to changes confined to unreleased features or opt-in experiments. Their flags, defaults, output, and APIs can change incompatibly, even if documented.
 
-Apply the public API rule separately to any effects on released behavior, such as `turbo run` without the experiment enabled. All other escalation rules still apply.
+Apply the public API rule separately to any effects on released behavior, such as `turbo run` without the experiment enabled.
+
+For unreleased features and opt-in experiments, do not escalate under the cache key rule if the only change to caching is to invalidate internal analysis data. For example, a trace model version bump that discards stale graph shards qualifies. Changes to task or global hashing, task cache keys, or Remote Cache behavior still require human review.
+
+All other escalation rules still apply.
 
 ## Always escalate to a human
 
