@@ -1064,47 +1064,15 @@ impl<'a> Rec<'a> {
         let Some(name) = self.ident(at).map(str::to_owned) else {
             return;
         };
-        let lim = (i + MAX_ARG_TOKENS).min(self.toks.len());
-        let mut depth = 0usize;
-        let mut eq = None;
-        let mut end = None;
-        for j in at + 1..lim {
-            match self.toks[j].kind {
-                TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
-                TokKind::Punct(b')' | b']' | b'}') => {
-                    if depth == 0 {
-                        return;
-                    }
-                    depth -= 1;
-                }
-                TokKind::Punct(b'=') if depth == 0 && eq.is_none() => eq = Some(j),
-                TokKind::Punct(b';') if depth == 0 => {
-                    end = Some(j);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let (Some(eq), Some(end)) = (eq, end) else {
-            return;
-        };
-        // `==`, `=>`, `<=`, ... are not the binding `=`.
-        if self
-            .toks
-            .get(eq + 1)
-            .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'=' | b'>')))
-        {
-            return;
-        }
         // A binding behind a false `#[cfg]` must not shadow the live one.
         let Some(flags) = self.flags() else {
             return;
         };
-        let mut k = eq + 1;
-        let ev = self.expr(&mut k, end, 0);
-        if k != end {
-            return;
-        }
+        // The old binding is in scope in the initializer, but never after
+        // the declaration, even if we cannot evaluate its replacement.
+        let value = self.initializer(i, at);
+        self.consts.remove(&name);
+        let Some((ev, span)) = value else { return };
         if matches!(
             ev.anchor,
             Anchor::CrateRoot | Anchor::CanonicalCrateRoot { .. } | Anchor::FileDir
@@ -1112,7 +1080,6 @@ impl<'a> Rec<'a> {
             let n = path::normalize(ev.val.clone(), true);
             let file = (ev.anchor == Anchor::FileDir).then_some(self.file_name.as_str());
             if !anchor::is_trivial(&n, file) && anchor::has_static_prefix(&n) {
-                let span = self.span(eq + 1, end - 1);
                 let phase = if self.build_script {
                     turborepo_trace_core::Phase::Build
                 } else {
@@ -1127,6 +1094,44 @@ impl<'a> Rec<'a> {
         if ev.val.as_str().is_some() || ev.anchor != Anchor::Rel {
             self.consts.insert(name, ev);
         }
+    }
+
+    fn initializer(&self, i: usize, at: usize) -> Option<(Ev, Span)> {
+        let lim = (i + MAX_ARG_TOKENS).min(self.toks.len());
+        let mut depth = 0usize;
+        let mut eq = None;
+        let mut end = None;
+        for j in at + 1..lim {
+            match self.toks[j].kind {
+                TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
+                TokKind::Punct(b')' | b']' | b'}') => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                }
+                TokKind::Punct(b'=') if depth == 0 && eq.is_none() => eq = Some(j),
+                TokKind::Punct(b';') if depth == 0 => {
+                    end = Some(j);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let (Some(eq), Some(end)) = (eq, end) else {
+            return None;
+        };
+        // `==`, `=>`, `<=`, ... are not the binding `=`.
+        if self
+            .toks
+            .get(eq + 1)
+            .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'=' | b'>')))
+        {
+            return None;
+        }
+        let mut k = eq + 1;
+        let ev = self.expr(&mut k, end, 0);
+        (k == end && eq + 1 < end).then(|| (ev, self.span(eq + 1, end - 1)))
     }
 
     // ---- macros and calls ----

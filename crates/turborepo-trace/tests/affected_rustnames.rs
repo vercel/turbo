@@ -305,6 +305,47 @@ fn strict_selection_keeps_the_fixture_prefix_of_a_canonicalized_pattern() {
 }
 
 #[test]
+fn a_shadowed_dynamic_directory_still_selects_its_fixture() {
+    let r = repo();
+    r.write(
+        LOADER,
+        "pub fn load(_: &std::path::Path) -> String { String::new() }",
+    );
+    r.write(
+        RENDER,
+        r#"fn render(case: &str) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = dir.join(case).canonicalize().unwrap();
+    std::fs::read(dir.join("data.json")).unwrap();
+}
+#[test] fn example() { render("fixtures/one"); }"#,
+    );
+    let input = "crates/report/fixtures/one/data.json";
+    r.write(input, "before");
+    r.write("crates/report/data.json", "other");
+    r.run(&["graph", "build"], &[]);
+    r.write(input, "after");
+    r.write("changes.txt", &format!("M\t{input}\n"));
+    for strict in [false, true] {
+        let mut args = vec![
+            "affected",
+            "--tests",
+            "cargo-test",
+            "--changed-from",
+            "changes.txt",
+        ];
+        if strict {
+            args.push("--strict");
+        }
+        let result = r.run(&args, &[]);
+        assert!(
+            result.lines().any(|line| line == RENDER),
+            "strict={strict}: {result}"
+        );
+    }
+}
+
+#[test]
 fn canonical_pattern_parent_selects_edits_to_the_actual_input() {
     let r = repo();
     r.write(
