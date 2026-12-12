@@ -173,6 +173,47 @@ fn read(path: &str) { std::fs::read_to_string(path).unwrap(); }"#,
 }
 
 #[test]
+fn a_canonical_fixture_directory_does_not_include_a_sibling_with_the_same_prefix() {
+    let r = repo();
+    r.write(
+        RENDER,
+        r#"#[test]
+fn render() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/render").canonicalize().unwrap();
+    std::fs::read_to_string(dir.join("one.txt")).unwrap();
+}"#,
+    );
+    r.write("fixtures/render/one.txt", "sample");
+    r.write("fixtures/render-other/one.txt", "unrelated");
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(r.affected("fixtures/render/one.txt"), [RENDER]);
+    assert_eq!(r.affected("fixtures/render-other/one.txt"), [""; 0]);
+}
+
+#[cfg(unix)]
+#[test]
+fn canonical_parent_follows_the_link_before_climbing() {
+    let r = repo();
+    r.write(
+        RENDER,
+        r#"#[test]
+fn render() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/alias").canonicalize().unwrap();
+    std::fs::read(dir.parent().unwrap().join("value.txt")).unwrap();
+}"#,
+    );
+    r.write("other/project/input.txt", "sample");
+    r.write("other/value.txt", "parent");
+    std::os::unix::fs::symlink("../other/project", r.root.join("fixtures/alias")).unwrap();
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(r.affected("other/value.txt"), [RENDER]);
+    assert_eq!(r.affected("fixtures/alias"), [RENDER]);
+    assert_eq!(r.affected("docs/notes.md"), [""; 0]);
+}
+
+#[test]
 fn the_tests_of_a_crate_run_in_its_directory() {
     let r = repo();
     // The unit test passes `templates`, the integration test a directory below

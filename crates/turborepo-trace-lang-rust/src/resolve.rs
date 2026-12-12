@@ -153,6 +153,39 @@ impl RustResolver {
     /// anchor such as the crate root), through the shared asset rules with
     /// an explicit base directory.
     fn resolve_file(&self, r: &RawRef<'_>, base: &Path, cx: &ResolveCx<'_>) -> Resolution {
+        // A lexical normalization would turn `alias/../file` into `file`
+        // beside the link instead of beside its destination.
+        if let Specifier::Literal(s) = &r.spec
+            && s.contains("/..")
+            && !cx.names_host_path(base, s)
+        {
+            let mut dir = base.to_owned();
+            let mut linked = false;
+            for component in Path::new(s.as_ref()).components() {
+                if component == std::path::Component::ParentDir {
+                    let real = cx.fs.canonicalize(&dir);
+                    for (link, _) in &real.links {
+                        turborepo_trace_core::record::link(link);
+                        linked = true;
+                    }
+                    dir = real.path;
+                    dir.pop();
+                    if cx.is_host_path(&dir) {
+                        return computed_specifier(r, &r.spec);
+                    }
+                } else {
+                    dir.push(component);
+                }
+            }
+            if linked && let Ok(rel) = dir.strip_prefix(&cx.options.base) {
+                return self.resolve_spec(
+                    r,
+                    &Specifier::literal(rel.to_string_lossy()),
+                    &cx.options.base,
+                    cx,
+                );
+            }
+        }
         self.resolve_spec(r, &r.spec, base, cx)
     }
 

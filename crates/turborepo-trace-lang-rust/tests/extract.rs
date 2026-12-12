@@ -280,6 +280,23 @@ mod after3;
 }
 
 #[test]
+fn canonicalizing_a_fixture_directory_does_not_glob_its_siblings() {
+    assert_eq!(
+        refs(
+            r#"fn f() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../fixtures/project").canonicalize().expect("fixture");
+    std::fs::read(root.join("data.json"));
+}"#
+        ),
+        [
+            "asset crate_root ../fixtures/project [] runtime",
+            "fs_read crate_root ../fixtures/project/data.json [] runtime",
+        ]
+    );
+}
+
+#[test]
 fn runtime_reads() {
     let src = r#"
 use std::fs::read_to_string as rts;
