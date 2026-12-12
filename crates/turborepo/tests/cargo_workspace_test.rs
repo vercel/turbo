@@ -2421,6 +2421,38 @@ fn workspace_test_command(dir: &Path) -> String {
 
 #[cfg(windows)]
 #[test]
+fn test_inferred_workspace_test_tracks_drive_qualified_fixtures() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let fixture = dir.join("shared").join("input.txt");
+    fs::create_dir(dir.join("shared")).unwrap();
+    for path in [
+        fixture.display().to_string(),
+        fixture.display().to_string().replace('\\', "/"),
+        r"D:\dev\checkout\shared\input.txt".to_owned(),
+    ] {
+        fs::write(&fixture, "before").unwrap();
+        fs::write(
+            dir.join("crates/app/src/main.rs"),
+            format!(
+                r##"fn main() {{}}
+#[test] fn fixture() {{ std::fs::read_to_string(r#"{path}"#).unwrap(); }}"##
+            ),
+        )
+        .unwrap();
+        commit_changes(dir);
+        fs::write(&fixture, "after").unwrap();
+        assert_eq!(
+            workspace_test_command(dir),
+            "cargo test --workspace --locked --exclude lib-a",
+            "{path}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn test_inferred_workspace_test_keeps_root_listing_changes() {
     let tempdir = cargo_tempdir();
     let dir = tempdir.path();

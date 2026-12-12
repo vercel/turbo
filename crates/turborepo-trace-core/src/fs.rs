@@ -467,6 +467,24 @@ impl Elsewhere {
     }
 }
 
+/// Interpret a Windows drive path as a possible checkout location. Only
+/// repository-relative suffixes are looked up, never the source's drive.
+#[cfg(windows)]
+fn checkout_spelling(spec: &str) -> String {
+    use std::path::{Component, Prefix};
+    let mut components = Path::new(spec).components();
+    if let Some(Component::Prefix(prefix)) = components.next()
+        && matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    {
+        let rest = &spec[prefix.as_os_str().len()..];
+        return format!(
+            "/{}",
+            rest.trim_start_matches(['/', '\\']).replace('\\', "/")
+        );
+    }
+    spec.replace('\\', "/")
+}
+
 /// What a path that the code writes as `spec` may name inside the repository
 /// although it leaves it by the way it is written: an absolute path, or a
 /// relative one that climbs above the root from a directory `depth` levels
@@ -507,6 +525,8 @@ impl Elsewhere {
 /// file systems ([`is_pseudo_fs`]). Neither is a path through a `.git`
 /// directory: the metadata of some checkout, wherever it is.
 pub fn seen_from_elsewhere(depth: Option<usize>, spec: &str) -> Vec<Elsewhere> {
+    #[cfg(windows)]
+    let spec = checkout_spelling(spec);
     if spec.starts_with('/') {
         let mut parts: Vec<&str> = Vec::new();
         for c in spec.split('/') {
@@ -519,12 +539,15 @@ pub fn seen_from_elsewhere(depth: Option<usize>, spec: &str) -> Vec<Elsewhere> {
             }
         }
         let whole = PathBuf::from(format!("/{}", parts.join("/")));
-        if is_temp_path(&whole) || is_pseudo_fs(&whole) || parts.contains(&".git") {
+        // A Windows checkout may live under a drive's dev or tmp folder.
+        if (!cfg!(windows) && (is_temp_path(&whole) || is_pseudo_fs(&whole)))
+            || parts.contains(&".git")
+        {
             return Vec::new();
         }
         return (0..parts.len())
             .map(|i| (i, format!("/{}", parts[..i].join("/"))))
-            .filter(|(_, mount)| !SYSTEM_DIRS.contains(&mount.as_str()))
+            .filter(|(_, mount)| cfg!(windows) || !SYSTEM_DIRS.contains(&mount.as_str()))
             .map(|(i, mount)| Elsewhere {
                 rel: parts[i..].join("/"),
                 when: format!("the repository is mounted at {mount}"),
@@ -575,6 +598,8 @@ pub fn seen_from_elsewhere(depth: Option<usize>, spec: &str) -> Vec<Elsewhere> {
 /// a directory of the system ([`SYSTEM_DIRS`]), a temporary directory, the
 /// kernel's file systems, and a path through `.git`.
 pub fn mounted_at(spec: &str) -> Option<Elsewhere> {
+    #[cfg(windows)]
+    let spec = checkout_spelling(spec);
     if !spec.starts_with('/') {
         return None;
     }
@@ -591,10 +616,11 @@ pub fn mounted_at(spec: &str) -> Option<Elsewhere> {
     let mount = format!("/{}", parts.join("/"));
     let whole = Path::new(&mount);
     if parts.is_empty()
-        || is_temp_path(whole)
-        || is_pseudo_fs(whole)
         || parts.contains(&".git")
-        || SYSTEM_DIRS.contains(&mount.as_str())
+        || (!cfg!(windows)
+            && (is_temp_path(whole)
+                || is_pseudo_fs(whole)
+                || SYSTEM_DIRS.contains(&mount.as_str())))
     {
         return None;
     }

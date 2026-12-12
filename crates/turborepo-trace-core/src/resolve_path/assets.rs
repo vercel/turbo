@@ -648,7 +648,7 @@ impl AssetRules {
         cx: &ResolveCx<'_>,
     ) -> Vec<Reading> {
         if !cx.fs.confined()
-            || (!located && !spelled.starts_with('/'))
+            || (!located && !Path::new(spelled).has_root())
             || self
                 .boundary
                 .contains_from(cx.from_path, cx.fs.local_offset(cx.from_path))
