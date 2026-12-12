@@ -1850,6 +1850,13 @@ impl<'a> Scan<'a> {
                     "file" if self.punct(open + 1, b')') => {
                         break (String::new(), false, open + 2);
                     }
+                    "format" => {
+                        let Some((prefix, exact)) = self.manifest_format(open) else {
+                            return PathMatch::None;
+                        };
+                        used.push(open + 1);
+                        break (prefix, exact, self.matching(open) + 1);
+                    }
                     "concat"
                         if matches!(
                             self.toks.get(open).map(|t| t.kind),
@@ -2019,6 +2026,36 @@ impl<'a> Scan<'a> {
         }
         used.extend(literals);
         Some((join(&rel, rest.trim_start_matches('/')), true, close + 1))
+    }
+
+    /// `format!("{}/fixtures/{case}", env!("CARGO_MANIFEST_DIR"))` names
+    /// `fixtures`, not the entire crate. Only consume the macro when no other
+    /// arguments or later parent steps would be hidden from the scan.
+    fn manifest_format(&self, open: usize) -> Option<(String, bool)> {
+        let arg = open + 3;
+        if !self.punct(open + 2, b',')
+            || self.ident(arg) != Some("env")
+            || !self.punct(arg + 1, b'!')
+            || !self.punct(arg + 2, b'(')
+            || self.text(arg + 3).as_deref() != Some(MANIFEST_DIR)
+            || !self.punct(arg + 4, b')')
+        {
+            return None;
+        }
+        let end = arg + 5;
+        if end + usize::from(self.punct(end, b',')) != self.matching(open) {
+            return None;
+        }
+        let text = self.text(open + 1)?;
+        let path = placeholders_to_holes(text.strip_prefix("{}/")?);
+        let Some((literal, rest)) = path.split_once(HOLE) else {
+            return Some((join("", &path), true));
+        };
+        if rest.contains("..") {
+            return None;
+        }
+        let (dirs, _) = literal.rsplit_once('/').unwrap_or(("", literal));
+        Some((join("", dirs), false))
     }
 
     /// The directories that the format string of `format!(…)` at token `i`
@@ -2743,9 +2780,25 @@ fn walk(dir: &Path) {
             anchored(r#"const F: &str = concat!(env!("CARGO_MANIFEST_DIR"), "-data/a.json");"#),
             [".."]
         );
+    }
+
+    #[test]
+    fn manifest_format_keeps_complete_directories_before_a_capture() {
         assert_eq!(
             anchored(r#"fn f() { format!("{}/x", env!("CARGO_MANIFEST_DIR")); }"#),
-            [""]
+            ["x"]
+        );
+        assert_eq!(
+            anchored(
+                r#"fn f() { format!("{}/../kit/fixtures/case-{id}", env!("CARGO_MANIFEST_DIR"),); }"#
+            ),
+            ["../kit/fixtures"]
+        );
+        assert_eq!(
+            anchored(
+                r#"fn f() { format!("{}/fixtures/{id}/../../other", env!("CARGO_MANIFEST_DIR")); }"#
+            ),
+            ["../.."]
         );
     }
 

@@ -25,7 +25,7 @@
 //! packages by name; a duplicate gets `#<root>` appended.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::Path,
 };
 
@@ -198,6 +198,12 @@ impl Workspace {
 /// (Turborepo's package graph) supplies the JavaScript members through this
 /// trait; [`DeclaredMembers`] reads them from the repository.
 pub trait WorkspaceMembers: Send + Sync + std::fmt::Debug {
+    /// Cargo task owners from the host's package graph, if available. Other
+    /// manifests still define package boundaries for source analysis.
+    fn cargo_members(&self) -> Option<&BTreeSet<String>> {
+        None
+    }
+
     /// The member directories, relative to `root` and `/`-separated, given the
     /// walked files (`files`, root-relative). Only directories whose
     /// `package.json` was walked become packages.
@@ -280,16 +286,25 @@ impl WorkspaceMembers for DeclaredMembers {
 
 /// A [`WorkspaceMembers`] list that the host gives.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ListedMembers(pub Vec<String>);
+pub struct ListedMembers {
+    /// JavaScript member directories.
+    pub js: Vec<String>,
+    /// Native Cargo task owners (repository-relative, `.` for the root).
+    pub cargo: Option<BTreeSet<String>>,
+}
 
 impl WorkspaceMembers for ListedMembers {
+    fn cargo_members(&self) -> Option<&BTreeSet<String>> {
+        self.cargo.as_ref()
+    }
+
     fn js_members(
         &self,
         _root: &Path,
         _files: &[String],
         _cache: &crate::smallfiles::SmallFiles,
     ) -> Vec<String> {
-        self.0.clone()
+        self.js.clone()
     }
 }
 

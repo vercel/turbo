@@ -889,18 +889,9 @@ impl Recognizer for Cargo {
             cx.whole_package(out, "cargo without a Cargo.toml");
             return Recognition::Partial;
         };
-        // The workspace root: the topmost Cargo.toml with [workspace] up to the repo
-        // root.
         let crate_dir = manifest.parent().unwrap_or(&cmd.cwd).to_path_buf();
-        let mut root = crate_dir.clone();
-        for x in crate_dir.ancestors().skip(1) {
-            if !x.starts_with(cx.repo_root) {
-                break;
-            }
-            if fsx::read_to_string(x.join("Cargo.toml")).is_ok_and(|s| s.contains("[workspace]")) {
-                root = x.to_path_buf();
-            }
-        }
+        let root = crate::sources::cargo_alias::workspace_root(&crate_dir, cx.repo_root)
+            .unwrap_or_else(|| crate_dir.clone());
         let sub = positionals(&args).first().copied().unwrap_or("");
         if matches!(
             sub,

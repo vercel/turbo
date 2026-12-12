@@ -85,6 +85,57 @@ fn cargo_files(turbo: &'static str) -> Vec<(&'static str, &'static str)> {
 }
 
 #[test]
+fn nested_cargo_builds_only_watch_their_own_workspace() {
+    let mut files = cargo_files(CARGO_TURBO);
+    files.extend([
+        ("fixtures/Cargo.toml", "[workspace]\nmembers = ['inner']\n"),
+        (
+            "fixtures/inner/Cargo.toml",
+            "# [workspace]\n[package]\nname = 'inner'\nversion = '0.1.0'\n",
+        ),
+        ("fixtures/inner/src/lib.rs", ""),
+    ]);
+    let root = repo("nested-cargo", &files);
+    let set = tasks(&root, &[".", "crates/app", "fixtures/inner"]);
+    for (package, workspace) in [("fixtures/inner", "fixtures"), ("crates/app", "")] {
+        let build = get(&set, package, "build");
+        let sources: Vec<_> = build
+            .spec
+            .memberships
+            .iter()
+            .filter(|m| m.pattern == "**/*.rs")
+            .map(|m| &m.dir)
+            .collect();
+        assert_eq!(sources, [&root.join(workspace)]);
+    }
+}
+
+#[test]
+fn cargo_task_discovery_respects_the_hosts_resolved_members() {
+    let mut files = cargo_files(CARGO_TURBO);
+    files.push((
+        "crates/app/fixtures/Cargo.toml",
+        "[package]\nname = 'fixture'\nversion = '0.1.0'\n",
+    ));
+    let root = repo("cargo-members", &files);
+    let mut ws = Workspace::from_roots(
+        &root,
+        [".", "crates/app", "crates/lib-a", "crates/app/fixtures"],
+    );
+    ws.cargo_members = Some(["crates/app".to_owned(), "crates/lib-a".to_owned()].into());
+    let set = discover(&ws, &Options::default());
+    assert!(names(&set, "crates/app/fixtures").is_empty());
+    assert_eq!(
+        get(&set, "crates/app", "build").lines,
+        ["cargo build --package=app --locked"]
+    );
+    assert_eq!(
+        get(&set, "crates/lib-a", "test").lines,
+        ["cargo test --package=lib-a --locked"]
+    );
+}
+
+#[test]
 fn crates_have_the_tasks_turbo_derives() {
     let root = repo("cargo", &cargo_files(CARGO_TURBO));
     let set = tasks(&root, &[".", "crates/app", "crates/lib-a"]);
