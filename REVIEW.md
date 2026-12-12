@@ -13,7 +13,7 @@ For pull requests authored by an eligible `vercel/turbo-oss` maintainer, default
 
 ## Unreleased features
 
-The public CLI, config, schema, and package API rule does not apply to changes confined to unreleased features or opt-in experiments. Their flags, defaults, output, and APIs can change incompatibly, even if documented. For example, this includes `turbo trace` while it requires `TURBO_EXPERIMENTAL_TRACE`.
+The public CLI, config, schema, and package API rule does not apply to changes confined to unreleased features or opt-in experiments. Their flags, defaults, output, and APIs can change incompatibly, even if documented.
 
 Apply the public API rule separately to any effects on released behavior, such as `turbo run` without the experiment enabled. All other escalation rules still apply.
 
