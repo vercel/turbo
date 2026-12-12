@@ -3213,7 +3213,23 @@ impl<'a, 'r> Eval<'a, 'r> {
                 {
                     let sub = self.ev(f, s, k, depth + 1);
                     let sub = if sub.is_empty() || all_unknown(&sub) {
-                        wild_from(&f.range_text(s, k), source_of(&sub).max(self.src(f, s, k)))
+                        let src = source_of(&sub).max(self.src(f, s, k));
+                        let reason = f.range_text(s, k);
+                        // An unknown that may hold `/` keeps spanning segments:
+                        // interpolating it into a template does not narrow it.
+                        if sub
+                            .iter()
+                            .flatten()
+                            .any(|p| matches!(p, Piece::Wild { multi: true, .. }))
+                        {
+                            vec![vec![Piece::Wild {
+                                multi: true,
+                                reason,
+                                src,
+                            }]]
+                        } else {
+                            wild_from(&reason, src)
+                        }
                     } else {
                         sub
                     };
@@ -4518,14 +4534,33 @@ mod tests {
     }
 
     #[test]
+    fn template_keeps_an_oversized_value_spanning_segments() {
+        let code = format!(
+            "const s = 'one/two?q=' + '{}';\nconst b = s.replace('q=', \
+             'token=');\nsink(`/api/${{b}}`)",
+            "x".repeat(5_000)
+        );
+        let v = eval_call(&code, "sink");
+        assert!(
+            v.iter()
+                .flatten()
+                .any(|p| matches!(p, Piece::Wild { multi: true, .. })),
+            "{v:?}"
+        );
+    }
+
+    /// 13 literal doublings would be 8192 bytes if the literal were grown. The
+    /// chain is short enough that evaluation reaches `a0` instead of stopping
+    /// at a depth limit, so the assertion is about the size guard.
+    #[test]
     fn chained_concatenations_stay_small() {
         let mut code = String::from("const a0 = 'x';\n");
-        for i in 1..=64 {
+        for i in 1..=13 {
             code.push_str(&format!("const a{i} = a{} + a{};\n", i - 1, i - 1));
         }
-        code.push_str("sink(a64)");
+        code.push_str("sink(a13)");
         let v = eval_call(&code, "sink");
-        assert!(v.iter().all(|t| lit_bytes(t) <= MAX_LIT_BYTES), "{v:?}");
+        assert!(all_unknown(&v), "{v:?}");
     }
 
     #[test]
