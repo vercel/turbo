@@ -309,7 +309,8 @@ impl<'a> Tasks<'a> {
     /// A path of the list that does not exist is a probe.
     fn named(&self, p: &Path, written: &[PathBuf]) -> Vec<(PathBuf, Option<String>)> {
         if let Some(text) = p.to_str().filter(|_| written.iter().any(|w| w == p)) {
-            return turborepo_trace_core::fs::seen_from_elsewhere(None, text)
+            let seen = turborepo_trace_core::fs::seen_from_elsewhere(None, text);
+            let mut out: Vec<(PathBuf, Option<String>)> = seen
                 .readings
                 .into_iter()
                 .map(|e| {
@@ -321,6 +322,19 @@ impl<'a> Tasks<'a> {
                     (self.repo.join(&e.rel), Some(label))
                 })
                 .collect();
+            if seen.truncated {
+                // Not every place the repository could be mounted at was read,
+                // so the path may name any file of it. Keep the task dependent
+                // on the whole repository instead of on nothing.
+                out.push((
+                    self.repo.to_path_buf(),
+                    Some(format!(
+                        "{text}, a path too long to read in full: it may name any file of the \
+                         repository"
+                    )),
+                ));
+            }
+            return out;
         }
         if self.host(p) {
             return Vec::new();
