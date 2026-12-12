@@ -139,7 +139,7 @@ test("only passes the integration targets owned by this shard", () => {
   ];
   assert.equal(
     shard(1, 1),
-    "-p turbo -p turborepo-cache --test affected --test roundtrip --test watch"
+    "-p turbo --test affected --test watch\n-p turborepo-cache --test roundtrip --test watch"
   );
   delete task.resolvedTaskDefinition;
   assert.equal(shard(1, 2), "-p turbo");

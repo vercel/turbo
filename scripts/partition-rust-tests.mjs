@@ -116,18 +116,19 @@ export function cargoShardArgs({ crates, shard, total, windows, binaries }) {
   // separate so they still run unit tests, examples, and doctests.
   const full = [];
   const filtered = [];
-  const targets = new Set();
   for (const crate of assigned) {
     const names = binaries?.[crate];
     if (!Array.isArray(names) || !names.length || !names.every(isTargetName)) {
       full.push("-p", crate);
       continue;
     }
-    filtered.push("-p", crate);
-    for (const name of names) targets.add(name);
+    // A target name in one package may also exist in another. Do not
+    // select the other package's binary by combining their filters.
+    const args = ["-p", crate];
+    for (const name of [...new Set(names)].sort()) args.push("--test", name);
+    filtered.push(args);
   }
-  for (const name of [...targets].sort()) filtered.push("--test", name);
-  return [full, filtered]
+  return [full, ...filtered]
     .filter((args) => args.length)
     .map((args) => args.join(" "))
     .join("\n");

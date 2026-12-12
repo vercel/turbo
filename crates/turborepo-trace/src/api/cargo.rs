@@ -59,6 +59,11 @@ pub fn affected_cargo_packages(
                 return Ok(None);
             };
             for root in owners {
+                // Another workspace member may be the only reason Cargo
+                // enabled this target. Excluding it can invalidate --test.
+                if root.requires_features {
+                    return Ok(None);
+                }
                 let tests = selected
                     .entry(root.package.clone())
                     .or_insert_with(|| CargoTests::Integration(BTreeSet::new()));
@@ -100,6 +105,8 @@ struct Unit {
 struct Target {
     name: String,
     kind: Vec<String>,
+    #[serde(default, rename = "required-features")]
+    required_features: Vec<String>,
     src_path: String,
 }
 
@@ -111,6 +118,7 @@ struct Dependency {
 struct TestRoot {
     package: String,
     integration: Option<String>,
+    requires_features: bool,
 }
 
 pub(crate) struct TestPlan {
@@ -163,6 +171,7 @@ impl TestPlan {
             roots.entry(path(unit)?).or_default().push(TestRoot {
                 package: name.clone(),
                 integration: binary,
+                requires_features: !unit.target.required_features.is_empty(),
             });
         }
         for unit in &graph.units {

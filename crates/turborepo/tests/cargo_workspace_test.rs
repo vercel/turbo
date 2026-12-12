@@ -2576,31 +2576,48 @@ fn test_inferred_workspace_test_uses_cargos_active_targets() {
     let tempdir = cargo_tempdir();
     let dir = tempdir.path();
     setup_cargo_pure_workspace(dir);
-    let app = dir.join("crates/app");
-    let manifest = app.join("Cargo.toml");
+    let lib = dir.join("crates/lib-a");
+    let manifest = lib.join("Cargo.toml");
     let mut text = fs::read_to_string(&manifest).unwrap();
     text.push_str(
         "\n[features]\nextra = []\n[[test]]\nname = 'optional'\npath = \
          'checks/custom.rs'\nrequired-features = ['extra']\n",
     );
     fs::write(&manifest, &text).unwrap();
-    fs::create_dir_all(app.join("checks")).unwrap();
-    let target = app.join("checks/custom.rs");
+    fs::create_dir_all(lib.join("checks")).unwrap();
+    let target = lib.join("checks/custom.rs");
     fs::write(&target, "#[test] fn check() {}\n").unwrap();
     commit_changes(dir);
     fs::write(&target, "#[test] fn changed() {}\n").unwrap();
     assert_eq!(workspace_test_command(dir), "<OPT OUT>");
 
+    // Only app enables this feature. Excluding it before passing --test
+    // would make Cargo reject the target selected by the workspace graph.
+    let app = dir.join("crates/app/Cargo.toml");
+    let text = fs::read_to_string(&app).unwrap();
     fs::write(
-        manifest,
-        text.replace("extra = []", "extra = []\ndefault = ['extra']"),
+        app,
+        text.replace(
+            r#"path = "../lib-a""#,
+            r#"path = "../lib-a", features = ["extra"]"#,
+        ),
     )
     .unwrap();
     commit_changes(dir);
-    fs::write(target, "#[test] fn check() {}\n").unwrap();
+    fs::write(
+        target,
+        r#"#[test] fn check() { println!("optional ran"); }"#,
+    )
+    .unwrap();
     assert_eq!(
         workspace_test_command(dir),
-        "cargo test --workspace --locked --exclude lib-a --test optional"
+        "cargo test --workspace --locked"
+    );
+    let output = inferred_test_run(dir, &["run", "acme#test", "--", "--nocapture"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("optional ran"),
+        "{output:?}"
     );
 }
 
