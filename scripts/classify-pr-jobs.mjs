@@ -216,10 +216,18 @@ export function classifyPrJobs(changedFiles, napiCratePrefixes) {
 if (import.meta.url === `file://${process.argv[1]}`) {
   let jobs = ALL_JOBS;
   try {
-    // Compare the checked-out merge tree, not a potentially paginated or
-    // outdated PR file list. A rename must classify both the old and new path.
-    const base = process.env.PR_BASE_SHA;
+    // GitHub can regenerate the merge ref after the event. A depth-two
+    // checkout contains its parents, but not necessarily the event's base.
+    const parents = execFileSync("git", ["show", "-s", "--format=%P", "HEAD"], {
+      encoding: "utf8"
+    })
+      .trim()
+      .split(" ");
+    const base = parents.length === 2 ? parents[0] : process.env.PR_BASE_SHA;
     if (!/^[a-f0-9]{40}$/.test(base)) throw new Error("Invalid PR base");
+    console.log(`scm-base=${base}`);
+
+    // A rename must classify both the old and new path.
     const files = execFileSync(
       "git",
       ["diff", "--name-only", "--no-renames", "-z", base, "HEAD", "--"],

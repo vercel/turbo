@@ -10,7 +10,7 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   classifyPrJobs,
@@ -210,16 +210,70 @@ test("CLI classifies both sides of renames and runs everything without a base", 
   const renamed = commit();
   assert.equal(
     classify(base),
-    "run-js-tests=false\nrun-js-native=true\nrun-rust=true"
+    `scm-base=${base}\nrun-js-tests=false\nrun-js-native=true\nrun-rust=true`
   );
   writeFileSync(path.join(cwd, "README.md"), "docs");
   commit();
   assert.equal(
     classify(renamed),
-    "run-js-tests=false\nrun-js-native=false\nrun-rust=false"
+    `scm-base=${renamed}\nrun-js-tests=false\nrun-js-native=false\nrun-rust=false`
   );
   assert.equal(
     classify(""),
     "run-js-tests=true\nrun-js-native=true\nrun-rust=true"
+  );
+});
+
+test("a shallow PR merge uses its first parent even when the event base is missing", (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "shallow-pr-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const source = path.join(dir, "source");
+  const checkout = path.join(dir, "checkout");
+  mkdirSync(source);
+  const git = (...args) =>
+    execFileSync("git", args, { cwd: source, encoding: "utf8" }).trim();
+  git("init", "-q", "-b", "main");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.com");
+  const napi = path.join(source, "packages/turbo-repository/rust");
+  mkdirSync(napi, { recursive: true });
+  writeFileSync(
+    path.join(napi, "Cargo.toml"),
+    '[package]\nname = "turborepo-napi"\n'
+  );
+  git("add", ".");
+  git("commit", "-qm", "event base");
+  const stale = git("rev-parse", "HEAD");
+  git("switch", "-qc", "topic");
+  writeFileSync(path.join(source, "README.md"), "docs only");
+  git("add", ".");
+  git("commit", "-qm", "PR");
+  git("switch", "-q", "main");
+  writeFileSync(path.join(napi, "lib.rs"), "rust on main");
+  git("add", ".");
+  git("commit", "-qm", "main advanced");
+  const parent = git("rev-parse", "HEAD");
+  git("merge", "-q", "--no-ff", "-m", "PR merge", "topic");
+  git("clone", "-q", "--depth=2", pathToFileURL(source).href, checkout);
+  assert.equal(
+    git("-C", checkout, "rev-parse", "--is-shallow-repository"),
+    "true"
+  );
+  assert.equal(
+    git("-C", checkout, "rev-list", "HEAD").split("\n").includes(stale),
+    false
+  );
+  const result = execFileSync(
+    process.execPath,
+    [path.join(REPO_ROOT, "scripts/classify-pr-jobs.mjs")],
+    {
+      cwd: checkout,
+      env: { ...process.env, PR_BASE_SHA: stale },
+      encoding: "utf8"
+    }
+  );
+  assert.equal(
+    result.trim(),
+    `scm-base=${parent}\nrun-js-tests=false\nrun-js-native=false\nrun-rust=false`
   );
 });

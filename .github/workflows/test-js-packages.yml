@@ -2,6 +2,10 @@ name: JS Package Tests
 
 on:
   workflow_call:
+    inputs:
+      scm-base:
+        type: string
+        required: true
 
 env:
   TURBO_TELEMETRY_MESSAGE_DISABLED: "1"
@@ -81,5 +85,5 @@ jobs:
         run: |
           TURBO_API= turbo run check-types test build package-checks --affected --filter="./packages/*" --filter="!@turbo/repository" --color --env-mode=strict
         env:
-          TURBO_SCM_BASE: ${{ github.event.pull_request.base.sha }}
+          TURBO_SCM_BASE: ${{ inputs.scm-base }}
           NODE_VERSION: ${{ matrix.node-version }}

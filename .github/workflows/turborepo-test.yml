@@ -26,6 +26,7 @@ jobs:
       pull-requests: read
     outputs:
       is-release-pr: ${{ steps.check-release.outputs.is-release-pr }}
+      scm-base: ${{ steps.classify-pr.outputs.scm-base || github.event.pull_request.base.sha || github.event.before }}
       run-rust: ${{ steps.classify-pr.outputs.run-rust }}
       run-js-tests: ${{ steps.classify-pr.outputs.run-js-tests }}
       run-js-native: ${{ steps.classify-pr.outputs.run-js-native }}
@@ -133,6 +134,8 @@ jobs:
       contents: read
       id-token: write
     uses: ./.github/workflows/test-js-packages.yml
+    with:
+      scm-base: ${{ needs.release-pr.outputs.scm-base }}
     secrets: inherit
 
   rust_test:
@@ -328,7 +331,7 @@ jobs:
       - name: Partition tests
         id: partition
         env:
-          TURBO_SCM_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          TURBO_SCM_BASE: ${{ needs.release-pr.outputs.scm-base }}
         run: |
           node --test scripts/partition-rust-tests.test.mjs
           args=$(node scripts/partition-rust-tests.mjs --shard ${{ matrix.shard }}/${{ matrix.os.shards }})
