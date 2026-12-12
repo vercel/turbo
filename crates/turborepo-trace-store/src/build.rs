@@ -192,7 +192,7 @@ pub fn options_digest_for(opts: &GraphOptions, tracer: &Tracer, build_id: &str) 
     };
     put("turbotrace-graph");
     #[cfg(windows)]
-    put("confined-listings-2");
+    put("confined-listings-3");
     put(env!("CARGO_PKG_VERSION"));
     put(build_id);
     put(&shard::FORMAT_VERSION.to_string());
