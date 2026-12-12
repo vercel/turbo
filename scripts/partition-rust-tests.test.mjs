@@ -50,6 +50,19 @@ test("runs all crates when the dry run adds no excludes", () => {
   assert.deepEqual(cratesFromDryRun(dryRun, CRATES), CRATES);
 });
 
+test("skips every shard when no Cargo tests are affected", () => {
+  const crates = cratesFromDryRun(
+    { tasks: [{ taskId: "turborepo-crates#test", command: "<OPT OUT>" }] },
+    CRATES
+  );
+  for (const shard of [1, 2, 3]) {
+    assert.equal(
+      cargoShardArgs({ crates, shard, total: 3, windows: false }),
+      SKIP
+    );
+  }
+});
+
 test("returns no crates when turbo skipped the inferred test task", () => {
   assert.deepEqual(
     cratesFromDryRun(

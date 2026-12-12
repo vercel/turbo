@@ -56,7 +56,11 @@ export function cratesFromDryRun(dryRun, allCrates) {
   const task = (dryRun.tasks ?? []).find(
     (item) => item.taskId === "turborepo-crates#test"
   );
-  if (!task || !task.command || task.command === "<NONEXISTENT>") {
+  if (
+    !task?.command ||
+    task.command === "<NONEXISTENT>" ||
+    task.command === "<OPT OUT>"
+  ) {
     return [];
   }
   const tokens = task.command.split(/\s+/);

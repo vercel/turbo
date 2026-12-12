@@ -238,7 +238,8 @@ pub(crate) type SelectionSink =
 /// base is itself, and takes the selection document from `sink` (when set)
 /// instead of reading it as JSON.
 #[derive(Clone, Default)]
-pub(crate) struct Host {
+pub(crate) struct Host<'a> {
+    pub(crate) cargo: Option<&'a crate::api::cargo::TestPlan>,
     pub(crate) sink: Option<SelectionSink>,
 }
 
@@ -742,7 +743,7 @@ pub fn cmd_affected(cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
 pub(crate) fn cmd_affected_for(
     cmd: AffectedCmd,
     out: &mut dyn Write,
-    host: Option<&Host>,
+    host: Option<&Host<'_>>,
 ) -> Result<ExitCode> {
     if cmd.format != AffectedFormat::Selection {
         if cmd.mode.is_some()
@@ -802,7 +803,11 @@ pub(crate) fn cmd_affected_for(
     }
 }
 
-fn affected(mut cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Result<ExitCode> {
+fn affected(
+    mut cmd: AffectedCmd,
+    out: &mut dyn Write,
+    host: Option<&Host<'_>>,
+) -> Result<ExitCode> {
     let t0 = Instant::now();
     // The test `why` explains is an entry, as one of `--explain` is.
     if let Some(test) = cmd.why.as_ref().and_then(|w| w.test.clone()) {
@@ -1056,7 +1061,12 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> R
     g.set_cwd_root_always(cmd.strict);
     // Working-directory-relative references resolved per test (same node ids as
     // `g`).
-    let dg = crate::graph::derived(&g, cmd.stats)?;
+    let mut patch = crate::graph::derived_patch(&g, cmd.stats)?;
+    let cargo_entries = host
+        .and_then(|h| h.cargo)
+        .map(|plan| plan.apply(&g, &mut patch))
+        .transpose()?;
+    let dg = turborepo_trace_graph::Patched::new(&g, patch);
     turborepo_trace_core::timing::mark("affected: derived layer");
     let engine = Engine::with_options(&dg, opts);
 
@@ -1255,7 +1265,11 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> R
     // Entries to explain are entries too.
     specs.extend(cmd.explain.iter().cloned());
     let t_entries0 = Instant::now();
-    let mut entries = collect_entries(&g, &root, &specs, &cmd.entries_from, &cmd.tests)?;
+    let mut entries = if let Some(entries) = cargo_entries {
+        entries
+    } else {
+        collect_entries(&g, &root, &specs, &cmd.entries_from, &cmd.tests)?
+    };
     let task_entries = collect_tasks(&g, &cmd.tasks, cmd.all_tasks)?;
     for n in task_entries.iter() {
         entries.set.insert(n);

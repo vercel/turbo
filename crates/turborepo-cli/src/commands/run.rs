@@ -111,7 +111,7 @@ pub async fn run(
     }
     // The inferred test tasks run the tests the change can affect.
     run_builder = run_builder.with_affected_tests(std::sync::Arc::new(
-        crate::commands::affected_tests::TraceAffectedTests::new(repo_root.clone()),
+        crate::commands::affected_tests::CargoAffectedTests,
     ));
 
     let result = execute_run(run_builder, &handler, telemetry, sinks, subscriber).await;

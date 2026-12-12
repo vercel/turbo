@@ -22,9 +22,9 @@
 //! | `format` | `cargo fmt --package=<crate>` |
 //! | `run`, `dev` (a crate with a binary) | `cargo run --package=<crate> --locked` |
 //!
-//! turbo takes the members from `cargo metadata`; here every crate of the
-//! repository counts as one (a crate the workspace leaves out gets tasks turbo
-//! does not have, which only adds to the task model). turbo gives `run` and
+//! Use the host's Cargo membership when available: a fixture manifest is not
+//! a workspace task. Without a host, conservatively keep all crates.
+//! turbo gives `run` and
 //! `dev` to a crate with exactly one binary; here to every crate with a binary.
 //! The workspace's own tasks (`<workspace>#test`: `cargo test --workspace`) run
 //! the same tests as the crates' tasks, and are not read: the trace has no
@@ -575,6 +575,11 @@ impl TaskSource for Native {
         let no_package_json = !fsx::is_file(&dir.join("package.json"));
         if f.cargo
             && no_package_json
+            && cx
+                .workspace
+                .cargo_members
+                .as_ref()
+                .is_none_or(|members| members.contains(&cx.package.rel))
             && let Some((name, m)) = crate_at(root, dir)
         {
             let manifest = dir.join("Cargo.toml");

@@ -154,6 +154,25 @@ fn what_the_tests_of_a_crate_name_selects_only_them() {
 }
 
 #[test]
+fn a_formatted_fixture_path_does_not_select_sibling_directories() {
+    let r = repo();
+    r.write(
+        RENDER,
+        r#"#[test]
+fn render() { load("one"); }
+fn load(case: &str) {
+    let path = format!("{}/../../fixtures/render/{case}.txt", env!("CARGO_MANIFEST_DIR"));
+    read(&path);
+}
+fn read(path: &str) { std::fs::read_to_string(path).unwrap(); }"#,
+    );
+    r.write("fixtures/render/one.txt", "sample");
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(r.affected("fixtures/render/one.txt"), [RENDER]);
+    assert_eq!(r.affected("docs/notes.md"), [""; 0]);
+}
+
+#[test]
 fn the_tests_of_a_crate_run_in_its_directory() {
     let r = repo();
     // The unit test passes `templates`, the integration test a directory below

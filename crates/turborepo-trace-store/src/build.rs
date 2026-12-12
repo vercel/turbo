@@ -2148,6 +2148,13 @@ fn first_party_key(
     h.u128(cx.fw_configs.digest_for(&def.root));
     h.str(&def.name);
     h.str(&def.root);
+    // Membership changes native task discovery, not the portable graph format.
+    if let Some(members) = &cx.task_graph.ws.cargo_members {
+        let dir = if def.root.is_empty() { "." } else { &def.root };
+        if !members.contains(dir) {
+            h.str("not-cargo-member");
+        }
+    }
     h.u128(manifest_hash.unwrap_or(0));
     for (p, x) in entries {
         h.str(p);
@@ -2245,7 +2252,8 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
                     let ws = Workspace::discover_with(&repo, &files, &manifests, &*opts.members.0);
                     drop(t);
                     let _t = TG.enter();
-                    let tg = crate::tasks::TaskGraph::new(&repo, &ws, &manifests);
+                    let mut tg = crate::tasks::TaskGraph::new(&repo, &ws, &manifests);
+                    tg.ws.cargo_members = opts.members.0.cargo_members().cloned();
                     (ws, tg)
                 },
                 || {
