@@ -121,8 +121,9 @@ pub const APIS: &[ApiEntry] = &[
 /// (1: a crate's target directories are recorded for every file of the crate,
 /// also when the workspace's crate graph was the first to read the crate. 2:
 /// the toolchain file is an input of every file of a first-party crate. 3:
-/// canonical parent lookups record ordinary directories as well as links.)
-const MODEL_VERSION: u32 = 3;
+/// canonical parent lookups record ordinary directories as well as links.
+/// 4: module and embed resolution respects host-path confinement.)
+const MODEL_VERSION: u32 = 4;
 
 /// Where third-party crates live: the cargo registry, git checkouts and
 /// `vendor/`.

@@ -273,6 +273,8 @@ pub struct DirCache {
     record: bool,
     /// The tree the cache's users are confined to ([`DirCache::confine`]).
     confine: OnceLock<Confine>,
+    #[cfg(windows)]
+    incomplete_listing: OnceLock<PathBuf>,
     /// A directory the cache does not show ([`DirCache::hide`]).
     hidden: OnceLock<PathBuf>,
     /// A base and a name: the directories of that name below the base are not
@@ -465,6 +467,24 @@ impl Elsewhere {
     }
 }
 
+/// Interpret a Windows drive path as a possible checkout location. Only
+/// repository-relative suffixes are looked up, never the source's drive.
+#[cfg(windows)]
+fn checkout_spelling(spec: &str) -> String {
+    use std::path::{Component, Prefix};
+    let mut components = Path::new(spec).components();
+    if let Some(Component::Prefix(prefix)) = components.next()
+        && matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+    {
+        let rest = &spec[prefix.as_os_str().len()..];
+        return format!(
+            "/{}",
+            rest.trim_start_matches(['/', '\\']).replace('\\', "/")
+        );
+    }
+    spec.replace('\\', "/")
+}
+
 /// What a path that the code writes as `spec` may name inside the repository
 /// although it leaves it by the way it is written: an absolute path, or a
 /// relative one that climbs above the root from a directory `depth` levels
@@ -505,6 +525,8 @@ impl Elsewhere {
 /// file systems ([`is_pseudo_fs`]). Neither is a path through a `.git`
 /// directory: the metadata of some checkout, wherever it is.
 pub fn seen_from_elsewhere(depth: Option<usize>, spec: &str) -> Vec<Elsewhere> {
+    #[cfg(windows)]
+    let spec = checkout_spelling(spec);
     if spec.starts_with('/') {
         let mut parts: Vec<&str> = Vec::new();
         for c in spec.split('/') {
@@ -517,12 +539,15 @@ pub fn seen_from_elsewhere(depth: Option<usize>, spec: &str) -> Vec<Elsewhere> {
             }
         }
         let whole = PathBuf::from(format!("/{}", parts.join("/")));
-        if is_temp_path(&whole) || is_pseudo_fs(&whole) || parts.contains(&".git") {
+        // A Windows checkout may live under a drive's dev or tmp folder.
+        if (!cfg!(windows) && (is_temp_path(&whole) || is_pseudo_fs(&whole)))
+            || parts.contains(&".git")
+        {
             return Vec::new();
         }
         return (0..parts.len())
             .map(|i| (i, format!("/{}", parts[..i].join("/"))))
-            .filter(|(_, mount)| !SYSTEM_DIRS.contains(&mount.as_str()))
+            .filter(|(_, mount)| cfg!(windows) || !SYSTEM_DIRS.contains(&mount.as_str()))
             .map(|(i, mount)| Elsewhere {
                 rel: parts[i..].join("/"),
                 when: format!("the repository is mounted at {mount}"),
@@ -573,6 +598,8 @@ pub fn seen_from_elsewhere(depth: Option<usize>, spec: &str) -> Vec<Elsewhere> {
 /// a directory of the system ([`SYSTEM_DIRS`]), a temporary directory, the
 /// kernel's file systems, and a path through `.git`.
 pub fn mounted_at(spec: &str) -> Option<Elsewhere> {
+    #[cfg(windows)]
+    let spec = checkout_spelling(spec);
     if !spec.starts_with('/') {
         return None;
     }
@@ -589,10 +616,11 @@ pub fn mounted_at(spec: &str) -> Option<Elsewhere> {
     let mount = format!("/{}", parts.join("/"));
     let whole = Path::new(&mount);
     if parts.is_empty()
-        || is_temp_path(whole)
-        || is_pseudo_fs(whole)
         || parts.contains(&".git")
-        || SYSTEM_DIRS.contains(&mount.as_str())
+        || (!cfg!(windows)
+            && (is_temp_path(whole)
+                || is_pseudo_fs(whole)
+                || SYSTEM_DIRS.contains(&mount.as_str())))
     {
         return None;
     }
@@ -619,10 +647,10 @@ impl DirCache {
     /// directory). Every other path is a *host path*
     /// ([`DirCache::is_host_path`]).
     ///
-    /// The cache itself still answers any query: module resolution legitimately
-    /// follows links out of the base (a package store, a `node_modules`
-    /// above it). The declaration is for the cache's users that take paths
-    /// from source text: the asset resolvers
+    /// On Unix the cache still answers any query: module resolution
+    /// legitimately follows links out of the base (a package store, a
+    /// `node_modules` above it). The declaration is for the cache's users
+    /// that take paths from source text: the asset resolvers
     /// ([`crate::ResolveCx::is_host_path`]) and the task and framework
     /// adapters, which must not ask about a host path. The first call wins.
     pub fn confine(&self, base: &Path, roots: impl IntoIterator<Item = PathBuf>) {
@@ -630,6 +658,29 @@ impl DirCache {
             base: normalize(base),
             roots: roots.into_iter().collect(),
         });
+    }
+
+    /// A Windows listing that could not safely represent all its entries.
+    /// Its consumers must not use the graph to exclude tests.
+    #[cfg(windows)]
+    pub fn incomplete_listing(&self) -> Option<&Path> {
+        self.incomplete_listing.get().map(PathBuf::as_path)
+    }
+
+    /// A confined Windows trace may only query the local checkout. In
+    /// particular, do not ask the OS to resolve a network or device prefix
+    /// to decide whether it belongs to the checkout.
+    #[cfg(windows)]
+    fn permits_lookup(&self, path: &Path) -> bool {
+        use std::path::{Component, Prefix};
+        let Some(base) = self.base() else { return true };
+        matches!(path.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+            && path.is_absolute()
+            && path
+                .strip_prefix(base)
+                .is_ok_and(|rel| rel.components().all(|c| matches!(c, Component::Normal(_))))
+            && !self.is_repository_metadata(path)
     }
 
     /// Declares `dir` (absolute) as not part of the tree: its parent's listing
@@ -776,6 +827,10 @@ impl DirCache {
     /// caller enumerates the directory, and a new entry can appear through
     /// a file added anywhere below it.
     pub fn list(&self, dir: &Path) -> Option<Arc<DirListing>> {
+        #[cfg(windows)]
+        if !self.permits_lookup(&normalize_if_needed(dir)) {
+            return None;
+        }
         if self.record {
             crate::record::listing(&normalize_if_needed(dir), "**");
         }
@@ -806,6 +861,10 @@ impl DirCache {
     }
 
     fn read_dir(&self, dir: &Path) -> Option<Arc<DirListing>> {
+        #[cfg(windows)]
+        if self.confined() && !self.dir_exact(dir) {
+            return None;
+        }
         self.dirs_read.fetch_add(1, Ordering::Relaxed);
         // The hidden directory: not listed, and not an entry of its parent.
         let hidden = self.hidden.get();
@@ -836,6 +895,19 @@ impl DirCache {
                 }
                 // `file_type` uses `d_type` and only falls back to `lstat` when the
                 // filesystem reports DT_UNKNOWN.
+                #[cfg(windows)]
+                if self.confined() {
+                    use std::os::windows::fs::MetadataExt;
+                    // Do not follow reparse points, including directory junctions.
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+                    if !e
+                        .metadata()
+                        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+                    {
+                        let _ = self.incomplete_listing.set(dir.to_owned());
+                        return None;
+                    }
+                }
                 let kind = match e.file_type() {
                     Ok(t) if t.is_symlink() => EntryKind::Symlink,
                     Ok(t) if t.is_dir() => EntryKind::Dir,
@@ -863,6 +935,10 @@ impl DirCache {
     /// The kind of `path`, following symlinks, or `None` if it does not exist
     /// exactly as spelled.
     pub fn stat(&self, path: &Path) -> Option<Stat> {
+        #[cfg(windows)]
+        if !self.permits_lookup(&normalize_if_needed(path)) {
+            return None;
+        }
         let r = self.stat_quiet(path);
         if self.record && r.is_none() {
             crate::record::missing(&normalize_if_needed(path));
@@ -882,6 +958,10 @@ impl DirCache {
     /// finds nothing at either, and goes on at another place for the first:
     /// where the link leads.
     pub fn stat_or_dangling(&self, path: &Path) -> Result<Stat, bool> {
+        #[cfg(windows)]
+        if !self.permits_lookup(&normalize_if_needed(path)) {
+            return Err(false);
+        }
         let r = self.stat_or_link(path);
         if self.record && r.is_err() {
             crate::record::missing(&normalize_if_needed(path));
@@ -891,6 +971,15 @@ impl DirCache {
 
     fn stat_or_link(&self, path: &Path) -> Result<Stat, bool> {
         let path = normalize_if_needed(path);
+        // The confined root is already canonical. Its parent is outside the
+        // checkout and must never be listed to establish the root's type.
+        #[cfg(windows)]
+        if self.base() == Some(path.as_ref()) && self.permits_lookup(&path) {
+            return Ok(Stat {
+                kind: FileKind::Dir,
+                is_symlink: false,
+            });
+        }
         let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
             // The root directory (or an empty path).
             return if path.as_os_str() == "/" {
@@ -944,6 +1033,17 @@ impl DirCache {
     /// spelling. Memoized per directory; costs one binary search per
     /// component on first use.
     pub fn dir_exact(&self, dir: &Path) -> bool {
+        // The graph builder already canonicalized the checkout root. Stop
+        // here rather than listing its parents to check their spelling.
+        #[cfg(windows)]
+        if self.confined() {
+            if !self.permits_lookup(dir) {
+                return false;
+            }
+            if self.base() == Some(dir) {
+                return true;
+            }
+        }
         let key = dir.as_os_str().as_bytes();
         if let Some(v) = self.exact_dirs.get(key) {
             return *v;
@@ -1011,6 +1111,10 @@ impl DirCache {
     /// case-insensitive matching of every component and reports
     /// [`Lookup::CaseMismatch`] with the on-disk spelling.
     pub fn lookup(&self, path: &Path) -> Lookup {
+        #[cfg(windows)]
+        if !self.permits_lookup(&normalize_if_needed(path)) {
+            return Lookup::Missing;
+        }
         let path = normalize_if_needed(path);
         if let Some(stat) = self.stat(&path) {
             return Lookup::Found(stat);
@@ -1052,6 +1156,10 @@ impl DirCache {
     /// this for paths whose last component is a symlink; [`DirCache::stat`]
     /// does so automatically.
     pub fn link_info(&self, path: &Path) -> Option<LinkInfo> {
+        #[cfg(windows)]
+        if self.confined() {
+            return None;
+        }
         let key = path.as_os_str().as_bytes();
         let slot = match self.links.get(key) {
             Some(s) => Arc::clone(&s),
@@ -1080,6 +1188,10 @@ impl DirCache {
     /// if `path` is not a symlink or cannot be read. Only call this for
     /// entries the listing reports as [`EntryKind::Symlink`].
     pub fn read_link(&self, path: &Path) -> Option<Arc<Path>> {
+        #[cfg(windows)]
+        if self.confined() {
+            return None;
+        }
         let key = path.as_os_str().as_bytes();
         let slot = match self.readlinks.get(key) {
             Some(s) => Arc::clone(&s),
@@ -1223,6 +1335,10 @@ impl DirCache {
     /// Symlinks to files are included; symlinks to directories are not
     /// descended into, which avoids cycles.
     pub fn walk_files(&self, dir: &Path, limit: usize) -> (Vec<PathBuf>, bool) {
+        #[cfg(windows)]
+        if !self.permits_lookup(&normalize_if_needed(dir)) {
+            return (Vec::new(), true);
+        }
         let mut out = Vec::new();
         let dir = normalize_if_needed(dir);
         if self.record {
@@ -1408,6 +1524,16 @@ impl LinkResolver {
     }
 }
 
+/// Repository-relative keys use `/` even when the filesystem uses `\`.
+pub fn graph_path(path: &Path) -> std::borrow::Cow<'_, str> {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    if text.contains('\\') {
+        return text.replace('\\', "/").into();
+    }
+    text
+}
+
 /// Lexically normalizes a path: removes `.` components and empty components,
 /// resolves `..` against the preceding component, and strips trailing slashes.
 ///
@@ -1415,6 +1541,31 @@ impl LinkResolver {
 /// relative path is kept. Symlinks are not consulted, matching Node's
 /// `path.resolve` semantics.
 pub fn normalize(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => (),
+                Component::ParentDir if out.file_name().is_some() => {
+                    out.pop();
+                }
+                Component::ParentDir if out.has_root() => (),
+                _ => out.push(component),
+            }
+        }
+        if out.as_os_str().is_empty() {
+            out.push(".");
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    normalize_bytes(path)
+}
+
+#[cfg(not(windows))]
+fn normalize_bytes(path: &Path) -> PathBuf {
     let bytes = path.as_os_str().as_bytes();
     let absolute = bytes.first() == Some(&b'/');
     let mut parts: Vec<&[u8]> = Vec::new();
@@ -1454,6 +1605,13 @@ pub fn join_normalize(base: &Path, rel: impl AsRef<Path>) -> PathBuf {
 
 /// Whether `path` would be changed by [`normalize`].
 pub fn needs_normalize(path: &Path) -> bool {
+    #[cfg(windows)]
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return true;
+    }
     let b = path.as_os_str().as_bytes();
     if b == b"/" {
         return false;
@@ -1479,6 +1637,35 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn confined_windows_lookups_stay_in_the_checkout() {
+        let cache = DirCache::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("repo");
+        fs::create_dir(&base).unwrap();
+        cache.confine(&base, []);
+        // Check non-local spellings with the pure predicate only.
+        for path in [
+            r"\\server.invalid\share\file",
+            r"\\?\UNC\server.invalid\share\file",
+            r"\\.\device",
+            r"C:relative",
+        ] {
+            assert!(!cache.permits_lookup(Path::new(path)));
+        }
+        let outside = tmp.path().join("outside.rs");
+        fs::write(&outside, "").unwrap();
+        assert!(cache.stat(&outside).is_none());
+        assert!(cache.list(tmp.path()).is_none());
+        assert!(cache.link_info(&outside).is_none());
+        assert!(cache.is_dir(&base));
+        assert_eq!(cache.stats().dirs_read, 0);
+        assert_eq!(cache.stats().links_resolved, 0);
+        fs::write(base.join("inside.rs"), "").unwrap();
+        assert!(cache.is_file(&base.join("inside.rs")));
+    }
 
     #[test]
     fn text_is_written_from_the_base() {

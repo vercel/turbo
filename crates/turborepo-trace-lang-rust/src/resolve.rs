@@ -107,6 +107,9 @@ impl RustResolver {
             let base = base_for(mod_rs);
             if by_path {
                 let p = normalize(&base.join(leaf));
+                if cx.names_host_path(&base, leaf) || cx.is_host_path(&p) {
+                    return None;
+                }
                 return cx.fs.is_file(&p).then_some(p);
             }
             let a = base.join(format!("{leaf}.rs"));
@@ -201,7 +204,7 @@ impl RustResolver {
                 }
                 return self.resolve_spec(
                     r,
-                    &Specifier::literal(rel.to_string_lossy()),
+                    &Specifier::literal(turborepo_trace_core::fs::graph_path(rel)),
                     &cx.options.base,
                     cx,
                 );
@@ -224,6 +227,9 @@ impl RustResolver {
         match spec {
             Specifier::Literal(s) => {
                 let path = normalize(&base.join(s.as_ref()));
+                if cx.names_host_path(base, s) || cx.is_host_path(&path) {
+                    return ASSET_RULES.resolve_path_in(r, s, base, cx);
+                }
                 let dir_kinds = matches!(r.kind, RefKind::Embed | RefKind::FsReadDir)
                     || r.phase == turborepo_trace_core::Phase::Build;
                 match cx.fs.stat(&path).map(|s| s.kind) {
