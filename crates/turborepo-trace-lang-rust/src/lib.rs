@@ -137,7 +137,7 @@ pub const ASSET_RULES: AssetRules = AssetRules {
 /// ([`names::names`]) and the test mark of its references
 /// (`RefFlags::TEST`). Part of [`Language::config_key`], so a change to it
 /// extracts every file again.
-const FACTS_VERSION: u32 = 4;
+const FACTS_VERSION: u32 = 5;
 
 /// Rust-specific options (cargo's flags). Including items and dependencies for
 /// every target is the shared [`TraceOptions::all_targets`] (`--all-targets`).

@@ -213,6 +213,56 @@ fn render() {
     assert_eq!(r.affected("docs/notes.md"), [""; 0]);
 }
 
+#[cfg(unix)]
+#[test]
+fn canonical_parent_removes_later_joins_lexically() {
+    let r = repo();
+    r.write(
+        RENDER,
+        r#"#[test]
+fn render() {
+    std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures").canonicalize().unwrap().join("alias")
+        .parent().unwrap().join("value.txt")).unwrap();
+}"#,
+    );
+    r.write("other/project/input.txt", "sample");
+    r.write("other/value.txt", "unrelated");
+    r.write("fixtures/value.txt", "actual");
+    std::os::unix::fs::symlink("../other/project", r.root.join("fixtures/alias")).unwrap();
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(r.affected("fixtures/value.txt"), [RENDER]);
+    assert!(r.affected("other/value.txt").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn canonical_parent_preserves_a_dynamic_filename() {
+    let r = repo();
+    // Isolate the pattern from the shared loader's unrelated computed read.
+    r.write(
+        LOADER,
+        "pub fn load(_: &std::path::Path) -> String { String::new() }",
+    );
+    r.write(
+        RENDER,
+        r#"fn render(case: &str) {
+    std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/alias").canonicalize().unwrap()
+        .parent().unwrap().join(format!("{case}.txt"))).unwrap();
+}
+#[test] fn example() { render("value"); }"#,
+    );
+    r.write("other/project/input.txt", "sample");
+    r.write("other/value.txt", "actual");
+    r.write("fixtures/value.txt", "unrelated");
+    std::os::unix::fs::symlink("../other/project", r.root.join("fixtures/alias")).unwrap();
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(r.affected("other/value.txt"), [RENDER]);
+    assert!(r.affected("fixtures/value.txt").is_empty());
+    assert!(r.affected("docs/notes.md").is_empty());
+}
+
 #[test]
 fn the_tests_of_a_crate_run_in_its_directory() {
     let r = repo();
