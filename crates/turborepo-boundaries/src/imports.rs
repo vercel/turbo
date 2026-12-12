@@ -637,14 +637,8 @@ pub(crate) fn check_package_import(
                 });
         }
 
-        if dependency_locations.ambient_modules.matches(import)
-            && !dependency_locations
-                .workspace_packages
-                .contains(package_node.as_package_name())
-        {
-            return None;
-        }
-
+        // A workspace package is declared, not an ambient one: check that first
+        // so an import of it does not spend the ambient matcher's budget.
         if !dependency_locations
             .workspace_packages
             .contains(package_node.as_package_name())
