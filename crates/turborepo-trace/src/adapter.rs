@@ -53,7 +53,7 @@ pub(crate) fn js_member_dirs(graph: &PackageGraph) -> Vec<String> {
 #[derive(Clone, Debug, Default)]
 pub struct Packages {
     members: Vec<String>,
-    cargo: BTreeSet<String>,
+    pub(crate) cargo: BTreeSet<String>,
     names: BTreeMap<String, String>,
 }
 

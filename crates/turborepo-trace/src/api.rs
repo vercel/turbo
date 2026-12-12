@@ -382,7 +382,7 @@ pub fn prefetch_requests(
 /// Selects the tests a change affects.
 #[tracing::instrument(skip_all)]
 pub fn affected(repo: &Repo<'_>, req: &AffectedRequest) -> Result<AffectedTests, Error> {
-    match select(repo, req, false)? {
+    match select(repo, req, SelectionPurpose::Report)? {
         Selection::Tests(tests) => Ok(tests),
         Selection::Unknown(why) => everything(repo, req, &why),
     }
@@ -398,7 +398,7 @@ pub fn affected_by_changes(
     repo: &Repo<'_>,
     req: &AffectedRequest,
 ) -> Result<Option<AffectedTests>, Error> {
-    match select(repo, req, true)? {
+    match select(repo, req, SelectionPurpose::InferredTask)? {
         Selection::Tests(tests) => Ok(Some(tests)),
         Selection::Unknown(why) => {
             tracing::debug!("no selection: {why}");
@@ -414,9 +414,17 @@ enum Selection {
     Unknown(String),
 }
 
-/// The selection of `req`. With `needs_change`, no change is a reason for no
-/// selection; else it selects no test.
-fn select(repo: &Repo<'_>, req: &AffectedRequest, needs_change: bool) -> Result<Selection, Error> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionPurpose {
+    Report,
+    InferredTask,
+}
+
+fn select(
+    repo: &Repo<'_>,
+    req: &AffectedRequest,
+    purpose: SelectionPurpose,
+) -> Result<Selection, Error> {
     supported()?;
     check_tests(req)?;
     check_refs(req)?;
@@ -444,7 +452,7 @@ fn select(repo: &Repo<'_>, req: &AffectedRequest, needs_change: bool) -> Result<
             }
         }
     };
-    if needs_change && changed == 0 {
+    if purpose == SelectionPurpose::InferredTask && changed == 0 {
         return Ok(Selection::Unknown("there is no change".to_owned()));
     }
     let doc = selection(cmd)?;
@@ -465,7 +473,51 @@ fn select(repo: &Repo<'_>, req: &AffectedRequest, needs_change: bool) -> Result<
             Some(&doc.reason.detail),
         )));
     }
+    #[cfg(feature = "rust")]
+    let doc = if purpose == SelectionPurpose::InferredTask && req.tests == ["cargo-test"] {
+        let mut doc = doc;
+        retain_workspace_targets(repo, &mut doc);
+        doc
+    } else {
+        doc
+    };
     Ok(Selection::Tests(report(repo, req, &doc, None)))
+}
+
+/// `cargo test --workspace` does not run a nested nonmember's own targets.
+/// Keep those files in the graph as inputs, and keep any target the enclosing
+/// member also declares. Without a readable member manifest, run as before.
+#[cfg(feature = "rust")]
+fn retain_workspace_targets(repo: &Repo<'_>, doc: &mut Document) {
+    use turborepo_trace_lang_rust::manifest::Manifest;
+
+    let fs = turborepo_trace_core::DirCache::new();
+    let mut targets = BTreeMap::new();
+    let root = repo.root.as_std_path();
+    for pkg in &mut doc.packages {
+        if pkg.selected.is_empty()
+            || !pkg.name.starts_with("crates:")
+            || repo.packages.cargo.contains(&pkg.dir)
+        {
+            continue;
+        }
+        let (owner, _) = containing_package(repo.packages, &pkg.dir);
+        if !repo.packages.cargo.contains(&owner) {
+            continue;
+        }
+        let Some(roots) = targets.entry(owner.clone()).or_insert_with(|| {
+            let dir = root.join(&owner);
+            let text = std::fs::read_to_string(dir.join("Cargo.toml")).ok()?;
+            let manifest = Manifest::parse(&dir, &text).ok()?;
+            manifest.is_package().then(|| manifest.targets(&fs))
+        }) else {
+            continue;
+        };
+        pkg.selected.retain(|test| {
+            let path = root.join(&test.path);
+            test.frameworks != ["cargo-test"] || roots.iter().any(|target| target.root == path)
+        });
+    }
 }
 
 /// Every test, each with `AllTestsChanged { description }`.

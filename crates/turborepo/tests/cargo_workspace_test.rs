@@ -2413,6 +2413,57 @@ fn workspace_test_command(dir: &Path) -> String {
     task["command"].as_str().expect("a command").to_owned()
 }
 
+#[cfg(unix)]
+#[test]
+fn test_inferred_workspace_test_distinguishes_fixture_crates_from_member_targets() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    let fixture = app.join("fixtures/demo");
+    fs::create_dir_all(fixture.join("src")).unwrap();
+    fs::write(
+        fixture.join("Cargo.toml"),
+        "[workspace]\n[package]\nname = 'demo'\nversion = '0.1.0'\n",
+    )
+    .unwrap();
+    let main = fixture.join("src/main.rs");
+    fs::write(&main, "fn main() {}\n").unwrap();
+    commit_changes(dir);
+
+    // `cargo test --workspace` does not run the nested workspace's binary.
+    fs::write(&main, "fn main() { println!(\"demo\"); }\n").unwrap();
+    assert_eq!(workspace_test_command(dir), "<OPT OUT>");
+
+    // The fixture can still be an input of a real workspace target.
+    let source = app.join("src/main.rs");
+    let original = fs::read_to_string(&source).unwrap();
+    fs::write(
+        &source,
+        "fn main() { let _ = include_str!(\"../fixtures/demo/src/main.rs\"); }\n",
+    )
+    .unwrap();
+    commit_changes(dir);
+    fs::write(&main, "fn main() {}\n").unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked --exclude lib-a"
+    );
+    fs::write(source, original).unwrap();
+
+    // A member can still register the same file as one of its own targets.
+    let manifest = app.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str("\n[[test]]\nname = 'demo'\npath = 'fixtures/demo/src/main.rs'\n");
+    fs::write(manifest, text).unwrap();
+    commit_changes(dir);
+    fs::write(&main, "#[test] fn demo() {}\n").unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked --exclude lib-a"
+    );
+}
+
 /// The inferred task that tests the whole workspace runs the crates whose
 /// tests the change can affect, and does not run when there is none. Without
 /// a change it runs every test. `turbo trace` selects the tests, so this is
