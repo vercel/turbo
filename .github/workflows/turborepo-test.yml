@@ -326,8 +326,7 @@ jobs:
 
       # Ask the inferred `turborepo-crates#test` task (`--dry=json`) which
       # crates the change can affect, then partition those crates across
-      # balanced shards without `cargo-nextest`. On Windows, `turbo trace` is
-      # not supported yet, so all non-trace crates are partitioned.
+      # balanced shards without `cargo-nextest`. Windows omits Unix-only suites.
       - name: Partition tests
         id: partition
         env:

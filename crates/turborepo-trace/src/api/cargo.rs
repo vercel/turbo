@@ -25,7 +25,9 @@ pub fn affected_cargo_packages(
     base: Option<String>,
     head: Option<String>,
 ) -> Result<Option<BTreeSet<String>>, Error> {
-    supported()?;
+    if !cfg!(windows) {
+        supported()?;
+    }
     if unsupported_config(repo).is_some() || members.is_empty() {
         return Ok(None);
     }
@@ -120,7 +122,7 @@ impl TestPlan {
         let mut deps = BTreeMap::<String, BTreeSet<_>>::new();
         let path = |unit: &Unit| -> anyhow::Result<String> {
             let path = Path::new(&unit.target.src_path).strip_prefix(root)?;
-            Ok(path.to_string_lossy().into_owned())
+            Ok(turborepo_trace_core::fs::graph_path(path).into_owned())
         };
         for i in graph.roots {
             let unit = graph.units.get(i).context("invalid Cargo root")?;

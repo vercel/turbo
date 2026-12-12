@@ -357,7 +357,7 @@ impl CargoProject {
             {
                 let rel = dir
                     .strip_prefix(cur)
-                    .map(|r| r.to_string_lossy().into_owned())
+                    .map(|r| turborepo_trace_core::fs::graph_path(r).into_owned())
                     .unwrap_or_default();
                 let excluded = w.exclude.iter().any(|e| {
                     rel == e.trim_end_matches('/')
@@ -413,7 +413,7 @@ impl CargoProject {
                     for dir in self.glob_dirs(root, pat) {
                         let rel = dir
                             .strip_prefix(root)
-                            .map(|r| r.to_string_lossy().into_owned())
+                            .map(|r| turborepo_trace_core::fs::graph_path(r).into_owned())
                             .unwrap_or_default();
                         let excluded = w.exclude.iter().any(|e| rel == e.trim_end_matches('/'));
                         if !excluded

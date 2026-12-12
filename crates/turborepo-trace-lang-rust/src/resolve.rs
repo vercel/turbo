@@ -201,7 +201,7 @@ impl RustResolver {
                 }
                 return self.resolve_spec(
                     r,
-                    &Specifier::literal(rel.to_string_lossy()),
+                    &Specifier::literal(turborepo_trace_core::fs::graph_path(rel)),
                     &cx.options.base,
                     cx,
                 );

@@ -5,11 +5,8 @@
 //
 //   node scripts/partition-rust-tests.mjs --shard 1/3
 //
-// On macOS and Linux, asks `turbo run test --filter=turborepo-crates --dry=json`
-// which crates the change can affect (using Turborepo's built-in `turbo trace`
-// narrowing on the inferred Cargo workspace test task). On Windows, where
-// `turbo trace` is not supported yet, runs every workspace crate except the
-// Unix-only `turborepo-trace*` crates.
+// Ask the inferred Cargo workspace test task which crates the change can
+// affect. Windows still omits the Unix-only trace suites after selection.
 //
 // Prints `-p <crate> ...` for `turborepo-crates#test:shard`, or `skip` when
 // the shard has no selected crate.
@@ -150,20 +147,18 @@ function main() {
     .sort();
 
   let selected = allCrates;
-  if (!windows) {
-    try {
-      const dryRun = turbo([
-        "run",
-        "test",
-        "--filter=turborepo-crates",
-        "--dry=json"
-      ]);
-      selected = cratesFromDryRun(dryRun, allCrates);
-    } catch (error) {
-      console.error(
-        `::warning::Falling back to all crates (${error.message})`
-      );
-    }
+  try {
+    const dryRun = turbo([
+      "run",
+      "test",
+      "--filter=turborepo-crates",
+      "--dry=json"
+    ]);
+    selected = cratesFromDryRun(dryRun, allCrates);
+  } catch (error) {
+    console.error(
+      `::warning::Falling back to all crates (${error.message})`
+    );
   }
 
   const args = cargoShardArgs({ crates: selected, shard, total, windows });

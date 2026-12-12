@@ -2395,7 +2395,6 @@ fn test_root_javascript_dependency_change_does_not_affect_cargo_tasks() {
 
 /// The fixture is outside the checkout, so rustup cannot see the repo's
 /// nightly override. Use the same toolchain that built the tests.
-#[cfg(unix)]
 fn inferred_test_run(dir: &Path, args: &[&str]) -> std::process::Output {
     let toolchain = active_rustup_toolchain().expect("test toolchain is managed by rustup");
     run_turbo_with_env(
@@ -2407,7 +2406,6 @@ fn inferred_test_run(dir: &Path, args: &[&str]) -> std::process::Output {
 
 /// The command of `acme#test` in a dry run, with `HEAD` as the base revision
 /// of the change.
-#[cfg(unix)]
 fn workspace_test_command(dir: &Path) -> String {
     let output = inferred_test_run(dir, &["run", "acme#test", "--dry-run=json"]);
     assert!(output.status.success(), "dry run failed: {output:?}");
@@ -2421,7 +2419,32 @@ fn workspace_test_command(dir: &Path) -> String {
     task["command"].as_str().expect("a command").to_owned()
 }
 
-#[cfg(unix)]
+#[test]
+fn test_inferred_workspace_test_tracks_runtime_fixture_reads() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    fs::create_dir_all(app.join("fixtures")).unwrap();
+    let fixture = app.join("fixtures/example.txt");
+    fs::write(&fixture, "initial").unwrap();
+    fs::write(
+        app.join("src/main.rs"),
+        r#"fn main() {}
+#[test]
+fn reads_fixture() {
+    std::fs::read_to_string("fixtures/example.txt").unwrap();
+}"#,
+    )
+    .unwrap();
+    commit_changes(dir);
+    fs::write(fixture, "changed").unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked --exclude lib-a"
+    );
+}
+
 #[test]
 fn test_inferred_workspace_test_keeps_test_inputs_out_of_normal_builds() {
     let tempdir = cargo_tempdir();
@@ -2443,7 +2466,6 @@ fn test_inferred_workspace_test_keeps_test_inputs_out_of_normal_builds() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn test_inferred_workspace_test_uses_cargos_active_targets() {
     let tempdir = cargo_tempdir();
@@ -2477,7 +2499,6 @@ fn test_inferred_workspace_test_uses_cargos_active_targets() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn test_inferred_workspace_test_distinguishes_fixture_crates_from_member_targets() {
     let tempdir = cargo_tempdir();
@@ -2530,9 +2551,7 @@ fn test_inferred_workspace_test_distinguishes_fixture_crates_from_member_targets
 
 /// The inferred task that tests the whole workspace runs the crates whose
 /// tests the change can affect, and does not run when there is none. Without
-/// a change it runs every test. `turbo trace` selects the tests, so this is
-/// Unix only.
-#[cfg(unix)]
+/// a change it runs every test.
 #[test]
 fn test_inferred_workspace_test_runs_the_affected_crates() {
     let tempdir = cargo_tempdir();
@@ -2576,6 +2595,7 @@ fn test_inferred_workspace_test_runs_the_affected_crates() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(output.status.success(), "test failed: {combined}");
+    let combined = combined.replace('\\', "/");
     assert!(
         combined.contains("affected tests: acme#test runs the tests of 2 of 3 crates"),
         "the narrowing is reported: {combined}"

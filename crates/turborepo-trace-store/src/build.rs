@@ -442,8 +442,9 @@ impl Listings {
             return;
         }
         self.entries.retain(|(d, _), _| {
-            d.strip_prefix(repo)
-                .map_or(true, |r| !changed.under(&r.to_string_lossy()))
+            d.strip_prefix(repo).map_or(true, |r| {
+                !changed.under(&turborepo_trace_core::fs::graph_path(r))
+            })
         });
     }
 
@@ -1463,7 +1464,7 @@ fn tree_part(
     let rel = |p: &Path| -> Option<String> {
         p.strip_prefix(&cx.repo)
             .ok()
-            .map(|r| r.to_string_lossy().into_owned())
+            .map(|r| turborepo_trace_core::fs::graph_path(r).into_owned())
     };
     let mut exact: Vec<u64> = walked
         .iter()
@@ -1689,7 +1690,7 @@ pub(crate) fn found_digest(cx: &Cx, p: &Path) -> u128 {
         "first party"
     });
     if let Ok(rel) = p.strip_prefix(&cx.repo) {
-        let def = &cx.ws.packages[cx.ws.owner(&rel.to_string_lossy())];
+        let def = &cx.ws.packages[cx.ws.owner(&turborepo_trace_core::fs::graph_path(rel))];
         h.str(&def.name);
         h.str(&def.root);
     }
@@ -2945,7 +2946,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
         let dirs: Vec<&PathBuf> = cx.walked_dirs.iter().collect();
         dirs.par_iter()
             .filter_map(|d| {
-                let rel = d.strip_prefix(&cx.repo).ok()?.to_string_lossy();
+                let rel = turborepo_trace_core::fs::graph_path(d.strip_prefix(&cx.repo).ok()?);
                 let k = dir_hash(&rel);
                 match cx.fs().cached_listing(d) {
                     Some(l) => Some((k, listing_digest(&l))),
@@ -3880,7 +3881,7 @@ impl TargetCx<'_> {
             }
         }
         if let Ok(rel) = path.strip_prefix(repo) {
-            let rel = rel.to_string_lossy();
+            let rel = turborepo_trace_core::fs::graph_path(rel);
             let owner = cx.ws.owner(&rel);
             if Some(owner) == self.own {
                 let prel = rel_to(self.root_abs, repo, path);

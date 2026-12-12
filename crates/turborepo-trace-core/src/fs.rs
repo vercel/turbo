@@ -1408,6 +1408,16 @@ impl LinkResolver {
     }
 }
 
+/// Repository-relative keys use `/` even when the filesystem uses `\`.
+pub fn graph_path(path: &Path) -> std::borrow::Cow<'_, str> {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    if text.contains('\\') {
+        return text.replace('\\', "/").into();
+    }
+    text
+}
+
 /// Lexically normalizes a path: removes `.` components and empty components,
 /// resolves `..` against the preceding component, and strips trailing slashes.
 ///
@@ -1415,6 +1425,31 @@ impl LinkResolver {
 /// relative path is kept. Symlinks are not consulted, matching Node's
 /// `path.resolve` semantics.
 pub fn normalize(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        let mut out = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::CurDir => (),
+                Component::ParentDir if out.file_name().is_some() => {
+                    out.pop();
+                }
+                Component::ParentDir if out.has_root() => (),
+                _ => out.push(component),
+            }
+        }
+        if out.as_os_str().is_empty() {
+            out.push(".");
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    normalize_bytes(path)
+}
+
+#[cfg(not(windows))]
+fn normalize_bytes(path: &Path) -> PathBuf {
     let bytes = path.as_os_str().as_bytes();
     let absolute = bytes.first() == Some(&b'/');
     let mut parts: Vec<&[u8]> = Vec::new();
@@ -1454,6 +1489,13 @@ pub fn join_normalize(base: &Path, rel: impl AsRef<Path>) -> PathBuf {
 
 /// Whether `path` would be changed by [`normalize`].
 pub fn needs_normalize(path: &Path) -> bool {
+    #[cfg(windows)]
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return true;
+    }
     let b = path.as_os_str().as_bytes();
     if b == b"/" {
         return false;

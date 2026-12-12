@@ -27,7 +27,7 @@ impl AffectedTests for CargoAffectedTests {
             .iter()
             .filter(|task| is_cargo_workspace_test(&task.argv))
             .collect();
-        if cargo.is_empty() || turborepo_trace::supported().is_err() {
+        if cargo.is_empty() {
             return narrowed;
         }
 
