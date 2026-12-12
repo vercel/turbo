@@ -111,6 +111,37 @@ fn nested_cargo_builds_only_watch_their_own_workspace() {
 }
 
 #[test]
+fn nested_cargo_tools_inherit_configs_above_the_workspace() {
+    let mut files = cargo_files(CARGO_TURBO);
+    files.extend([
+        ("rustfmt.toml", "max_width = 90\n"),
+        (
+            "fixtures/.clippy.toml",
+            "too-many-arguments-threshold = 8\n",
+        ),
+        (
+            "fixtures/nested/Cargo.toml",
+            "[workspace]\nmembers = ['inner']\n",
+        ),
+        (
+            "fixtures/nested/inner/Cargo.toml",
+            "[package]\nname = 'inner'\nversion = '0.1.0'\n",
+        ),
+        ("fixtures/nested/inner/src/lib.rs", ""),
+    ]);
+    let root = repo("nested-config", &files);
+    let package = "fixtures/nested/inner";
+    let set = tasks(&root, &[".", package]);
+    for (task, config) in [
+        ("format", "rustfmt.toml"),
+        ("lint", "fixtures/.clippy.toml"),
+    ] {
+        let inputs = &get(&set, package, task).spec.inputs;
+        assert!(inputs.contains(&root.join(config)), "{task}: {inputs:?}");
+    }
+}
+
+#[test]
 fn cargo_task_discovery_respects_the_hosts_resolved_members() {
     let mut files = cargo_files(CARGO_TURBO);
     files.push((

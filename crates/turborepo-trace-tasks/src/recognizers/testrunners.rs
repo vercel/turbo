@@ -915,6 +915,25 @@ impl Recognizer for Cargo {
         ] {
             out.input(root.join(n));
         }
+        // rustfmt and Clippy search past workspace boundaries. Record missing
+        // candidates too: adding a nearer config changes what the tool reads.
+        let inherited = match sub {
+            "fmt" => Some(["rustfmt.toml", ".rustfmt.toml"]),
+            "clippy" => Some(["clippy.toml", ".clippy.toml"]),
+            _ => None,
+        };
+        if let Some(names) = inherited {
+            for dir in crate_dir
+                .ancestors()
+                .take_while(|p| p.starts_with(cx.repo_root))
+            {
+                if dir != root {
+                    for name in names {
+                        out.input(dir.join(name));
+                    }
+                }
+            }
+        }
         out.membership(root.clone(), "**/*.rs", "cargo workspace sources");
         out.membership(root.clone(), "**/Cargo.toml", "cargo workspace manifests");
         if sub != "fmt" {
