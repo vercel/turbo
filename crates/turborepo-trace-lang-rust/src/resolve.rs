@@ -11,8 +11,8 @@ use std::{
 };
 
 use turborepo_trace_core::{
-    Base, DirCache, EnvRoot, Externals, ExtraEdge, FileId, PackageIdentity, Phase, RawRef, RefKind,
-    Resolution, ResolveCx, Resolver, Specifier, Target, Uncertainty, UncertaintyKind,
+    Base, DirCache, EnvRoot, Externals, ExtraEdge, FileId, PackageIdentity, Part, Phase, RawRef,
+    RefKind, Resolution, ResolveCx, Resolver, Specifier, Target, Uncertainty, UncertaintyKind,
     fs::{FileKind, normalize},
     resolve_path::{
         MissingAsset,
@@ -153,6 +153,60 @@ impl RustResolver {
     /// anchor such as the crate root), through the shared asset rules with
     /// an explicit base directory.
     fn resolve_file(&self, r: &RawRef<'_>, base: &Path, cx: &ResolveCx<'_>) -> Resolution {
+        // A lexical normalization would turn `alias/../file` into `file`
+        // beside the link instead of beside its destination.
+        let prefix = match &r.spec {
+            Specifier::Literal(s) => Some(s.as_ref()),
+            Specifier::Pattern(parts) => match parts.first() {
+                Some(Part::Lit(s)) => s.rsplit_once('/').map(|(dir, _)| dir),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(s) = prefix
+            && s.contains("/..")
+            && !cx.names_host_path(base, s)
+        {
+            let mut dir = base.to_owned();
+            let mut linked = false;
+            for component in Path::new(s).components() {
+                if component == std::path::Component::ParentDir {
+                    // The parent step discards this path. Its destination is
+                    // still a cache input, even before it becomes a symlink.
+                    turborepo_trace_core::record::link(&dir);
+                    let real = cx.fs.canonicalize(&dir);
+                    for (link, _) in &real.links {
+                        turborepo_trace_core::record::link(link);
+                        linked = true;
+                    }
+                    dir = real.path;
+                    dir.pop();
+                    if cx.is_host_path(&dir) {
+                        return computed_specifier(r, &r.spec);
+                    }
+                } else {
+                    dir.push(component);
+                }
+            }
+            if linked {
+                let Ok(rel) = dir.strip_prefix(&cx.options.base) else {
+                    return computed_specifier(r, &r.spec);
+                };
+                if let Specifier::Pattern(parts) = &r.spec {
+                    let mut parts = parts.clone();
+                    if let Part::Lit(first) = &mut parts[0] {
+                        *first = format!(".{}", &first[s.len()..]).into();
+                    }
+                    return self.resolve_spec(r, &Specifier::Pattern(parts), &dir, cx);
+                }
+                return self.resolve_spec(
+                    r,
+                    &Specifier::literal(rel.to_string_lossy()),
+                    &cx.options.base,
+                    cx,
+                );
+            }
+        }
         self.resolve_spec(r, &r.spec, base, cx)
     }
 
