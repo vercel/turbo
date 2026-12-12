@@ -856,6 +856,9 @@ struct CargoWorkspaceDetails {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CargoTaskContract {
+    /// Only the aggregate runs `cargo test --workspace`. Package IDs are
+    /// opaque: join them to the unit graph, never parse them as URLs.
+    pub(crate) members: Option<Arc<HashMap<String, String>>>,
     repo_root: AbsoluteSystemPathBuf,
     package: CargoPackageDetails,
     workspace: Option<CargoWorkspaceDetails>,
@@ -868,6 +871,7 @@ impl CargoTaskContract {
         workspace: Option<CargoWorkspaceDetails>,
     ) -> Self {
         Self {
+            members: None,
             repo_root,
             package,
             workspace,
@@ -2019,11 +2023,12 @@ impl RepositoryContributor for CargoContributor {
                 };
                 let workspace_native_tasks =
                     native_tasks_for_package(&workspace_package_details, &workspace_name);
-                let task_contract = CargoTaskContract::new(
+                let mut task_contract = CargoTaskContract::new(
                     self.repo_root.clone(),
                     workspace_package_details.clone(),
                     workspace_contract_details.clone(),
                 );
+                task_contract.members = Some(Arc::new(workspace.member_ids));
                 crate_names.sort();
                 let relationships = crate_names
                     .into_iter()
@@ -2171,6 +2176,7 @@ impl CargoCrate {
 /// user-declared workspace name.
 #[derive(Debug)]
 pub struct DiscoveredWorkspace {
+    member_ids: HashMap<String, String>,
     /// The workspace's name from `[workspace.metadata] name`, validated
     /// against the crate set when present. Not required at this layer —
     /// it only becomes mandatory when the workspace package is actually
@@ -2616,6 +2622,7 @@ fn discover_crates_from_manifests(
     let root_manifest_path = repo_root.join_component(CARGO_TOML);
     if !root_manifest_path.exists() {
         return Ok(DiscoveredWorkspace {
+            member_ids: HashMap::new(),
             name: None,
             crates: Vec::new(),
             has_packages: false,
@@ -2712,6 +2719,7 @@ pub fn discover_crates(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWorks
     let root_manifest_path = repo_root.join_component(CARGO_TOML);
     if !root_manifest_path.exists() {
         return Ok(DiscoveredWorkspace {
+            member_ids: HashMap::new(),
             name: None,
             crates: Vec::new(),
             has_packages: false,
@@ -2748,11 +2756,15 @@ fn workspace_from_metadata(
     let has_packages = !metadata.workspace_members.is_empty();
     let name = workspace_name(metadata)?;
     let target_directory = metadata_path(&metadata.target_directory);
-    let packages = metadata
+    let packages: Vec<_> = metadata
         .packages
         .iter()
         .filter(|package| metadata.workspace_members.contains(&package.id))
         .cloned()
+        .collect();
+    let member_ids = packages
+        .iter()
+        .map(|p| (p.id.clone(), p.name.clone()))
         .collect();
     let crates = connect_crates(parse_members(repo_root, packages));
 
@@ -2770,6 +2782,7 @@ fn workspace_from_metadata(
     }
 
     Ok(DiscoveredWorkspace {
+        member_ids,
         name,
         crates,
         has_packages,

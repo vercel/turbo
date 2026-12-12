@@ -1,53 +1,22 @@
-//! The tests of a run that a change can affect, selected by `turbo trace`.
-//!
-//! `turbo trace affected` selects test files: for Rust, the crate roots of
-//! unit and integration tests. A test task runs a command, and what narrows a
-//! command is the runner's own arguments. What is narrowed here:
-//!
-//! | Inferred command | Narrowed to |
-//! |---|---|
-//! | `cargo test --workspace --locked` | `--exclude <crate>` for every crate of the workspace without a selected test. The task does not run when no crate has one |
-//!
-//! A crate with one selected test runs all of its tests: the selection is by
-//! test file, the narrowing by crate. Every other task runs as it is. So does
-//! every task when there is nothing to select with: on a platform `turbo
-//! trace` does not support, without a change, when the changes cannot be
-//! read, when the selection fails, and when it selects every test.
-//!
-//! The changes are those `turbo trace affected` reads without arguments: from
-//! `TURBO_SCM_BASE` (else the base of the pull request in GitHub Actions,
-//! else the merge base with the default branch) to `TURBO_SCM_HEAD` (else the
-//! working tree).
+//! Narrow only the inferred `cargo test --workspace --locked` task. Cargo's
+//! nightly unit graph supplies targets and compilation dependencies. Trace
+//! supplies file inputs. Without either, keep the original command.
 
 use std::{
     collections::{BTreeSet, HashMap},
     env,
 };
 
-use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::package_graph::PackageName;
 use turborepo_run::affected_tests::{
     AffectedTests, AffectedTestsContext, InferredCommand, Narrowed,
 };
 use turborepo_task_id::TaskId;
-use turborepo_trace::{AffectedRequest, Changes, Packages, Repo};
+use turborepo_trace::{Packages, Repo};
 
-/// The framework of `turbo trace` whose tests `cargo test` runs.
-const CARGO_TEST: &str = "cargo-test";
+pub(crate) struct CargoAffectedTests;
 
-/// Narrows test tasks with the selection of `turbo trace affected`.
-pub(crate) struct TraceAffectedTests {
-    /// Where turbo was invoked.
-    cwd: AbsoluteSystemPathBuf,
-}
-
-impl TraceAffectedTests {
-    pub(crate) fn new(cwd: AbsoluteSystemPathBuf) -> Self {
-        Self { cwd }
-    }
-}
-
-impl AffectedTests for TraceAffectedTests {
+impl AffectedTests for CargoAffectedTests {
     fn narrow(
         &self,
         cx: &AffectedTestsContext<'_>,
@@ -65,50 +34,40 @@ impl AffectedTests for TraceAffectedTests {
         let packages = Packages::new(cx.package_graph);
         let repo = Repo {
             root: cx.repo_root,
-            cwd: &self.cwd,
+            cwd: cx.repo_root,
             packages: &packages,
             scm: cx.scm,
             root_turbo_json: cx.root_turbo_json,
             cache_dir: cx.cache_dir,
         };
         let env_ref = |name: &str| env::var(name).ok().filter(|value| !value.is_empty());
-        let request = AffectedRequest {
-            changes: Changes::Scm {
-                base: env_ref("TURBO_SCM_BASE"),
-                head: env_ref("TURBO_SCM_HEAD"),
-            },
-            tests: vec![CARGO_TEST.to_owned()],
-            strict: false,
-            packages: None,
-        };
-        // The library is synchronous and CPU-bound (rayon inside).
-        let selection = turborepo_rayon_compat::block_in_place(|| {
-            turborepo_trace::affected_by_changes(&repo, &request)
-        });
-        let selection = match selection {
-            Ok(Some(selection)) => selection,
-            // Without a change there is nothing to select with, and asking
-            // for the tests means running them: a checkout of the default
-            // branch, a repository that is not git's, a clone without the
-            // base.
-            Ok(None) => return narrowed,
-            Err(error) => {
-                note(format!("affected tests: {error}; every test runs"));
-                return narrowed;
-            }
-        };
-
         for task in cargo {
-            // The crates of the task's workspace: the packages with a manifest
-            // below the directory of the task's package.
-            let crates = workspace_crates(cx, task.id);
-            let Some(selected) = selected_crates(&selection, &crates) else {
-                tracing::debug!(
-                    "affected tests: every test is selected; {} runs as it is",
-                    task.id
-                );
+            let Some(context) = cx
+                .package_graph
+                .package_task_context(&PackageName::from(task.id.package()))
+            else {
                 continue;
             };
+            let Some(members) = context.task_contract().cargo_workspace_members() else {
+                continue;
+            };
+            let selection = turborepo_rayon_compat::block_in_place(|| {
+                turborepo_trace::affected_cargo_packages(
+                    &repo,
+                    members,
+                    env_ref("TURBO_SCM_BASE"),
+                    env_ref("TURBO_SCM_HEAD"),
+                )
+            });
+            let selected = match selection {
+                Ok(Some(selected)) => selected,
+                Ok(None) => continue,
+                Err(error) => {
+                    note(format!("affected tests: {error}; every test runs"));
+                    continue;
+                }
+            };
+            let crates = members.values().cloned().collect();
             let result = narrow_cargo_test(&crates, &selected);
             match &result {
                 Narrowed::Args(_) => note(format!(
@@ -133,79 +92,10 @@ fn note(message: String) {
     turborepo_stdio::stderrln!("{message}");
 }
 
-/// The names of the crates of the Cargo workspace that the package of `task`
-/// is the root of.
-fn workspace_crates(cx: &AffectedTestsContext<'_>, task: &TaskId<'_>) -> BTreeSet<String> {
-    let own = PackageName::from(task.package());
-    let directories: Vec<_> = cx.package_graph.package_scope_directories().collect();
-    let Some(root) = directories
-        .iter()
-        .find(|(name, _)| *name == own)
-        .map(|(_, directory)| cx.repo_root.resolve(directory))
-    else {
-        return BTreeSet::new();
-    };
-    directories
-        .iter()
-        .filter_map(|(name, directory)| {
-            let directory = cx.repo_root.resolve(directory);
-            // Not the workspace's own directory: its manifest is the
-            // workspace's, whichever packages are there.
-            (directory != root
-                && directory.as_std_path().starts_with(root.as_std_path())
-                && directory.join_component("Cargo.toml").exists())
-            .then(|| name.to_string())
-        })
-        .collect()
-}
-
 /// Whether `argv` is the inferred command that runs the tests of a whole
 /// Cargo workspace.
 fn is_cargo_workspace_test(argv: &[String]) -> bool {
-    matches!(
-        argv,
-        [cargo, test, rest @ ..]
-            if cargo == "cargo" && test == "test" && rest.iter().any(|arg| arg == "--workspace")
-    )
-}
-
-/// The crates of `crates` with a selected test. `None`: the selection cannot
-/// be narrowed to crates, and every test runs.
-fn selected_crates(
-    selection: &turborepo_trace::AffectedTests,
-    crates: &BTreeSet<String>,
-) -> Option<BTreeSet<String>> {
-    if selection.run_all {
-        return None;
-    }
-    let mut selected = BTreeSet::new();
-    // A task whose tests the selection does not list runs whole.
-    for task in &selection.uncovered_tasks {
-        if crates.contains(&task.package) {
-            selected.insert(task.package.clone());
-        }
-    }
-    for test in &selection.items {
-        match test.framework.as_deref() {
-            Some(CARGO_TEST) => {
-                // A test of a crate that is in no workspace this knows cannot
-                // be placed.
-                if !crates.contains(&test.package) {
-                    return None;
-                }
-                selected.insert(test.package.clone());
-            }
-            Some(_) => {}
-            // A file no framework lists always runs: with its crate, if it is
-            // in one.
-            None => {
-                if crates.contains(&test.package) {
-                    selected.insert(test.package.clone());
-                }
-            }
-        }
-    }
-    Some(selected)
+    argv == ["cargo", "test", "--workspace", "--locked"]
 }
 
 /// What `cargo test --workspace` is narrowed to when only the crates of
@@ -225,8 +115,6 @@ fn narrow_cargo_test(crates: &BTreeSet<String>, selected: &BTreeSet<String>) -> 
 
 #[cfg(test)]
 mod tests {
-    use turborepo_trace::{AffectedTest, Reason, UncoveredTask};
-
     use super::*;
 
     fn argv(command: &str) -> Vec<String> {
@@ -235,28 +123,6 @@ mod tests {
 
     fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
-    }
-
-    fn test(path: &str, package: &str, framework: Option<&str>) -> AffectedTest {
-        AffectedTest {
-            path: path.to_owned(),
-            package: package.to_owned(),
-            task: None,
-            framework: framework.map(str::to_owned),
-            reason: Reason::FileChanged {
-                file_path: path.to_owned(),
-            },
-        }
-    }
-
-    fn selection(items: Vec<AffectedTest>) -> turborepo_trace::AffectedTests {
-        turborepo_trace::AffectedTests {
-            items,
-            uncovered_tasks: Vec::new(),
-            run_all: false,
-            run_whole: Vec::new(),
-            unselected: Vec::new(),
-        }
     }
 
     #[test]
@@ -273,53 +139,6 @@ mod tests {
         ] {
             assert!(!is_cargo_workspace_test(&argv(no)), "{no}");
         }
-    }
-
-    #[test]
-    fn the_crates_of_the_selected_tests() {
-        let crates = set(&["a", "b", "c"]);
-        let selected = selected_crates(
-            &selection(vec![
-                test("crates/a/src/lib.rs", "a", Some(CARGO_TEST)),
-                test("crates/a/tests/it.rs", "a", Some(CARGO_TEST)),
-                test("crates/c/src/lib.rs", "c", Some(CARGO_TEST)),
-                // Another runner's test, and a file no framework lists.
-                test("packages/web/a.test.ts", "web", Some("jest")),
-                test("docs/x.spec.md", "docs", None),
-            ]),
-            &crates,
-        );
-        assert_eq!(selected, Some(set(&["a", "c"])));
-    }
-
-    #[test]
-    fn a_selection_that_cannot_be_narrowed() {
-        let crates = set(&["a", "b"]);
-        let mut all = selection(vec![test("crates/a/src/lib.rs", "a", Some(CARGO_TEST))]);
-        all.run_all = true;
-        assert_eq!(selected_crates(&all, &crates), None);
-        // A Rust test of a crate that is not in the workspace.
-        let elsewhere = selection(vec![test("other/src/lib.rs", "other", Some(CARGO_TEST))]);
-        assert_eq!(selected_crates(&elsewhere, &crates), None);
-    }
-
-    #[test]
-    fn a_task_that_must_run_whole_selects_its_crate() {
-        let crates = set(&["a", "b"]);
-        let mut whole = selection(Vec::new());
-        whole.uncovered_tasks = vec![
-            UncoveredTask {
-                task: "b#test".to_owned(),
-                package: "b".to_owned(),
-                description: String::new(),
-            },
-            UncoveredTask {
-                task: "web#test".to_owned(),
-                package: "web".to_owned(),
-                description: String::new(),
-            },
-        ];
-        assert_eq!(selected_crates(&whole, &crates), Some(set(&["b"])));
     }
 
     #[test]

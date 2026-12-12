@@ -230,6 +230,13 @@ pub(crate) fn open(loc: &GraphLoc, no_refresh: bool, stats: bool) -> Result<Grap
 /// to their suppliers (`crate::xfile`; `TURBO_TRACE_DEBUG_BIND=0` turns that
 /// off).
 pub(crate) fn derived(g: &Graph, stats: bool) -> Result<turborepo_trace_graph::Patched<'_, Graph>> {
+    Ok(turborepo_trace_graph::Patched::new(
+        g,
+        derived_patch(g, stats)?,
+    ))
+}
+
+pub(crate) fn derived_patch(g: &Graph, stats: bool) -> Result<turborepo_trace_graph::Patch> {
     let t = Instant::now();
     let hints_path = turborepo_trace_core::debug::var_os("HINTS")
         .filter(|p| !p.is_empty())
@@ -305,7 +312,7 @@ pub(crate) fn derived(g: &Graph, stats: bool) -> Result<turborepo_trace_graph::P
             t.elapsed().as_secs_f64() * 1e3
         );
     }
-    Ok(turborepo_trace_graph::Patched::new(g, patch))
+    Ok(patch)
 }
 
 /// [`open`], also returning the refresh report (`None` with `no_refresh`).
