@@ -171,6 +171,9 @@ impl RustResolver {
             let mut linked = false;
             for component in Path::new(s).components() {
                 if component == std::path::Component::ParentDir {
+                    // The parent step discards this path. Its destination is
+                    // still a cache input, even before it becomes a symlink.
+                    turborepo_trace_core::record::link(&dir);
                     let real = cx.fs.canonicalize(&dir);
                     for (link, _) in &real.links {
                         turborepo_trace_core::record::link(link);

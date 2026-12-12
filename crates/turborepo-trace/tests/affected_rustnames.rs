@@ -215,6 +215,60 @@ fn render() {
 
 #[cfg(unix)]
 #[test]
+fn canonical_parent_refreshes_when_a_directory_becomes_a_link() {
+    let r = repo();
+    r.write(
+        LOADER,
+        "pub fn load(_: &std::path::Path) -> String { String::new() }",
+    );
+    r.write(
+        RENDER,
+        r#"#[test]
+fn render() {
+    std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/alias").canonicalize().unwrap()
+        .parent().unwrap().join("value.txt")).unwrap();
+}"#,
+    );
+    let alias = r.root.join("fixtures/alias");
+    std::fs::create_dir(&alias).unwrap();
+    r.write("other/project/input.txt", "sample");
+    r.write("other/value.txt", "new");
+    r.write("fixtures/value.txt", "old");
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(r.affected("fixtures/value.txt"), [RENDER]);
+    assert!(r.affected("other/value.txt").is_empty());
+
+    std::fs::remove_dir(&alias).unwrap();
+    std::os::unix::fs::symlink("../other/project", &alias).unwrap();
+    r.run(&["graph", "build"], &[]);
+    r.write("other/value.txt", "changed");
+    r.write("changes.txt", "M\tother/value.txt\n");
+    let strict = r.run(
+        &[
+            "affected",
+            "--no-refresh",
+            "--strict",
+            "--tests",
+            "cargo-test",
+            "--changed-from",
+            "changes.txt",
+        ],
+        &[],
+    );
+    assert!(strict.lines().any(|path| path == RENDER), "{strict}");
+    assert_eq!(r.affected("other/value.txt"), [RENDER]);
+    assert!(r.affected("fixtures/value.txt").is_empty());
+
+    std::fs::remove_file(&alias).unwrap();
+    std::fs::create_dir(&alias).unwrap();
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(r.affected("fixtures/value.txt"), [RENDER]);
+    assert!(r.affected("other/value.txt").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
 fn canonical_parent_removes_later_joins_lexically() {
     let r = repo();
     r.write(
