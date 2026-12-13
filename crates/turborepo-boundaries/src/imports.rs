@@ -1075,20 +1075,31 @@ mod test {
         };
 
         let span = SourceSpan::new(0.into(), file_content.len());
-        let result = check_package_import(
-            import,
-            ImportKind::StaticValue,
-            span,
-            &file_path,
-            &file_content,
-            dependency_locations,
-            &resolver,
-        );
+        for (import_kind, expect_diagnostic) in [
+            (ImportKind::StaticValue, true),
+            (ImportKind::DynamicValue, true),
+            (ImportKind::Require, true),
+            (ImportKind::TypeOnly, false),
+        ] {
+            let result = check_package_import(
+                import,
+                import_kind,
+                span,
+                &file_path,
+                &file_content,
+                dependency_locations,
+                &resolver,
+            );
 
-        assert!(matches!(
-            result,
-            Some(BoundariesDiagnostic::NotTypeOnlyImport { .. })
-        ));
+            if expect_diagnostic {
+                assert!(
+                    matches!(result, Some(BoundariesDiagnostic::NotTypeOnlyImport { .. })),
+                    "{import} as {import_kind:?}"
+                );
+            } else {
+                assert!(result.is_none(), "{import} as {import_kind:?}");
+            }
+        }
     }
 
     fn write_alias_fixture(root: &AbsoluteSystemPath, tsconfig: &str) {
