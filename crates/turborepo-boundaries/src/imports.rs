@@ -134,11 +134,17 @@ impl AmbientModules {
             matches!(
                 statement,
                 Statement::ImportDeclaration(_)
-                    | Statement::TSImportEqualsDeclaration(_)
                     | Statement::ExportAllDeclaration(_)
                     | Statement::ExportDefaultDeclaration(_)
                     | Statement::ExportNamedDeclaration(_)
                     | Statement::TSExportAssignment(_)
+            ) || matches!(
+                statement,
+                Statement::TSImportEqualsDeclaration(decl)
+                    if matches!(
+                        decl.module_reference,
+                        oxc_ast::ast::TSModuleReference::ExternalModuleReference(_)
+                    )
             )
         });
         if is_module_file {
@@ -699,6 +705,14 @@ mod test {
              custom?: string } }",
         );
         assert!(!modules.matches("react"));
+
+        // An unexported internal namespace alias does not make a declaration
+        // file an external module.
+        modules.collect_from(
+            "declare namespace N { namespace Nested {} }\nimport Alias = N.Nested;\ndeclare \
+             module \"virtual\";",
+        );
+        assert!(modules.matches("virtual"));
     }
 
     #[test]
