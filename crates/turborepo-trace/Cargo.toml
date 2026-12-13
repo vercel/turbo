@@ -70,9 +70,9 @@ usage = { package = "usage-rs", version = "=6.5.0" }
 xxhash-rust = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 # The tests set debug switches.
 turborepo-trace-core = { workspace = true, features = ["debug-knobs"] }
-tempfile = { workspace = true }
 # The package-root parity test builds turbo's package graph (async).
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
