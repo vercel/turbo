@@ -898,14 +898,19 @@ impl DirCache {
                 #[cfg(windows)]
                 if self.confined() {
                     use std::os::windows::fs::MetadataExt;
-                    // Do not follow reparse points, including directory junctions.
+                    // A sibling probe can list a directory containing links
+                    // (e.g. managed setup's .turbo/bin). Keep them visible,
+                    // but never follow them to determine their type.
                     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-                    if !e
-                        .metadata()
-                        .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
-                    {
+                    let Ok(meta) = e.metadata() else {
                         let _ = self.incomplete_listing.set(dir.to_owned());
                         return None;
+                    };
+                    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                        return Some(DirEntry {
+                            name: e.file_name().into_vec().into_boxed_slice(),
+                            kind: EntryKind::Symlink,
+                        });
                     }
                 }
                 let kind = match e.file_type() {
@@ -1158,6 +1163,7 @@ impl DirCache {
     pub fn link_info(&self, path: &Path) -> Option<LinkInfo> {
         #[cfg(windows)]
         if self.confined() {
+            let _ = self.incomplete_listing.set(path.to_owned());
             return None;
         }
         let key = path.as_os_str().as_bytes();
@@ -1190,6 +1196,7 @@ impl DirCache {
     pub fn read_link(&self, path: &Path) -> Option<Arc<Path>> {
         #[cfg(windows)]
         if self.confined() {
+            let _ = self.incomplete_listing.set(path.to_owned());
             return None;
         }
         let key = path.as_os_str().as_bytes();

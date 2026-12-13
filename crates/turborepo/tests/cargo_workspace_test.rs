@@ -2480,6 +2480,23 @@ fn test_inferred_workspace_test_keeps_root_listing_changes() {
 
 #[cfg(windows)]
 #[test]
+fn test_inferred_workspace_test_ignores_unrelated_tool_junction() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let tools = cargo_tempdir();
+    let state = dir.join(".turbo");
+    fs::create_dir_all(&state).unwrap();
+    create_directory_link(tools.path(), &state.join("bin"));
+    fs::write(dir.join("crates/app/src/main.rs"), "fn main() {}\n").unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked --exclude lib-a"
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn test_inferred_workspace_test_falls_back_for_fixture_junctions() {
     let tempdir = cargo_tempdir();
     let dir = tempdir.path();
