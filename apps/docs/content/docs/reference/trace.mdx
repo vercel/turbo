@@ -87,6 +87,19 @@ What `turbo run` does not do yet:
 - **No graph from the cache.** `turbo run` builds or refreshes the graph in `.turbo/trace`. It does not fetch one [through Turborepo's cache](#storage-and-caching).
 - **No partial results on failure.** If selection fails, Turborepo runs every test.
 
+### Integration test sources used only at compile time
+
+If a test reads a path that Turborepo can't resolve, edits to other test files in the package can select that test. If no test in the workspace reads a package's integration test entrypoints as runtime data, you can declare that in the workspace `Cargo.toml`:
+
+```toml title="./Cargo.toml"
+[workspace.metadata.turbo]
+compile-only-integration-test-sources = ["my-cli"]
+```
+
+For edits to an existing Cargo integration test entrypoint in `my-cli`, Turborepo still selects the target itself and follows module imports, embeds, and resolved file reads. It skips speculative matches for computed reads of that entrypoint. The setting doesn't apply to shared modules, fixtures, added or deleted targets, or standalone `turbo trace` commands.
+
+Leave this setting unset if, for example, a test scans other tests' source code at runtime. Otherwise Turborepo could skip a test that needs to run.
+
 ## `turbo trace affected`
 
 List the test files that the changes between two git refs, or the given files, can affect.

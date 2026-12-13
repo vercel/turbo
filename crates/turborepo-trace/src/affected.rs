@@ -1389,6 +1389,11 @@ fn affected(
         let named_changes: Vec<Change> = changes
             .iter()
             .filter(|c| !steer.is_steering(&c.path))
+            .filter(|c| {
+                !host
+                    .and_then(|h| h.cargo)
+                    .is_some_and(|plan| plan.compile_only(c))
+            })
             .cloned()
             .collect();
         let cache_dir = turborepo_trace_store::cache_dir(&cmd.loc.resolve()?.1);

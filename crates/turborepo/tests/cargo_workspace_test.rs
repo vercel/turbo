@@ -2621,6 +2621,63 @@ fn test_inferred_workspace_test_runs_only_selected_integration_binaries() {
 }
 
 #[test]
+fn test_inferred_workspace_test_compile_only_sources_keep_explicit_edges() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let tests = dir.join("crates/app/tests");
+    fs::create_dir_all(&tests).unwrap();
+    let selected = tests.join("selected.rs");
+    fs::write(&selected, "#[test] fn before() {}").unwrap();
+    fs::write(
+        tests.join("computed.rs"),
+        r#"
+        #[test] fn computed() {
+            let path = std::env::var("FIXTURE").unwrap();
+            std::fs::read(path).unwrap();
+        }
+    "#,
+    )
+    .unwrap();
+    fs::write(
+        tests.join("embed.rs"),
+        r#"const SOURCE: &str = include_str!("selected.rs");"#,
+    )
+    .unwrap();
+    fs::write(
+        tests.join("reader.rs"),
+        r#"#[test] fn read() { std::fs::read("tests/selected.rs").unwrap(); }"#,
+    )
+    .unwrap();
+    fs::write(tests.join("fixture.txt"), "initial").unwrap();
+    commit_changes(dir);
+    fs::write(&selected, "#[test] fn after() {}").unwrap();
+    let binaries =
+        || workspace_test_task(dir)["resolvedTaskDefinition"]["cargoTestBinaries"]["app"].clone();
+    assert_eq!(
+        binaries(),
+        serde_json::json!(["computed", "embed", "reader", "selected"])
+    );
+    let manifest = dir.join("Cargo.toml");
+    let mut text = fs::read_to_string(&manifest).unwrap();
+    text.push_str(
+        "\n[workspace.metadata.turbo]\ncompile-only-integration-test-sources = ['app']\n",
+    );
+    fs::write(manifest, text).unwrap();
+    commit_changes(dir);
+    fs::write(selected, "#[test] fn changed() {}").unwrap();
+    assert_eq!(
+        binaries(),
+        serde_json::json!(["embed", "reader", "selected"])
+    );
+    fs::write(tests.join("fixture.txt"), "modified").unwrap();
+    assert_eq!(
+        binaries(),
+        serde_json::json!(["computed", "embed", "reader", "selected"])
+    );
+}
+
+#[test]
 fn test_inferred_workspace_test_uses_cargos_active_targets() {
     let tempdir = cargo_tempdir();
     let dir = tempdir.path();

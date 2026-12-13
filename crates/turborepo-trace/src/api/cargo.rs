@@ -9,7 +9,10 @@ use std::{
 
 use anyhow::{Context, ensure};
 use serde::Deserialize;
-use turborepo_trace_graph::{EdgeAttr, GraphView, NodeSet, Patch, Phase, RefFlags, RefKind};
+use turbopath::{MAX_CONFIG_FILE_BYTES, read_regular_file_bounded};
+use turborepo_trace_graph::{
+    Change, ChangeKind, EdgeAttr, GraphView, NodeSet, Patch, Phase, RefFlags, RefKind,
+};
 
 use super::{
     Error, Repo, Run, host_defaults, repo_command, scm_changes, selection, supported,
@@ -124,6 +127,7 @@ struct TestRoot {
 pub(crate) struct TestPlan {
     // Cargo can compile one source as several targets, even in different packages.
     roots: HashMap<String, Vec<TestRoot>>,
+    compile_only_packages: BTreeSet<String>,
     // The same source can be built in several modes. Keep ordinary and
     // test-only dependencies distinct even when the source paths coincide.
     deps: BTreeMap<String, BTreeSet<(String, bool)>>,
@@ -190,7 +194,32 @@ impl TestPlan {
                 }
             }
         }
-        Ok(Self { roots, deps })
+        let manifest = read_regular_file_bounded(root.join("Cargo.toml"), MAX_CONFIG_FILE_BYTES)?;
+        let manifest: toml::Table = toml::from_str(&manifest)?;
+        let compile_only_packages = manifest
+            .get("workspace")
+            .and_then(|w| w.get("metadata"))
+            .and_then(|m| m.get("turbo"))
+            .and_then(|t| t.get("compile-only-integration-test-sources"))
+            .map(|value| value.clone().try_into::<BTreeSet<String>>())
+            .transpose()?
+            .unwrap_or_default();
+        Ok(Self {
+            roots,
+            deps,
+            compile_only_packages,
+        })
+    }
+
+    /// Omit only speculative matches for computed reads. Explicit edges and
+    /// changes to directory membership still go through normal selection.
+    pub(crate) fn compile_only(&self, change: &Change) -> bool {
+        change.kind == ChangeKind::Modified
+            && self.roots.get(&change.path).is_some_and(|owners| {
+                owners.iter().all(|root| {
+                    root.integration.is_some() && self.compile_only_packages.contains(&root.package)
+                })
+            })
     }
 
     /// Replace only workspace package links. In particular an `include_str!`

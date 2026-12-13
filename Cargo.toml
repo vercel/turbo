@@ -16,6 +16,11 @@ edition = "2024"
 # (`turborepo-crates#test`) and filters (`--filter=turborepo-crates`).
 name = "turborepo-crates"
 
+[workspace.metadata.turbo]
+# No test reads the CLI integration test entrypoints as runtime data. Cargo
+# and trace still follow imports, includes, and resolved filesystem reads.
+compile-only-integration-test-sources = ["turbo"]
+
 [workspace.metadata.groups]
 # Only the libraries, does not include the turborepo binary.
 # That way we don't have to build the Go code
