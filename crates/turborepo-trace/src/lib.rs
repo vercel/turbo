@@ -59,7 +59,7 @@ mod xfile;
 
 pub use adapter::Packages;
 pub use api::{
-    AffectedRequest, AffectedTest, AffectedTests, Changes, LintRequest, Reason, Repo,
+    AffectedRequest, AffectedTest, AffectedTests, CargoTests, Changes, LintRequest, Reason, Repo,
     RunnerSelection, UncoveredTask, WhyRequest, affected, affected_cargo_packages, explain, lint,
     prefetch_requests, supported, why,
 };

@@ -326,8 +326,7 @@ jobs:
 
       # Ask the inferred `turborepo-crates#test` task (`--dry=json`) which
       # crates the change can affect, then partition those crates across
-      # balanced shards without `cargo-nextest`. On Windows, `turbo trace` is
-      # not supported yet, so all non-trace crates are partitioned.
+      # balanced shards without `cargo-nextest`. Windows omits Unix-only suites.
       - name: Partition tests
         id: partition
         env:
@@ -335,9 +334,10 @@ jobs:
         run: |
           node --test scripts/partition-rust-tests.test.mjs
           args=$(node scripts/partition-rust-tests.mjs --shard ${{ matrix.shard }}/${{ matrix.os.shards }})
-          echo "args=$args" >> "$GITHUB_OUTPUT"
+          # Each line is a separate invocation. Never mix --test with full crates.
+          printf 'args<<END_ARGS\n%s\nEND_ARGS\n' "$args" >> "$GITHUB_OUTPUT"
           # Only the shard building the CLI can seed its dependency graph.
-          if [[ " $args " == *" -p turbo "* ]]; then
+          if [[ $args =~ (^|[[:space:]])-p[[:space:]]turbo([[:space:]]|$) ]]; then
             echo "builds-cli=true" >> "$GITHUB_OUTPUT"
           fi
         shell: bash
@@ -368,7 +368,12 @@ jobs:
           CARGO_INCREMENTAL: "0"
           FORCE_ARG: ${{ github.event_name == 'push' && steps.partition.outputs.builds-cli == 'true' && steps.cargo-target-restore.outputs.cache-hit != 'true' && '--force' || '' }}
           TEST_ARGS: ${{ steps.partition.outputs.args }}
-        run: turbo run test:shard --filter=turborepo-crates --env-mode=loose --log-order=stream $FORCE_ARG -- $TEST_ARGS
+        run: |
+          status=0
+          while read -r -a args; do
+            turbo run test:shard --filter=turborepo-crates --env-mode=loose --log-order=stream $FORCE_ARG -- "${args[@]}" </dev/null || status=$?
+          done <<< "$TEST_ARGS"
+          exit "$status"
         shell: bash
 
       - name: Save Cargo libraries

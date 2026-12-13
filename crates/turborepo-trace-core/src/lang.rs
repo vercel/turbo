@@ -1,7 +1,12 @@
 //! The compiled-in plugin model: [`Language`] and [`Resolver`] plus
 //! the contexts passed to them.
 
-use std::{borrow::Cow, fmt, path::Path, sync::Arc};
+use std::{
+    borrow::Cow,
+    fmt,
+    path::{Component, Path},
+    sync::Arc,
+};
 
 use smallvec::SmallVec;
 
@@ -322,18 +327,16 @@ impl ResolveCx<'_> {
         }) {
             return false;
         }
-        if spec.starts_with('/') {
-            return true;
-        }
         let Ok(rel) = dir.strip_prefix(&self.options.base) else {
-            return false;
+            return true;
         };
         let mut depth = rel.components().count();
-        for c in spec.split('/') {
+        for c in Path::new(spec).components() {
             match c {
-                "" | "." => {}
-                ".." if depth == 0 => return true,
-                ".." => depth -= 1,
+                Component::Prefix(_) | Component::RootDir => return true,
+                Component::CurDir => {}
+                Component::ParentDir if depth == 0 => return true,
+                Component::ParentDir => depth -= 1,
                 _ => depth += 1,
             }
         }
