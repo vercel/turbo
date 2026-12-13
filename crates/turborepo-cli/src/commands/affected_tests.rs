@@ -3,7 +3,7 @@
 //! supplies file inputs. Without either, keep the original command.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     env,
 };
 
@@ -12,7 +12,7 @@ use turborepo_run::affected_tests::{
     AffectedTests, AffectedTestsContext, InferredCommand, Narrowed,
 };
 use turborepo_task_id::TaskId;
-use turborepo_trace::{Packages, Repo};
+use turborepo_trace::{CargoTests, Packages, Repo};
 
 pub(crate) struct CargoAffectedTests;
 
@@ -70,7 +70,7 @@ impl AffectedTests for CargoAffectedTests {
             let crates = members.values().cloned().collect();
             let result = narrow_cargo_test(&crates, &selected);
             match &result {
-                Narrowed::Args(_) => note(format!(
+                Narrowed::Args(_) | Narrowed::Cargo { .. } => note(format!(
                     "affected tests: {} runs the tests of {} of {} crates",
                     task.id,
                     selected.len(),
@@ -98,19 +98,35 @@ fn is_cargo_workspace_test(argv: &[String]) -> bool {
     argv == ["cargo", "test", "--workspace", "--locked"]
 }
 
-/// What `cargo test --workspace` is narrowed to when only the crates of
-/// `selected` have a selected test.
-fn narrow_cargo_test(crates: &BTreeSet<String>, selected: &BTreeSet<String>) -> Narrowed {
+/// Cargo applies `--test` to every package in one invocation. Keep the
+/// per-package names for CI even when the workspace needs a full crate.
+fn narrow_cargo_test(
+    crates: &BTreeSet<String>,
+    selected: &BTreeMap<String, CargoTests>,
+) -> Narrowed {
     if selected.is_empty() {
         return Narrowed::Skip;
     }
-    Narrowed::Args(
-        crates
-            .iter()
-            .filter(|name| !selected.contains(*name))
-            .flat_map(|name| ["--exclude".to_owned(), name.clone()])
-            .collect(),
-    )
+    let mut args: Vec<_> = crates
+        .iter()
+        .filter(|name| !selected.contains_key(*name))
+        .flat_map(|name| ["--exclude".to_owned(), name.clone()])
+        .collect();
+    let mut binaries = BTreeMap::new();
+    for (package, tests) in selected {
+        if let CargoTests::Integration(names) = tests {
+            binaries.insert(package.clone(), names.iter().cloned().collect::<Vec<_>>());
+        }
+    }
+    if binaries.is_empty() {
+        return Narrowed::Args(args);
+    }
+    if binaries.len() == selected.len() {
+        for name in binaries.values().flatten().collect::<BTreeSet<_>>() {
+            args.extend(["--test".to_owned(), name.clone()]);
+        }
+    }
+    Narrowed::Cargo { args, binaries }
 }
 
 #[cfg(test)]
@@ -141,16 +157,51 @@ mod tests {
         }
     }
 
+    fn packages(names: &[&str]) -> BTreeMap<String, CargoTests> {
+        names
+            .iter()
+            .map(|name| ((*name).to_owned(), CargoTests::Package))
+            .collect()
+    }
+
+    #[test]
+    fn only_integration_targets_can_share_test_filters() {
+        let crates = set(&["a", "b"]);
+        let mut selected = packages(&["b"]);
+        selected.insert("a".into(), CargoTests::Integration(set(&["smoke"])));
+        assert_eq!(
+            narrow_cargo_test(&crates, &selected),
+            Narrowed::Cargo {
+                args: vec![],
+                binaries: BTreeMap::from([("a".into(), argv("smoke"))]),
+            }
+        );
+        selected.insert(
+            "b".into(),
+            CargoTests::Integration(set(&["smoke", "other"])),
+        );
+        assert_eq!(
+            narrow_cargo_test(&crates, &selected),
+            Narrowed::Cargo {
+                args: argv("--test other --test smoke"),
+                binaries: BTreeMap::from([
+                    ("a".into(), argv("smoke")),
+                    ("b".into(), argv("other smoke"))
+                ]),
+            }
+        );
+    }
+
     #[test]
     fn the_crates_without_a_selected_test_are_excluded() {
         let crates = set(&["a", "b", "c", "d"]);
         assert_eq!(
-            narrow_cargo_test(&crates, &set(&["b"])),
+            narrow_cargo_test(&crates, &packages(&["b"])),
             Narrowed::Args(argv("--exclude a --exclude c --exclude d"))
         );
         // Every crate is selected: nothing to add.
         assert_eq!(
-            narrow_cargo_test(&crates, &crates),
+            narrow_cargo_test(&crates, &packages(&["a", "b", "c", "d"])),
             Narrowed::Args(Vec::new())
         );
     }
@@ -158,6 +209,6 @@ mod tests {
     #[test]
     fn a_task_without_a_selected_crate_does_not_run() {
         let crates = set(&["a", "b"]);
-        assert_eq!(narrow_cargo_test(&crates, &BTreeSet::new()), Narrowed::Skip);
+        assert_eq!(narrow_cargo_test(&crates, &BTreeMap::new()), Narrowed::Skip);
     }
 }
