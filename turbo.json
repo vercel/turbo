@@ -51,10 +51,8 @@
       // actually need to build before running tests.
       "dependsOn": ["^build"]
     },
-    // The Rust workspace tests use the inferred `cargo test --workspace --locked`
-    // task so `turbo run` narrows them to the crates a change can affect. Some
-    // tests read root-level config and integration fixtures outside the Cargo
-    // workspace, so declare them explicitly.
+    // Keep the inferred workspace test for local runs and GitHub Actions.
+    // Vercel CI runs the individual crate tests below instead.
     "turborepo-crates#test": {
       "dependsOn": [],
       "inputs": [
@@ -62,10 +60,9 @@
         "$TURBO_ROOT$/version.txt",
         "$TURBO_ROOT$/.config/insta.yaml",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
-      ],
-      "tags": ["ci", "ci:cpus:16"]
+      ]
     },
-    // CI partitions the crates that `turborepo-crates#test` selects across
+    // GitHub Actions partitions the crates that `turborepo-crates#test` selects across
     // runners (`scripts/partition-rust-tests.mjs`) and passes `-p <crate>`
     // arguments here so each shard uses managed Rust and Remote Cache.
     "turborepo-crates#test:shard": {
@@ -78,6 +75,283 @@
       ],
       "command": ["cargo", "test", "--locked", "--no-fail-fast"]
     },
+    // One Vercel CI task per Cargo member. Cargo compiles each crate's
+    // dependencies itself, so do not inherit the JavaScript ^build tasks.
+    // Keep Cargo's automatic inputs when adding shared fixtures and files
+    // embedded outside the workspace. Keep this list in sync with Cargo.toml.
+    "globwalk#test": { "dependsOn": [], "tags": ["ci"] },
+    "globwatch#test": { "dependsOn": [], "tags": ["ci"] },
+    "libghostty-vt-sys#test": { "dependsOn": [], "tags": ["ci"] },
+    "pidlock#test": { "dependsOn": [], "tags": ["ci"] },
+    "turbo#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/version.txt",
+        "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json",
+        "$TURBO_ROOT$/.config/insta.yaml",
+        "$TURBO_ROOT$/turborepo-tests/integration/**"
+      ],
+      "tags": ["ci", "ci:cpus:16"]
+    },
+    "turbo-trace#test": { "dependsOn": [], "tags": ["ci"] },
+    "turbo-updater#test": { "dependsOn": [], "tags": ["ci"] },
+    "turbopath#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-ai-agents#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-analytics#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-api-client#test": {
+      "dependsOn": [],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/.config/insta.yaml"],
+      "tags": ["ci"]
+    },
+    "turborepo-archive#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-auth#test": {
+      "dependsOn": [],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/.config/insta.yaml"],
+      "tags": ["ci"]
+    },
+    "turborepo-boundaries#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-cache#test": {
+      "dependsOn": [],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/.config/insta.yaml"],
+      "tags": ["ci"]
+    },
+    "turborepo-ci#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-cli#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/version.txt",
+        "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json",
+        "$TURBO_ROOT$/.config/insta.yaml"
+      ],
+      "tags": ["ci", "ci:cpus:16"]
+    },
+    "turborepo-config#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-daemon#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-devtools#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-dirs#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-download#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-engine#test": {
+      "dependsOn": [],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/.config/insta.yaml"],
+      "tags": ["ci"]
+    },
+    "turborepo-env#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-errors#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-filewatch#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-fixed-map#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-frameworks#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json"
+      ],
+      "tags": ["ci"]
+    },
+    "turborepo-fs#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-ghostty#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-gitignore#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-graph-utils#test": {
+      "dependsOn": [],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/.config/insta.yaml"],
+      "tags": ["ci"]
+    },
+    "turborepo-hash#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-json-rewrite#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-lockfile-hash#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-lockfiles#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-log#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-lsp#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-microfrontends#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-microfrontends-config#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-microfrontends-proxy#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-napi#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-otel#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-package-manager#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-package-watcher#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-platform#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-process#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-profile-md#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-prune#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-query#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-query-api#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-rayon-compat#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-repository#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/.config/insta.yaml",
+        "$TURBO_ROOT$/turborepo-tests/integration/fixtures/lockfile_aware_caching/**",
+        "$TURBO_ROOT$/turborepo-tests/integration/tests/lockfile-aware-caching/**"
+      ],
+      "tags": ["ci"]
+    },
+    "turborepo-run#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/version.txt",
+        "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json"
+      ],
+      "tags": ["ci"]
+    },
+    "turborepo-run-cache#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-run-context#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-run-opts#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json",
+        "$TURBO_ROOT$/.config/insta.yaml"
+      ],
+      "tags": ["ci"]
+    },
+    "turborepo-run-summary#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-schema-gen#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-scm#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-scope#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-setup#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-setup-catalog#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-shim#test": {
+      "dependsOn": [],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/version.txt"],
+      "tags": ["ci"]
+    },
+    "turborepo-signals#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-stdio#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-task-access#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-task-executor#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-task-filter#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-task-graph#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json",
+        "$TURBO_ROOT$/.config/insta.yaml"
+      ],
+      "tags": ["ci"]
+    },
+    "turborepo-task-hash#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json"
+      ],
+      "tags": ["ci"]
+    },
+    "turborepo-task-id#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-telemetry#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-tls#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-tool-install#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-trace#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/version.txt",
+        "$TURBO_ROOT$/turborepo-tests/integration/fixtures/**",
+        "$TURBO_ROOT$/crates/turborepo-trace-testkit/fixtures/**"
+      ],
+      "tags": ["ci", "ci:cpus:16"]
+    },
+    "turborepo-trace-core#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-trace-frameworks#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/.config/insta.yaml",
+        "$TURBO_ROOT$/crates/turborepo-trace-testkit/fixtures/frameworks/**",
+        "$TURBO_ROOT$/crates/turborepo-trace-testkit/fixtures/go/**",
+        "$TURBO_ROOT$/crates/turborepo-trace-testkit/fixtures/next-build/**",
+        "$TURBO_ROOT$/crates/turborepo-trace-testkit/fixtures/rust/**"
+      ],
+      "tags": ["ci"]
+    },
+    "turborepo-trace-graph#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-trace-lang-go#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/.config/insta.yaml",
+        "$TURBO_ROOT$/crates/turborepo-trace-testkit/fixtures/go/**"
+      ],
+      "tags": ["ci"]
+    },
+    "turborepo-trace-lang-js#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/.config/insta.yaml",
+        "$TURBO_ROOT$/crates/turborepo-trace-testkit/fixtures/host-paths/**",
+        "$TURBO_ROOT$/crates/turborepo-trace-testkit/fixtures/js/**"
+      ],
+      "tags": ["ci", "ci:cpus:16"]
+    },
+    "turborepo-trace-lang-rust#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/.config/insta.yaml",
+        "$TURBO_ROOT$/crates/turborepo-trace-testkit/fixtures/rust/**"
+      ],
+      "tags": ["ci"]
+    },
+    "turborepo-trace-lockfile#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/crates/turborepo-trace-testkit/fixtures/lockfile/**"
+      ],
+      "tags": ["ci"]
+    },
+    "turborepo-trace-store#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/version.txt",
+        "$TURBO_ROOT$/crates/turborepo-trace-testkit/fixtures/tasks/**"
+      ],
+      "tags": ["ci", "ci:cpus:16"]
+    },
+    "turborepo-trace-tasks#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/.config/insta.yaml",
+        "$TURBO_ROOT$/crates/turborepo-trace-testkit/fixtures/tasks/**"
+      ],
+      "tags": ["ci"]
+    },
+    "turborepo-trace-testkit#test": {
+      "dependsOn": [],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/.config/insta.yaml"],
+      "tags": ["ci"]
+    },
+    "turborepo-tracing#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-turbo-json#test": {
+      "dependsOn": [],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/.config/insta.yaml"],
+      "tags": ["ci"]
+    },
+    "turborepo-types#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-ui#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-unescape#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-vercel-api#test": {
+      "dependsOn": [],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/.config/insta.yaml"],
+      "tags": ["ci"]
+    },
+    "turborepo-vercel-api-mock#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-watch#test": {
+      "dependsOn": [],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/version.txt",
+        "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json"
+      ],
+      "tags": ["ci"]
+    },
+    "wax#test": { "dependsOn": [], "tags": ["ci"] },
     "turborepo-crates#format": {
       "command": ["cargo", "fmt", "--check"],
       "tags": ["ci", "ci:cpus:8"]
