@@ -1788,28 +1788,34 @@ mod tests {
     fn an_absolute_value_of_an_unreadable_length_is_open_not_nothing() {
         let walked = ["data/x.json", "packages/lib/index.js"];
         // A reading whose known part is in the tree names it.
+        let mut truncated = false;
         assert_eq!(
-            absolute_targets("/app/data/x.json", false, &walked),
+            absolute_targets("/app/data/x.json", false, &walked, &mut truncated),
             Ok(vec![Target::Exact("data/x.json".to_owned())])
         );
+        assert!(!truncated);
         // None in the tree: the value names nothing there, as before.
         assert_eq!(
-            absolute_targets("/app/data/missing.json", false, &walked),
+            absolute_targets("/app/data/missing.json", false, &walked, &mut truncated),
             Ok(vec![Target::Nothing])
         );
+        assert!(!truncated);
         // Past the budget the enumeration is incomplete: an error the caller keeps the
         // reference's record for, never a resolved Nothing.
         let long = format!("/{}/data/x.json", vec!["a"; 200].join("/"));
-        let got = absolute_targets(&long, true, &walked);
+        let got = absolute_targets(&long, true, &walked, &mut truncated);
         assert!(got.is_err(), "{got:?}");
+        assert!(truncated);
         assert!(!got.as_ref().unwrap_err().contains("glob"), "{got:?}");
         // Exactly the budget is still read: 64 components, none of which the tree has.
         let deep = format!("/{}/x.json", vec!["a"; 63].join("/"));
+        let mut deep_truncated = false;
         assert_eq!(
-            absolute_targets(&deep, true, &walked),
+            absolute_targets(&deep, true, &walked, &mut deep_truncated),
             Ok(vec![Target::Nothing]),
             "the deep reading names no file of the tree"
         );
+        assert!(!deep_truncated);
     }
 
     #[test]
