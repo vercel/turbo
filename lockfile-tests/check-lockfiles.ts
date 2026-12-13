@@ -479,7 +479,17 @@ async function main(): Promise<void> {
   console.log("\nNo unexpected failures!");
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+function isMainModule(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return fs.realpathSync(entry) === fs.realpathSync(__filename);
+  } catch {
+    return path.resolve(entry) === __filename;
+  }
+}
+
+if (isMainModule()) {
   main().catch((err) => {
     console.error("Fatal error:", err);
     process.exit(1);
