@@ -10,9 +10,10 @@ publish = false
 bench = false
 
 # Cargo builds binary targets even for a single `cargo test --test <name>`.
+# Keep CARGO_BIN_EXE_* valid in shell-based rustc wrappers.
 [[bin]]
-name = "trace-test-harness"
-path = "src/bin/trace-test-harness.rs"
+name = "trace_test_harness"
+path = "src/bin/trace_test_harness.rs"
 test = false
 bench = false
 

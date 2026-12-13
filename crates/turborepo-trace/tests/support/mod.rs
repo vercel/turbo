@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 /// Cargo builds this executable alongside each selected integration test.
 pub fn harness() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_trace-test-harness"))
+    PathBuf::from(env!("CARGO_BIN_EXE_trace_test_harness"))
 }
 
 /// A directory for test repositories outside the temporary directory and

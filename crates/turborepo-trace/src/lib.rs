@@ -13,7 +13,7 @@
 //! The typed API ([`affected`], [`explain`], [`why`], [`lint`]) is what `turbo
 //! trace` calls. `why` explains a selection with the selection's own results
 //! (`witness`). `commands` (hidden) has the full option set of each command
-//! and `graph build`, for the crate's tests (`src/bin/trace-test-harness.rs`).
+//! and `graph build`, for the crate's tests (`src/bin/trace_test_harness.rs`).
 //!
 //! Everything here is synchronous and CPU-bound (rayon inside): async callers
 //! use `spawn_blocking`.
