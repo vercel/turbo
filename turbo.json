@@ -75,6 +75,20 @@
       ],
       "command": ["cargo", "test", "--locked", "--no-fail-fast"]
     },
+    // Pilot a shared test build for engine and query. Keep the cached files
+    // separate from the developer's target directory and other CI tasks.
+    "turborepo-crates#test:compile": {
+      "command": ["bash", "scripts/vercel-ci-rust-tests.sh", "compile"],
+      "inputs": [
+        "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/Cargo.lock",
+        "$TURBO_ROOT$/version.txt",
+        "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json",
+        "$TURBO_ROOT$/scripts/vercel-ci-rust-tests.sh"
+      ],
+      "outputs": ["target/ci-tests.tar"],
+      "tags": ["ci:cpus:16"]
+    },
     // One Vercel CI task per Cargo member. Cargo compiles each crate's
     // dependencies itself, so do not inherit the JavaScript ^build tasks.
     // Keep Cargo's automatic inputs when adding shared fixtures and files
@@ -133,7 +147,12 @@
     "turborepo-dirs#test": { "dependsOn": [], "tags": ["ci"] },
     "turborepo-download#test": { "dependsOn": [], "tags": ["ci"] },
     "turborepo-engine#test": {
-      "dependsOn": [],
+      "dependsOn": ["turborepo-crates#test:compile"],
+      "command": [
+        "bash",
+        "../../scripts/vercel-ci-rust-tests.sh",
+        "turborepo-engine"
+      ],
       "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/.config/insta.yaml"],
       "tags": ["ci"]
     },
@@ -174,7 +193,15 @@
     "turborepo-process#test": { "dependsOn": [], "tags": ["ci"] },
     "turborepo-profile-md#test": { "dependsOn": [], "tags": ["ci"] },
     "turborepo-prune#test": { "dependsOn": [], "tags": ["ci"] },
-    "turborepo-query#test": { "dependsOn": [], "tags": ["ci"] },
+    "turborepo-query#test": {
+      "dependsOn": ["turborepo-crates#test:compile"],
+      "command": [
+        "bash",
+        "../../scripts/vercel-ci-rust-tests.sh",
+        "turborepo-query"
+      ],
+      "tags": ["ci"]
+    },
     "turborepo-query-api#test": { "dependsOn": [], "tags": ["ci"] },
     "turborepo-rayon-compat#test": { "dependsOn": [], "tags": ["ci"] },
     "turborepo-repository#test": {
