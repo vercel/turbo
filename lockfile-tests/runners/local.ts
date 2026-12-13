@@ -50,10 +50,12 @@ function run(
             typeof error.code === "number"
               ? error.code
               : ((error as unknown as { status?: number }).status ?? 1);
+          const out = stdout?.toString() ?? "";
+          const err = stderr?.toString() ?? "";
           resolve({
             exitCode,
-            stdout: stdout?.toString() ?? "",
-            stderr: stderr?.toString() ?? ""
+            stdout: out,
+            stderr: err || (out ? "" : error.message)
           });
           return;
         }
