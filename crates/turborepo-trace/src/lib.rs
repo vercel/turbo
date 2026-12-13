@@ -13,7 +13,7 @@
 //! The typed API ([`affected`], [`explain`], [`why`], [`lint`]) is what `turbo
 //! trace` calls. `why` explains a selection with the selection's own results
 //! (`witness`). `commands` (hidden) has the full option set of each command
-//! and `graph build`, for the crate's tests (`examples/harness.rs`).
+//! and `graph build`, for the crate's tests (`src/bin/trace-test-harness.rs`).
 //!
 //! Everything here is synchronous and CPU-bound (rayon inside): async callers
 //! use `spawn_blocking`.
@@ -85,8 +85,8 @@ impl From<u8> for ExitCode {
 }
 
 /// The full option set of each command and `graph build`, for the crate's
-/// tests (the test harness, `examples/harness.rs`, drives the library through
-/// these). `turbo trace` uses the typed API at the crate root.
+/// tests. The test harness drives the library through these options.
+/// `turbo trace` uses the typed API at the crate root.
 #[doc(hidden)]
 pub mod commands {
     use std::io::Write;

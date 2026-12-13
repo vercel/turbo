@@ -7,6 +7,7 @@
 //! | `mod x;` (with `#[path]`, `#[cfg_attr(…, path = …)]`, inside inline `mod a { … }`) | [`RefKind::Mod`], base [`MOD`] / [`MOD_PATH`] |
 //! | `include!`, `include_str!`, `include_bytes!` | [`RefKind::Embed`], Build, file dir (or crate root via `env!("CARGO_MANIFEST_DIR")`) |
 //! | `include_dir!`, `sqlx::migrate!`, `#[folder]` (rust-embed), `#[template(path)]` (askama) | [`RefKind::Embed`], Build, crate root / `templates/` |
+//! | `#[grammar = "..."]` (Pest) | [`RefKind::Embed`], Build, crate root then `src/` |
 //! | `insta::assert_*_snapshot!` | [`RefKind::FsRead`] of `snapshots/*.snap` next to the file |
 //! | `println!("cargo:rerun-if-changed=…")` | [`RefKind::FsRead`], Build, crate root |
 //! | `std::fs::read*`, `File::open`, `fs::read_dir`, `fs::metadata` (also tokio, async-std, fs-err) | Runtime; cwd-relative unless anchored |
@@ -50,6 +51,8 @@ pub const MOD: &str = "rust_mod";
 pub const MOD_PATH: &str = "rust_mod_path";
 /// Base anchor for paths relative to the package root (`CARGO_MANIFEST_DIR`).
 pub const CRATE_ROOT: &str = "crate_root";
+/// Pest looks for grammar files at the package root, then under `src/`.
+pub const PEST_GRAMMAR: &str = "pest_grammar";
 /// Base anchor for askama/rinja templates (`<crate>/templates`, or
 /// `askama.toml` dirs).
 pub const TEMPLATES: &str = "askama_templates";
@@ -76,6 +79,8 @@ const TRIGGERS: &[&[u8]] = &[
     b"migrate",
     b"template",
     b"folder",
+    b"grammar",
+    b"doctest",
     b"snapshot",
     b"read",
     b".file(",
@@ -352,6 +357,7 @@ enum RelBase {
     FileDir,
     CrateRoot,
     Templates,
+    PestGrammar,
     /// The runtime working directory (crate root in tests and build scripts).
     Cwd,
 }
@@ -880,6 +886,13 @@ impl<'a> Rec<'a> {
                     k += 1;
                 }
             }
+            "grammar" if self.punct(j, b'=') => {
+                if let Some(s) = self.tok(j + 1).and_then(|t| t.text(self.src)) {
+                    let span = self.span(start, end.saturating_sub(1));
+                    self.attr_refs
+                        .push((Ev::str(s), RelBase::PestGrammar, span, Tri::True));
+                }
+            }
             "folder" if self.punct(j, b'=') => {
                 // rust-embed: relative to the crate root; `$CARGO_MANIFEST_DIR` interpolation.
                 if let Some(s) = self.tok(j + 1).and_then(|t| t.text(self.src)) {
@@ -921,6 +934,26 @@ impl<'a> Rec<'a> {
     // ---- items ----
 
     fn module<'s>(&mut self, i: usize, out: &mut RefSink<'s>) -> Option<usize> {
+        // A macro can substitute a module name (`mod $module;`). There is
+        // no literal file to resolve, but dropping the edge would claim that
+        // the module tree is complete.
+        if self.punct(i + 1, b'$') && self.ident(i + 2).is_some() && self.punct(i + 3, b';') {
+            if let Some(flags) = self.flags() {
+                let span = self.span(i, i + 3);
+                out.push(
+                    RawRef::new(RefKind::Mod, Specifier::Unknown, span)
+                        .with_base(Base::Language(MOD))
+                        .with_flags(flags)
+                        .with_uncertainty(Uncertainty::new(
+                            UncertaintyKind::ComputedSpecifier,
+                            span,
+                            "macro-generated module name",
+                        )),
+                );
+            }
+            self.pending = None;
+            return Some(i + 4);
+        }
         let name = self.ident(i + 1)?.to_owned();
         let j = i + 2;
         if self.punct(j, b';') {
@@ -1148,7 +1181,7 @@ impl<'a> Rec<'a> {
         let close = self.matching(open);
         let span = self.span(i, close.min(self.toks.len().saturating_sub(1)));
         match name {
-            "include" | "include_str" | "include_bytes" => {
+            "include" | "include_str" | "include_bytes" | "doctest" => {
                 let Some(flags) = self.flags() else { return };
                 let args = self.args(open, close);
                 let ev = match args.first() {
@@ -1482,6 +1515,7 @@ impl<'a> Rec<'a> {
                     match rel {
                         RelBase::FileDir => (Base::FileDir, ev.val),
                         RelBase::CrateRoot => (Base::Language(CRATE_ROOT), ev.val),
+                        RelBase::PestGrammar => (Base::Language(PEST_GRAMMAR), ev.val),
                         RelBase::Templates => (Base::Language(TEMPLATES), ev.val),
                         RelBase::Cwd if test_cwd => (Base::Language(CRATE_ROOT), ev.val),
                         RelBase::Cwd => {

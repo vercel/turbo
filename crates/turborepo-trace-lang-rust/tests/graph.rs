@@ -71,6 +71,49 @@ fn observations(rels: &[&str]) -> Vec<FileObs> {
 }
 
 #[test]
+fn pest_grammar_prefers_the_manifest_directory_then_src() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='parser'\nversion='0.1.0'\n",
+    )
+    .unwrap();
+    let path = root.join("src/lib.rs");
+    std::fs::write(
+        &path,
+        r#"#[derive(Parser)]
+#[grammar = "syntax.pest"]
+#[grammar_inline = "inline"]
+struct Parser;"#,
+    )
+    .unwrap();
+    for expected in ["src/syntax.pest", "syntax.pest"] {
+        std::fs::write(root.join(expected), "").unwrap();
+        let tracer = Tracer::builder()
+            .base(&root)
+            .cwd(&root)
+            .record(true)
+            .language(RustLanguage::new())
+            .build()
+            .unwrap();
+        let files = tracer.analyze(vec![AnalyzeInput {
+            path: path.clone(),
+            cached: None,
+        }]);
+        let embeds: Vec<_> = files[0]
+            .edges
+            .iter()
+            .filter(|e| e.edge.kind == RefKind::Embed)
+            .flat_map(|edge| &edge.succ)
+            .map(|id| tracer.path_of(*id).to_path_buf())
+            .collect();
+        assert_eq!(embeds, [root.join(expected)]);
+    }
+}
+
+#[test]
 fn confined_module_and_embed_lookups_stay_in_the_checkout() {
     let tmp = tempfile::tempdir().unwrap();
     let parent = tmp.path().canonicalize().unwrap();

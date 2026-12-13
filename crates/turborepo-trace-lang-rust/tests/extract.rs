@@ -543,6 +543,14 @@ struct Win;
 }
 
 #[test]
+fn doc_comment_doctest_embeds_the_file() {
+    assert_eq!(
+        refs(r#"doc_comment::doctest!("../README.md");"#),
+        ["embed file_dir ../README.md [] build"]
+    );
+}
+
+#[test]
 fn doc_includes_in_attributes() {
     let src = r#"
 #![doc = include_str!("../README.md")]
@@ -588,6 +596,10 @@ mod tests {
 
 #[test]
 fn macro_rules_bodies_are_uncertain() {
+    assert_eq!(
+        refs("macro_rules! platforms { ($module:ident) => { mod $module; }; }"),
+        ["mod rust_mod <unknown> [] build !computed_specifier"]
+    );
     assert_eq!(
         refs("macro_rules! m { ($p:expr) => { include_str!($p) }; }"),
         ["embed file_dir <unknown> [] build !computed_specifier"]
