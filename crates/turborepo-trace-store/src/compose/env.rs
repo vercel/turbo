@@ -973,13 +973,19 @@ fn normalize(dir: &str, text: &str) -> Option<Result<String, String>> {
 /// in full ([`turborepo_trace_core::fs::ElsewhereReadings::truncated`]). The
 /// caller keeps the reference's uncertainty on an `Err`, where a partial
 /// enumeration reported as [`Target::Nothing`] would resolve it away.
-fn absolute_targets(text: &str, module: bool, walked: &[&str]) -> Result<Vec<Target>, String> {
+fn absolute_targets(
+    text: &str,
+    module: bool,
+    walked: &[&str],
+    truncated: &mut bool,
+) -> Result<Vec<Target>, String> {
     let literal = text.replace(WILD, "");
     if is_glob(&literal) {
         return Err(format!("glob characters in `{literal}`"));
     }
     let seen = turborepo_trace_core::fs::seen_from_elsewhere(None, text);
     if seen.truncated {
+        *truncated = true;
         return Err(format!(
             "`{literal}` is too long to read as the repository seen from another place"
         ));
@@ -1029,14 +1035,20 @@ impl Graph {
     /// repository seen from another place
     /// ([`turborepo_trace_core::fs::seen_from_elsewhere`]), the same wherever
     /// the checkout is.
-    fn env_targets(&self, c: &Conc, module: bool, walked: &[&str]) -> Result<Vec<Target>, String> {
+    fn env_targets(
+        &self,
+        c: &Conc,
+        module: bool,
+        walked: &[&str],
+        truncated: &mut bool,
+    ) -> Result<Vec<Target>, String> {
         let text = c.text.strip_prefix("file://").unwrap_or(&c.text);
         let absolute =
             !c.outside && matches!(c.base, CBase::Str | CBase::Cwd) && text.starts_with('/');
         if !absolute {
             return Ok(vec![self.env_target(c, module)?]);
         }
-        absolute_targets(text, module, walked)
+        absolute_targets(text, module, walked, truncated)
     }
 
     /// What the evaluated value `c` names for a reference of `kind` (a value
@@ -1528,6 +1540,7 @@ impl Graph {
             let module = is_module_kind(u.kind);
             let mut res = Resolution::default();
             let mut values: Vec<String> = Vec::new();
+            let mut truncated = false;
             let outcome: Result<(), String> = (|| {
                 if walked_buf.is_none() {
                     return Err("the snapshot has no file list".to_owned());
@@ -1541,7 +1554,7 @@ impl Graph {
                     ));
                 }
                 for c in &concs {
-                    for target in self.env_targets(c, module, &walked)? {
+                    for target in self.env_targets(c, module, &walked, &mut truncated)? {
                         if report.is_some() {
                             values.push(format!("{target:?}"));
                         }
@@ -1640,6 +1653,20 @@ impl Graph {
                         patch.drop_uncertainty(from, kind, line, span);
                     }
                     stats.resolved += 1;
+                }
+                Err(reason) if truncated => {
+                    for (kind, line, span, detail, effect) in records {
+                        patch.drop_uncertainty(from, kind, line, span);
+                        patch.add_uncertainty_from(
+                            from,
+                            q::UncertaintyKind::PatternTooBroad,
+                            line,
+                            &format!("{detail}; {reason}"),
+                            effect,
+                            q::Origin::Unknown,
+                        );
+                    }
+                    stats.kept += 1;
                 }
                 Err(reason) if env_fed(&u.value.alts, cx, &helpers, self) => {
                     for (kind, line, span, detail, effect) in records {

@@ -571,3 +571,53 @@ fn committed_outputs_of_a_task_nothing_runs_are_just_files() {
     std::fs::remove_dir_all(r.join(".turbo/trace")).unwrap();
     assert_eq!(affected(r, &["README.md"]), [TEST]);
 }
+
+#[test]
+fn truncated_written_task_path_keeps_task_uncertain() {
+    const TEST: &str = "apps/web/lib/entry.test.ts";
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    let deep = format!("/app/{}/script.js", vec!["a"; 65].join("/"));
+    write(
+        r,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["packages/*","apps/*"]}"#,
+    );
+    write(
+        r,
+        "turbo.json",
+        r#"{"tasks":{"build":{"outputs":["dist/**"]},"test":{}}}"#,
+    );
+    write(
+        r,
+        "packages/lib/package.json",
+        &format!(
+            r#"{{"name":"@acme/lib","version":"1.0.0","scripts":{{"build":"node {deep} > dist/out.js"}}}}"#
+        ),
+    );
+    write(
+        r,
+        "apps/web/package.json",
+        r#"{"name":"web","private":true,"scripts":{"test":"jest"}}"#,
+    );
+    write(r, "apps/web/jest.config.js", "module.exports = {};\n");
+    write(
+        r,
+        TEST,
+        "import { value } from '../../../packages/lib/dist/out.js';\ntest('v', () => \
+         expect(value).toBe(1));\n",
+    );
+    write(r, "README.md", "x\n");
+
+    // The written absolute entry path exceeds the elsewhere component budget, so
+    // the build task keeps an open uncertainty rather than losing its dependency.
+    assert_eq!(affected(r, &["README.md"]), [TEST]);
+    let g = turborepo_trace_store::Graph::open(&r.join(".turbo/trace")).unwrap();
+    let tid =
+        turborepo_trace_graph::GraphView::node_by_path(&g, "task:packages/lib#build").unwrap();
+    assert!(
+        turborepo_trace_graph::GraphView::uncertainties(&g, tid)
+            .any(|u| u.kind == turborepo_trace_graph::UncertaintyKind::PatternTooBroad),
+        "expected PatternTooBroad uncertainty on truncated task entry"
+    );
+}
