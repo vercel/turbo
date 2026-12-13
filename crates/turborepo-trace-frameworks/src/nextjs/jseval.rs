@@ -48,6 +48,11 @@ use super::{
 pub const MAX_ALTS: usize = 48;
 const MAX_DEPTH: u32 = 80;
 const MAX_TOKENS: usize = 300_000;
+/// The most literal bytes evaluation grows a value to. A URL is far shorter,
+/// and a chain of replacements or concatenations that keeps growing a literal
+/// (`'a'`, `'a'.replaceAll('a', 'aa')`, ...) is otherwise unbounded: a value
+/// past the limit is unknown instead.
+const MAX_LIT_BYTES: usize = 4096;
 
 /// One alternative: a partially known string.
 pub type Tpl = Vec<Piece>;
@@ -2481,6 +2486,34 @@ fn wild_from(reason: &str, src: Source) -> Vec<Tpl> {
     vec![vec![Piece::wild_from(reason, src)]]
 }
 
+/// The unknown that stands in for the all-unknown value `v` of `reason`: an
+/// unknown that may hold `/` keeps spanning segments. A wrapper such as a
+/// template interpolation or `String(x)` does not narrow the value it wraps.
+fn unknown_of(reason: &str, v: &[Tpl], src: Source) -> Vec<Tpl> {
+    if v.iter()
+        .flatten()
+        .any(|p| matches!(p, Piece::Wild { multi: true, .. }))
+    {
+        vec![vec![Piece::Wild {
+            multi: true,
+            reason: reason.to_string(),
+            src,
+        }]]
+    } else {
+        wild_from(reason, src)
+    }
+}
+
+/// The unknown value that stands in for a value past [`MAX_LIT_BYTES`]. An
+/// unknown of unbounded length may hold `/` anywhere, so it spans segments.
+fn too_large(src: Source) -> Tpl {
+    vec![Piece::Wild {
+        multi: true,
+        reason: "a string too large to evaluate".to_string(),
+        src,
+    }]
+}
+
 /// The highest source of the unknown parts of `v`.
 pub fn source_of(v: &[Tpl]) -> Source {
     v.iter()
@@ -2504,7 +2537,14 @@ pub fn all_unknown(v: &[Tpl]) -> bool {
 fn concat(a: &[Tpl], b: &[Tpl]) -> Vec<Tpl> {
     let mut out = Vec::new();
     for x in a {
+        let x_lit = lit_bytes(x);
         for y in b {
+            if x_lit
+                .checked_add(lit_bytes(y))
+                .is_none_or(|n| n > MAX_LIT_BYTES)
+            {
+                return vec![too_large(source_of(a).max(source_of(b)))];
+            }
             let mut t = x.clone();
             t.extend(y.iter().cloned());
             out.push(t);
@@ -2514,6 +2554,32 @@ fn concat(a: &[Tpl], b: &[Tpl]) -> Vec<Tpl> {
         }
     }
     out
+}
+
+/// The literal bytes of an alternative.
+fn lit_bytes(t: &Tpl) -> usize {
+    t.iter()
+        .map(|p| match p {
+            Piece::Lit(l) => l.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Whether the literal bytes `t` would hold after `hits` replacements of `from`
+/// by `to` stay within [`MAX_LIT_BYTES`]. Checked before anything is allocated:
+/// a chain of replacements that grows a literal doubles its size at every step.
+fn replacement_fits(t: &Tpl, hits: usize, from: &str, to: &str) -> bool {
+    let Some(gone) = hits.checked_mul(from.len()) else {
+        return false;
+    };
+    let Some(added) = hits.checked_mul(to.len()) else {
+        return false;
+    };
+    lit_bytes(t)
+        .checked_sub(gone)
+        .and_then(|n| n.checked_add(added))
+        .is_some_and(|n| n <= MAX_LIT_BYTES)
 }
 
 /// The literal text of a fully known alternative.
@@ -2587,6 +2653,17 @@ fn tpl_ends_with(t: &Tpl, s: &str) -> Option<bool> {
 fn tpl_replace(t: &Tpl, from: &str, to: &str, all: bool) -> Tpl {
     if from.is_empty() {
         return t.clone();
+    }
+    let hits: usize = t
+        .iter()
+        .filter_map(|p| match p {
+            Piece::Lit(l) => Some(l.matches(from).count()),
+            _ => None,
+        })
+        .sum();
+    let hits = if all { hits } else { usize::from(hits > 0) };
+    if !replacement_fits(t, hits, from, to) {
+        return too_large(source_of(std::slice::from_ref(t)));
     }
     let mut out = Vec::with_capacity(t.len());
     let mut done = false;
@@ -3154,7 +3231,11 @@ impl<'a, 'r> Eval<'a, 'r> {
                 {
                     let sub = self.ev(f, s, k, depth + 1);
                     let sub = if sub.is_empty() || all_unknown(&sub) {
-                        wild_from(&f.range_text(s, k), source_of(&sub).max(self.src(f, s, k)))
+                        unknown_of(
+                            &f.range_text(s, k),
+                            &sub,
+                            source_of(&sub).max(self.src(f, s, k)),
+                        )
                     } else {
                         sub
                     };
@@ -4014,7 +4095,15 @@ impl<'a, 'r> Eval<'a, 'r> {
                 let (x, y) = first_arg(&Some(*args))?;
                 let v = self.ev(f, x, y, depth + 1);
                 return Some(if all_unknown(&v) {
-                    wild_from(root, source_of(&v).max(self.src(f, x, y)))
+                    let src = source_of(&v).max(self.src(f, x, y));
+                    // `encodeURIComponent` escapes every `/`, so its result
+                    // stays within a single path segment even when its input
+                    // may span segments.
+                    if root == "encodeURIComponent" {
+                        wild_from(root, src)
+                    } else {
+                        unknown_of(root, &v, src)
+                    }
                 } else {
                     v
                 });
@@ -4377,6 +4466,21 @@ mod tests {
     use super::*;
     use crate::common::SimpleResolver;
 
+    /// The value of the argument of the call of `needle` in `code`.
+    fn eval_call(code: &str, needle: &str) -> Vec<Tpl> {
+        let resolver = SimpleResolver::default();
+        let files = Files::new(&resolver);
+        let f = files.insert(JsFile::parse(
+            std::path::Path::new("/app/x.tsx"),
+            code.as_bytes().to_vec(),
+        ));
+        let k = (0..f.toks.len())
+            .find(|&k| f.text(k) == needle && f.kind(k + 1) == TokKind::LParen)
+            .expect("the call");
+        let c = f.closer(k + 1).expect("its closer");
+        Eval::new(&files).eval(&f, k + 2, c)
+    }
+
     fn returns(body: &str) -> Vec<String> {
         let src = format!("export function f(a) {{\n{body}\n}}\n");
         let f = JsFile::parse(Path::new("a.js"), src.into_bytes());
@@ -4413,6 +4517,24 @@ mod tests {
         Eval::new(&files).eval(&f, k + 2, c)
     }
 
+    #[test]
+    fn replacements_stay_known() {
+        let v = eval_call("const a = 'a/b'; sink(a.replaceAll('/', '-'))", "sink");
+        assert_eq!(v.len(), 1);
+        assert_eq!(full_lit(&v[0]).as_deref(), Some("a-b"));
+    }
+
+    /// 64 literal doublings would be 2^64 bytes if the literal were grown.
+    #[test]
+    fn chained_replacements_stay_unknown() {
+        let code = format!(
+            "const a = 'a'; sink(a{})",
+            ".replaceAll('a', 'aa')".repeat(64)
+        );
+        let v = eval_call(&code, "sink");
+        assert!(all_unknown(&v), "{v:?}");
+    }
+
     /// Regression: the substitution used to loop forever on a receiver that
     /// does not begin with an identifier character.
     #[test]
@@ -4422,6 +4544,70 @@ mod tests {
             "const u = '/a/b'; sink(u.replace(`${key}`, 'x'))",
             "sink",
         );
+        assert!(all_unknown(&v), "{v:?}");
+    }
+
+    #[test]
+    fn template_keeps_an_oversized_value_spanning_segments() {
+        let code = format!(
+            "const s = 'one/two?q=' + '{}';\nconst b = s.replace('q=', \
+             'token=');\nsink(`/api/${{b}}`)",
+            "x".repeat(5_000)
+        );
+        let v = eval_call(&code, "sink");
+        assert!(
+            v.iter()
+                .flatten()
+                .any(|p| matches!(p, Piece::Wild { multi: true, .. })),
+            "{v:?}"
+        );
+    }
+
+    /// 13 literal doublings would be 8192 bytes if the literal were grown. The
+    /// chain is short enough that evaluation reaches `a0` instead of stopping
+    /// at a depth limit, so the assertion is about the size guard.
+    #[test]
+    fn a_string_wrapper_keeps_an_oversized_value_spanning_segments() {
+        let code = format!(
+            "const s = 'one/two?q=' + '{}';\nconst b = s.replace('q=', \
+             'token=');\nsink(`/api/${{String(b)}}`)",
+            "x".repeat(5_000)
+        );
+        let v = eval_call(&code, "sink");
+        assert!(
+            v.iter()
+                .flatten()
+                .any(|p| matches!(p, Piece::Wild { multi: true, .. })),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn encode_uri_component_keeps_unknowns_to_one_segment() {
+        let code = "function f(url) { sink(`/api/resolve/${encodeURIComponent(url)}`); }";
+        let v = eval_call(code, "sink");
+        assert!(
+            v.iter()
+                .flatten()
+                .any(|p| matches!(p, Piece::Wild { multi: false, .. })),
+            "{v:?}"
+        );
+        assert!(
+            !v.iter()
+                .flatten()
+                .any(|p| matches!(p, Piece::Wild { multi: true, .. })),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn chained_concatenations_stay_small() {
+        let mut code = String::from("const a0 = 'x';\n");
+        for i in 1..=13 {
+            code.push_str(&format!("const a{i} = a{} + a{};\n", i - 1, i - 1));
+        }
+        code.push_str("sink(a13)");
+        let v = eval_call(&code, "sink");
         assert!(all_unknown(&v), "{v:?}");
     }
 
