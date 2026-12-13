@@ -363,6 +363,16 @@ fn bundled_entry_points_keep_their_consumer_working_directory() {
 
     assert_eq!(affected(r, "app/config.json"), ["app/test/example.test.js"]);
     assert!(affected(r, "README.md").is_empty());
+
+    // `deno bundle` also compiles source for consumers rather than executing it
+    // during the build task.
+    write(
+        r,
+        "packages/lib/package.json",
+        r#"{"name":"@acme/lib","version":"1.0.0","main":"dist/index.js","scripts":{"build":"deno bundle src/index.ts --output dist/index.js"}}"#,
+    );
+    assert_eq!(affected(r, "app/config.json"), ["app/test/example.test.js"]);
+    assert!(affected(r, "README.md").is_empty());
 }
 
 /// A build script that a test also imports directly keeps both its task-cwd

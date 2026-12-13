@@ -481,6 +481,19 @@ fn assumed_sentence(site: &str, line: u32, spec: &str, dir: &str, at: &str) -> S
     )
 }
 
+/// First non-flag token after `prog` in a command's text (`deno bundle ...` →
+/// `Some("bundle")`, `go build ...` → `Some("build")`).
+fn command_subcommand<'a>(text: &'a str, prog: &str) -> Option<&'a str> {
+    let mut words = text.split_whitespace();
+    for w in &mut words {
+        let base = w.rsplit('/').next().unwrap_or(w);
+        if base == prog {
+            return words.find(|a| !a.starts_with('-'));
+        }
+    }
+    None
+}
+
 /// `TURBO_TRACE_DEBUG_CWD_TASK_RUNNER=0`: a file that a task runs reads
 /// relative to the test that reaches it, as before (for A/B measurements; see
 /// the module documentation).
@@ -518,31 +531,25 @@ impl Graph {
                 unknown = true;
                 continue;
             }
-            if x != node && self.is_task(NodeId(x)) {
-                if !via_hub {
-                    let (has_executor, has_compiler) = self.task_command_kinds(NodeId(x));
-                    if has_executor {
-                        match self.task_dirs(NodeId(x)) {
-                            Some(d) => {
-                                for d in d {
-                                    if !dirs.contains(&d) {
-                                        dirs.push(d);
-                                    }
+            if x != node && self.is_task(NodeId(x)) && !via_hub {
+                let (has_executor, has_compiler) = self.task_command_kinds(NodeId(x));
+                if has_executor {
+                    match self.task_dirs(NodeId(x)) {
+                        Some(d) => {
+                            for d in d {
+                                if !dirs.contains(&d) {
+                                    dirs.push(d);
                                 }
                             }
-                            // A task whose directory is not known, or a script that can
-                            // change directory before it starts what reads.
-                            None => unknown = true,
                         }
-                        if !has_compiler {
-                            continue;
-                        }
+                        // A task whose directory is not known, or a script that can
+                        // change directory before it starts what reads.
+                        None => unknown = true,
+                    }
+                    if !has_compiler {
+                        continue;
                     }
                 }
-                // A task that compiles or bundles sources (or reaches them
-                // through a membership hub) does not replace the consumer's
-                // working directory: keep walking up to the tests that run its
-                // outputs.
             }
             let next_via_hub = via_hub
                 || matches!(
@@ -582,27 +589,37 @@ impl Graph {
         for c in t.commands.iter() {
             let rec = c.recognizer.as_ref().map(|r| r.as_str());
             let prog = c.program.as_ref().map(|p| p.as_str());
-            if matches!(
-                rec,
+            let sub = prog.and_then(|p| command_subcommand(c.text.as_str(), p));
+            match rec {
+                Some("deno") => {
+                    if sub == Some("run") {
+                        has_executor = true;
+                    } else {
+                        has_compiler = true;
+                    }
+                }
+                Some("go") => {
+                    if sub == Some("run") {
+                        has_executor = true;
+                    } else {
+                        has_compiler = true;
+                    }
+                }
+                Some("node") if prog == Some("bun") && sub == Some("build") => {
+                    has_compiler = true;
+                }
                 Some(
-                    "node"
-                        | "deno"
-                        | "python"
-                        | "go"
-                        | "bin"
-                        | "go-run-generator"
-                        | "go-run-tool"
-                        | "go-tool"
-                )
-            ) || super::starts_a_script(prog)
-            {
-                has_executor = true;
-            }
-            if matches!(
-                rec,
-                Some("tsc" | "next" | "vite" | "tsup" | "esbuild" | "rollup" | "webpack")
-            ) {
-                has_compiler = true;
+                    "node" | "python" | "bin" | "go-run-generator" | "go-run-tool" | "go-tool",
+                ) => {
+                    has_executor = true;
+                }
+                Some("tsc" | "next" | "vite" | "tsup" | "esbuild" | "rollup" | "webpack") => {
+                    has_compiler = true;
+                }
+                _ if super::starts_a_script(prog) => {
+                    has_executor = true;
+                }
+                _ => {}
             }
         }
         (has_executor, has_compiler)
