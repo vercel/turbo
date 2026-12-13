@@ -157,13 +157,25 @@ fn a_build_script_reads_its_sources_relative_to_its_task() {
 }
 
 /// What the build copies counts as a directory: a file added below the sources
-/// reaches the app too.
+/// after the graph is built reaches the app through the directory membership.
 #[test]
 fn a_file_added_below_the_sources_reaches_the_consumer() {
     let d = repo("node build.js");
     let r = d.path();
-    write(r, "packages/math/src/mul.js", "module.exports = 1;\n");
-    assert_eq!(affected(r, "packages/math/src/mul.js"), [APP]);
+    assert!(affected(r, "README.md").is_empty());
+    write(r, "changes.txt", "A\tpackages/math/src/mul.js\n");
+    let out = harness(
+        r,
+        &[
+            "affected",
+            "--tests",
+            "jest",
+            "--no-refresh",
+            "--changed-from",
+            "changes.txt",
+        ],
+    );
+    assert_eq!(out.lines().collect::<Vec<_>>(), [APP]);
 }
 
 /// The record says where the read was resolved, so `--explain` tells the
@@ -251,4 +263,136 @@ fn a_helper_loaded_via_cwd_relative_import_reads_from_its_task_directory() {
     assert_eq!(affected(r, "packages/math/src/index.js"), [APP]);
     assert_eq!(affected(r, "packages/math/src/add.js"), [APP, MATH]);
     assert!(affected(r, "README.md").is_empty());
+}
+
+/// Sources compiled by `tsc` execute in their consumer's working directory, not
+/// the compiler task's directory.
+#[test]
+fn compiled_sources_keep_their_consumer_working_directory() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["app","packages/*"]}"#,
+    );
+    write(
+        r,
+        "turbo.json",
+        r#"{"tasks":{"build":{"outputs":["dist/**"]},"test":{}}}"#,
+    );
+    write(
+        r,
+        "app/package.json",
+        r#"{"name":"app","private":true,"dependencies":{"@acme/lib":"workspace:*"},"scripts":{"test":"jest"}}"#,
+    );
+    write(r, "app/jest.config.js", "module.exports = {};\n");
+    write(r, "app/fixtures/value.json", r#"{"ok":true}"#);
+    write(
+        r,
+        "app/test/example.test.js",
+        "const { read } = require('../../packages/lib/dist/index.js');\ntest('r', () => \
+         expect(read()).toContain('ok'));\n",
+    );
+    write(
+        r,
+        "packages/lib/package.json",
+        r#"{"name":"@acme/lib","version":"1.0.0","main":"dist/index.js","scripts":{"build":"tsc -p tsconfig.json"}}"#,
+    );
+    write(
+        r,
+        "packages/lib/tsconfig.json",
+        r#"{"compilerOptions":{"outDir":"dist","rootDir":"src"},"include":["src"]}"#,
+    );
+    write(
+        r,
+        "packages/lib/src/index.ts",
+        "const fs = require('node:fs');\nexport function read() { return \
+         fs.readFileSync('fixtures/value.json', 'utf8'); }\n",
+    );
+    write(r, "README.md", "x\n");
+
+    assert_eq!(
+        affected(r, "app/fixtures/value.json"),
+        ["app/test/example.test.js"]
+    );
+    assert!(affected(r, "README.md").is_empty());
+}
+
+/// Entry points bundled by `tsup` execute in their consumer's working
+/// directory, not the bundler task's directory.
+#[test]
+fn bundled_entry_points_keep_their_consumer_working_directory() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["app","packages/*"]}"#,
+    );
+    write(
+        r,
+        "turbo.json",
+        r#"{"tasks":{"build":{"outputs":["dist/**"]},"test":{}}}"#,
+    );
+    write(
+        r,
+        "app/package.json",
+        r#"{"name":"app","private":true,"dependencies":{"@acme/lib":"workspace:*"},"scripts":{"test":"jest"}}"#,
+    );
+    write(r, "app/jest.config.js", "module.exports = {};\n");
+    write(r, "app/config.json", r#"{"ok":true}"#);
+    write(
+        r,
+        "app/test/example.test.js",
+        "const { read } = require('../../packages/lib/dist/index.js');\ntest('r', () => \
+         expect(read()).toContain('ok'));\n",
+    );
+    write(
+        r,
+        "packages/lib/package.json",
+        r#"{"name":"@acme/lib","version":"1.0.0","main":"dist/index.js","scripts":{"build":"tsup src/index.ts"}}"#,
+    );
+    write(
+        r,
+        "packages/lib/src/index.ts",
+        "const fs = require('node:fs');\nexport function read() { return \
+         fs.readFileSync('config.json', 'utf8'); }\n",
+    );
+    write(r, "README.md", "x\n");
+
+    assert_eq!(affected(r, "app/config.json"), ["app/test/example.test.js"]);
+    assert!(affected(r, "README.md").is_empty());
+}
+
+/// A build script that a test also imports directly keeps both its task-cwd
+/// resolution (for consumers of the build output) and per-test resolution and
+/// `--explain` note (for the test that imports it).
+#[test]
+fn a_build_script_also_imported_by_a_test_keeps_both_working_directories() {
+    let d = repo("node build.js");
+    let r = d.path();
+    const BUILD_TEST: &str = "packages/math/test/build.test.js";
+    write(
+        r,
+        BUILD_TEST,
+        "require('../build');\ntest('build', () => expect(true).toBe(true));\n",
+    );
+    assert_eq!(affected(r, "packages/math/src/index.js"), [APP, BUILD_TEST]);
+    let out = harness(
+        r,
+        &[
+            "affected",
+            "--tests",
+            "jest",
+            "--changed",
+            "README.md",
+            "--explain",
+            BUILD_TEST,
+        ],
+    );
+    assert!(
+        out.contains("resolved per test"),
+        "expected per-test note for directly-imported script, got:\n{out}"
+    );
 }

@@ -178,9 +178,14 @@ enum Runner {
     /// The entries themselves: each test that reaches the file runs it in one
     /// of its working directories.
     Entry,
-    /// Build tasks: every way from a test to the file crosses tasks that run in
-    /// `dirs`, so the file runs there, whoever consumes what it writes.
+    /// Build tasks: every way from a test to the file crosses executing tasks
+    /// that run in `dirs`, so the file runs there, whoever consumes what it
+    /// writes.
     Task(Vec<String>),
+    /// Both executing tasks (`dirs`) and direct test entries (or compiling
+    /// tasks whose output tests run) reach the file: resolve in `dirs` on the
+    /// site and per-test for the entries that run it.
+    Mixed(Vec<String>),
     /// A task or a script whose directory is not known (a command line that
     /// changes directory, a shell script): what the references name cannot be
     /// bounded from here.
@@ -486,8 +491,9 @@ fn task_runner_by_switch() -> bool {
 impl Graph {
     /// Who runs the process of the file at `node` (see the module
     /// documentation): walking up from the file over the edges uncertainty
-    /// follows, a test that shows up before a task reaches the file without one
-    /// and runs it in its own process.
+    /// follows, tests run the file in their own process (directly, or via
+    /// outputs compiled or bundled by a build task), while script-executing
+    /// tasks run it in the task's directory.
     fn runner_of(
         &self,
         node: u32,
@@ -495,35 +501,60 @@ impl Graph {
         rev: &q::Adjacency,
         runs: q::EdgeFilter,
     ) -> Runner {
-        let mut seen = NodeSet::new(self.nodes.len() as u32);
-        seen.insert(NodeId(node));
-        let mut stack = vec![node];
+        // Track direct (bit 1) and via-hub/part (bit 2) visits separately so a
+        // direct entry path is never masked by an earlier membership-hub path.
+        let mut seen = vec![0u8; self.nodes.len()];
+        seen[node as usize] = 1;
+        let mut stack = vec![(node, false)];
         let mut dirs: Vec<String> = Vec::new();
+        let mut entry_reached = false;
         let mut unknown = false;
-        while let Some(x) = stack.pop() {
+        while let Some((x, via_hub)) = stack.pop() {
             if tests.contains_key(&x) {
-                return Runner::Entry;
-            }
-            // A task, or a shell script, runs the file instead of the entry.
-            if x != node && self.runs_a_process(x) {
-                match self.is_task(NodeId(x)).then(|| self.task_dirs(NodeId(x))) {
-                    Some(Some(d)) => {
-                        for d in d {
-                            if !dirs.contains(&d) {
-                                dirs.push(d);
-                            }
-                        }
-                    }
-                    // A task whose directory is not known, or a script that can
-                    // change directory before it starts what reads.
-                    _ => unknown = true,
-                }
+                entry_reached = true;
                 continue;
             }
+            if x != node && q::GraphView::lang(self, NodeId(x)) == Some("shell") {
+                unknown = true;
+                continue;
+            }
+            if x != node && self.is_task(NodeId(x)) {
+                if !via_hub {
+                    let (has_executor, has_compiler) = self.task_command_kinds(NodeId(x));
+                    if has_executor {
+                        match self.task_dirs(NodeId(x)) {
+                            Some(d) => {
+                                for d in d {
+                                    if !dirs.contains(&d) {
+                                        dirs.push(d);
+                                    }
+                                }
+                            }
+                            // A task whose directory is not known, or a script that can
+                            // change directory before it starts what reads.
+                            None => unknown = true,
+                        }
+                        if !has_compiler {
+                            continue;
+                        }
+                    }
+                }
+                // A task that compiles or bundles sources (or reaches them
+                // through a membership hub) does not replace the consumer's
+                // working directory: keep walking up to the tests that run its
+                // outputs.
+            }
+            let next_via_hub = via_hub
+                || matches!(
+                    q::GraphView::lang(self, NodeId(x)),
+                    Some(crate::tasks::MEMBERS_LANG | crate::tasks::PART_LANG)
+                );
+            let bit = if next_via_hub { 2 } else { 1 };
             let (srcs, attrs) = rev.neighbors(NodeId(x));
             for (&p, &a) in srcs.iter().zip(attrs) {
-                if runs.accepts(a) && seen.insert(NodeId(p)) {
-                    stack.push(p);
+                if runs.accepts(a) && (seen[p as usize] & bit) == 0 {
+                    seen[p as usize] |= bit;
+                    stack.push((p, next_via_hub));
                 }
             }
         }
@@ -533,13 +564,48 @@ impl Graph {
         if dirs.is_empty() {
             return Runner::Entry;
         }
+        if entry_reached {
+            return Runner::Mixed(dirs);
+        }
         Runner::Task(dirs)
     }
 
-    /// Whether `x` is a node that runs the files below it in a process of its
-    /// own: a build task, or a shell script.
-    fn runs_a_process(&self, x: u32) -> bool {
-        self.is_task(NodeId(x)) || q::GraphView::lang(self, NodeId(x)) == Some("shell")
+    /// Classifies a task's commands into whether any executes a script in the
+    /// task's process (`has_executor`) and whether any compiles or bundles
+    /// source files that consumers execute later (`has_compiler`).
+    fn task_command_kinds(&self, n: NodeId) -> (bool, bool) {
+        let Some(t) = self.task(n) else {
+            return (false, false);
+        };
+        let mut has_executor = false;
+        let mut has_compiler = false;
+        for c in t.commands.iter() {
+            let rec = c.recognizer.as_ref().map(|r| r.as_str());
+            let prog = c.program.as_ref().map(|p| p.as_str());
+            if matches!(
+                rec,
+                Some(
+                    "node"
+                        | "deno"
+                        | "python"
+                        | "go"
+                        | "bin"
+                        | "go-run-generator"
+                        | "go-run-tool"
+                        | "go-tool"
+                )
+            ) || super::starts_a_script(prog)
+            {
+                has_executor = true;
+            }
+            if matches!(
+                rec,
+                Some("tsc" | "next" | "vite" | "tsup" | "esbuild" | "rollup" | "webpack")
+            ) {
+                has_compiler = true;
+            }
+        }
+        (has_executor, has_compiler)
     }
 
     /// The snapshot's walked-file list as stored (see
@@ -1068,11 +1134,13 @@ impl Graph {
             }
         }
         let mut done: Vec<NodeSet> = sites.iter().map(|_| NodeSet::new(n)).collect();
+        let mut entry_resolved: Vec<bool> = vec![false; sites.len()];
         let mut pairs = 0usize;
         while let Some((t, si)) = work.pop() {
             if !done[si as usize].insert(NodeId(t)) {
                 continue;
             }
+            entry_resolved[si as usize] = true;
             pairs += 1;
             let key = (set_of[t as usize], si);
             let b = match bundles.entry(key) {
@@ -1246,9 +1314,10 @@ impl Graph {
         let mut task_work: Vec<(usize, String)> = Vec::new();
         let mut task_done: Vec<HashSet<String>> = vec![HashSet::new(); sites.len()];
         let mut task_resolved: Vec<bool> = vec![false; sites.len()];
+        let mut target_sites: HashMap<u32, Vec<usize>> = HashMap::new();
         for (si, site) in sites.iter().enumerate() {
             match &site.runner {
-                Runner::Task(dirs) => {
+                Runner::Task(dirs) | Runner::Mixed(dirs) => {
                     for dir in dirs {
                         task_work.push((si, dir.clone()));
                     }
@@ -1290,12 +1359,21 @@ impl Graph {
                         patch.edge_id(NodeId(site.node), NodeId(x), EdgeAttr(r.attr), label);
                     }
                     if runs.accepts(EdgeAttr(r.attr)) {
-                        for (sj, other) in sites.iter().enumerate() {
-                            if !unbounded(&other.runner)
-                                && res.edges.iter().any(|&x| other.reach.contains(NodeId(x)))
-                                && !task_done[sj].contains(&dir)
-                            {
-                                task_work.push((sj, dir.clone()));
+                        for &x in &res.edges {
+                            let reached = target_sites.entry(x).or_insert_with(|| {
+                                sites
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, other)| {
+                                        !unbounded(&other.runner) && other.reach.contains(NodeId(x))
+                                    })
+                                    .map(|(sj, _)| sj)
+                                    .collect()
+                            });
+                            for &sj in &*reached {
+                                if !task_done[sj].contains(&dir) {
+                                    task_work.push((sj, dir.clone()));
+                                }
                             }
                         }
                     }
@@ -1339,7 +1417,9 @@ impl Graph {
                 }
                 let detail = a.details[u.detail.to_native() as usize].as_str();
                 // Where the file reads, and so how its references were resolved.
-                let note = if task_resolved[si] {
+                // Files a test also runs directly keep the per-test note so
+                // `--explain` and hints do not report them as task-only.
+                let note = if task_resolved[si] && !entry_resolved[si] {
                     RESOLVED_TASK_NOTE
                 } else {
                     RESOLVED_NOTE
