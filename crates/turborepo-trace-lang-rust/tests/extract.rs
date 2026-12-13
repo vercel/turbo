@@ -280,6 +280,78 @@ mod after3;
 }
 
 #[test]
+fn canonicalizing_a_fixture_directory_does_not_glob_its_siblings() {
+    assert_eq!(
+        refs(
+            r#"fn f() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../fixtures/project").canonicalize().expect("fixture");
+    std::fs::read(root.join("data.json"));
+}"#
+        ),
+        [
+            "asset crate_root ../fixtures/project [] runtime",
+            "fs_read crate_root ../fixtures/project/data.json [] runtime",
+        ]
+    );
+}
+
+#[test]
+fn canonical_paths_keep_known_directories_around_dynamic_components() {
+    assert_eq!(
+        refs(
+            r#"fn f(case: &str) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(case).canonicalize().unwrap();
+    std::fs::read(dir.join("data.json"));
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").canonicalize().unwrap()
+        .join(format!("{case}/leaf")).parent().unwrap().join("data.json"));
+}"#
+        ),
+        [
+            "asset crate_root fixtures/* [] runtime",
+            "fs_read crate_root fixtures/*/data.json [] runtime",
+            "fs_read crate_root fixtures/*/data.json [] runtime",
+        ]
+    );
+}
+
+#[test]
+fn canonical_pattern_parent_ignores_trailing_separators_and_dots() {
+    for suffix in ["leaf/", "leaf//", "leaf/.", "leaf/./"] {
+        let src = r#"fn f(case: &str) {
+    std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").canonicalize().unwrap()
+        .join(format!("{case}/LEAF")).parent().unwrap().join("data.json"));
+}"#
+        .replace("LEAF", suffix);
+        assert_eq!(
+            refs(&src),
+            ["fs_read crate_root fixtures/*/data.json [] runtime"],
+            "{suffix}"
+        );
+    }
+}
+
+#[test]
+fn canonical_parents_distinguish_joined_leaves_from_filename_suffixes() {
+    assert_eq!(
+        refs(
+            r#"fn f(case: &str) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures").join(case).canonicalize().unwrap();
+    std::fs::read(dir.join("leaf").parent().unwrap().join("data.json"));
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/project").canonicalize().unwrap();
+    std::fs::read(PathBuf::from(format!("{}.bak", base.display())).parent().unwrap().join("input.txt"));
+}"#
+        ),
+        [
+            "asset crate_root fixtures/* [] runtime",
+            "fs_read crate_root fixtures/*/data.json [] runtime",
+            "asset crate_root fixtures/project [] runtime",
+            "fs_read crate_root fixtures/project/../input.txt [] runtime",
+        ]
+    );
+}
+
+#[test]
 fn runtime_reads() {
     let src = r#"
 use std::fs::read_to_string as rts;

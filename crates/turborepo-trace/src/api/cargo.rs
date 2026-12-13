@@ -17,6 +17,16 @@ use super::{
 };
 use crate::affected::Entries;
 
+/// A `--test` filter suppresses all other target kinds, including doctests.
+/// Any selected root that cannot be named this way needs the whole package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CargoTests {
+    /// Run every target in the package.
+    Package,
+    /// Run just these integration test binaries, by Cargo target name.
+    Integration(BTreeSet<String>),
+}
+
 /// `None` leaves the inferred `cargo test --workspace --locked` unchanged.
 /// Join Cargo's opaque package IDs to the workspace's existing metadata.
 pub fn affected_cargo_packages(
@@ -24,8 +34,10 @@ pub fn affected_cargo_packages(
     members: &HashMap<String, String>,
     base: Option<String>,
     head: Option<String>,
-) -> Result<Option<BTreeSet<String>>, Error> {
-    supported()?;
+) -> Result<Option<BTreeMap<String, CargoTests>>, Error> {
+    if !cfg!(windows) {
+        supported()?;
+    }
     if unsupported_config(repo).is_some() || members.is_empty() {
         return Ok(None);
     }
@@ -40,19 +52,35 @@ pub fn affected_cargo_packages(
     if doc.run == Run::All {
         return Ok(None);
     }
-    let mut selected = BTreeSet::new();
+    let mut selected = BTreeMap::new();
     for pkg in doc.packages {
         for test in pkg.selected {
             let Some(owners) = plan.roots.get(&test.path) else {
                 return Ok(None);
             };
-            selected.extend(owners.iter().cloned());
+            for root in owners {
+                // Another workspace member may be the only reason Cargo
+                // enabled this target. Excluding it can invalidate --test.
+                if root.requires_features {
+                    return Ok(None);
+                }
+                let tests = selected
+                    .entry(root.package.clone())
+                    .or_insert_with(|| CargoTests::Integration(BTreeSet::new()));
+                if let Some(binary) = &root.integration {
+                    if let CargoTests::Integration(names) = tests {
+                        names.insert(binary.clone());
+                    }
+                } else {
+                    *tests = CargoTests::Package;
+                }
+            }
         }
         if pkg.tasks.iter().any(|task| task.unmapped.is_some())
             && let Some(name) = super::package_name(repo.packages, &pkg.dir)
             && members.values().any(|member| member == &name)
         {
-            selected.insert(name);
+            selected.insert(name, CargoTests::Package);
         }
     }
     Ok(Some(selected))
@@ -75,6 +103,10 @@ struct Unit {
 
 #[derive(Deserialize)]
 struct Target {
+    name: String,
+    kind: Vec<String>,
+    #[serde(default, rename = "required-features")]
+    required_features: Vec<String>,
     src_path: String,
 }
 
@@ -83,8 +115,15 @@ struct Dependency {
     index: usize,
 }
 
+struct TestRoot {
+    package: String,
+    integration: Option<String>,
+    requires_features: bool,
+}
+
 pub(crate) struct TestPlan {
-    roots: HashMap<String, BTreeSet<String>>,
+    // Cargo can compile one source as several targets, even in different packages.
+    roots: HashMap<String, Vec<TestRoot>>,
     // The same source can be built in several modes. Keep ordinary and
     // test-only dependencies distinct even when the source paths coincide.
     deps: BTreeMap<String, BTreeSet<(String, bool)>>,
@@ -116,18 +155,24 @@ impl TestPlan {
             graph.version == 1 && !graph.roots.is_empty(),
             "unsupported or empty Cargo unit graph"
         );
-        let mut roots = HashMap::<String, BTreeSet<String>>::new();
+        let mut roots = HashMap::<String, Vec<_>>::new();
         let mut deps = BTreeMap::<String, BTreeSet<_>>::new();
         let path = |unit: &Unit| -> anyhow::Result<String> {
             let path = Path::new(&unit.target.src_path).strip_prefix(root)?;
-            Ok(path.to_string_lossy().into_owned())
+            Ok(turborepo_trace_core::fs::graph_path(path).into_owned())
         };
         for i in graph.roots {
             let unit = graph.units.get(i).context("invalid Cargo root")?;
             let name = members
                 .get(&unit.pkg_id)
                 .context("Cargo root missing from metadata")?;
-            roots.entry(path(unit)?).or_default().insert(name.clone());
+            let binary = (unit.mode == "test" && unit.target.kind == ["test"])
+                .then(|| unit.target.name.clone());
+            roots.entry(path(unit)?).or_default().push(TestRoot {
+                package: name.clone(),
+                integration: binary,
+                requires_features: !unit.target.required_features.is_empty(),
+            });
         }
         for unit in &graph.units {
             if !members.contains_key(&unit.pkg_id) {
