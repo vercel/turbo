@@ -4095,7 +4095,15 @@ impl<'a, 'r> Eval<'a, 'r> {
                 let (x, y) = first_arg(&Some(*args))?;
                 let v = self.ev(f, x, y, depth + 1);
                 return Some(if all_unknown(&v) {
-                    unknown_of(root, &v, source_of(&v).max(self.src(f, x, y)))
+                    let src = source_of(&v).max(self.src(f, x, y));
+                    // `encodeURIComponent` escapes every `/`, so its result
+                    // stays within a single path segment even when its input
+                    // may span segments.
+                    if root == "encodeURIComponent" {
+                        wild_from(root, src)
+                    } else {
+                        unknown_of(root, &v, src)
+                    }
                 } else {
                     v
                 });
@@ -4568,6 +4576,24 @@ mod tests {
         let v = eval_call(&code, "sink");
         assert!(
             v.iter()
+                .flatten()
+                .any(|p| matches!(p, Piece::Wild { multi: true, .. })),
+            "{v:?}"
+        );
+    }
+
+    #[test]
+    fn encode_uri_component_keeps_unknowns_to_one_segment() {
+        let code = "function f(url) { sink(`/api/resolve/${encodeURIComponent(url)}`); }";
+        let v = eval_call(code, "sink");
+        assert!(
+            v.iter()
+                .flatten()
+                .any(|p| matches!(p, Piece::Wild { multi: false, .. })),
+            "{v:?}"
+        );
+        assert!(
+            !v.iter()
                 .flatten()
                 .any(|p| matches!(p, Piece::Wild { multi: true, .. })),
             "{v:?}"
