@@ -416,7 +416,20 @@ However, this practice is also discouraged since any changes in the Workspace ro
 
 ### You likely don't need TypeScript Project References
 
-We don't recommend using TypeScript Project References as they introduce both another point of configuration as well as another caching layer to your workspace. Both of these can cause problems in your repository with little benefit, so we suggest avoiding them when using Turborepo.
+We don't recommend using **cross-package** TypeScript Project References (for example, `packages/a` referencing `packages/b`), as they introduce another dependency graph and caching layer on top of Turborepo's task pipeline. Let Turborepo manage inter-package boundaries and caching instead.
+
+However, **intra-package** solution-style `tsconfig.json` files can complement Turborepo inside large packages that mix multiple runtimes (such as browser application code, Node.js build scripts, unit tests, and stories). Splitting a single package into isolated sub-projects keeps runtime globals separated and lets `tsc --build` and your editor's TypeScript language server skip untouched contexts via separate `*.tsbuildinfo` files:
+
+```json title="./packages/ui/tsconfig.json"
+{
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.src.json" },
+    { "path": "./tsconfig.node.json" },
+    { "path": "./tsconfig.test.json" }
+  ]
+}
+```
 
 ## Limitations
 
