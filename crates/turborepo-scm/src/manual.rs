@@ -391,7 +391,7 @@ fn walk_yields(root: &Path, path: &Path, entries: &mut HashMap<PathBuf, HashSet<
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };
-    let target = path.to_owned();
+    let dir = directory.to_owned();
     let yielded = entries.entry(directory.to_owned()).or_insert_with(|| {
         let mut builder = WalkBuilder::new(root);
         builder
@@ -400,7 +400,11 @@ fn walk_yields(root: &Path, path: &Path, entries: &mut HashMap<PathBuf, HashSet<
             .git_ignore(true)
             .require_git(false)
             .hidden(false)
-            .filter_entry(move |entry| entry.depth() == 0 || target.starts_with(entry.path()));
+            .filter_entry(move |entry| {
+                entry.depth() == 0
+                    || dir.starts_with(entry.path())
+                    || entry.path().parent() == Some(dir.as_path())
+            });
         builder
             .build()
             .flatten()
@@ -1896,6 +1900,47 @@ mod tests {
             before,
             hashed(),
             "an ignored directory leaves the hashes alone"
+        );
+    }
+
+    /// Multiple sibling files excluded under the real directory must all be
+    /// recovered through the pruned alias; caching the directory walk must not
+    /// drop siblings after the first file.
+    #[cfg(unix)]
+    #[test]
+    fn test_recovery_cache_keeps_sibling_files_under_pruned_alias() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let data = package.join_component("adata");
+        data.create_dir_all().unwrap();
+        let file_a = data.join_component("a.txt");
+        let file_b = data.join_component("b.txt");
+        file_a.create_with_contents("a1").unwrap();
+        file_b.create_with_contents("b1").unwrap();
+        std::os::unix::fs::symlink("adata", package.join_component("zalias")).unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &["!adata/**"],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        let mut keys: Vec<_> = before.keys().map(|key| key.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["zalias", "zalias/a.txt", "zalias/b.txt"]);
+
+        file_b.create_with_contents("b2").unwrap();
+        assert_ne!(
+            before,
+            hashed(),
+            "editing the second sibling file must change the package hashes"
         );
     }
 
