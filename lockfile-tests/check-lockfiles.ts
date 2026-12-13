@@ -169,30 +169,41 @@ function discoverPruneTargets(fixtureDir: string): string[] {
 }
 
 /**
- * Reads a fixture's meta.json, rejecting anything the runner could hand to a
- * subprocess as more than a plain package manager name and version.
+ * Parses and validates a fixture's meta.json, rejecting anything the runner
+ * could hand to a subprocess as more than a plain package manager name and
+ * version.
  */
-function readFixtureMeta(metaPath: string, fixtureName: string): FixtureMeta {
-  const meta: FixtureMeta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+export function parseFixtureMeta(
+  raw: string,
+  fixtureName: string
+): FixtureMeta {
+  const meta: FixtureMeta = JSON.parse(raw);
 
   if (!PACKAGE_MANAGERS.includes(meta.packageManager)) {
-    console.error(
+    throw new Error(
       `${fixtureName}/meta.json: packageManager must be one of ${PACKAGE_MANAGERS.join(", ")}, got ${JSON.stringify(meta.packageManager)}`
     );
-    process.exit(1);
   }
 
   if (
     typeof meta.packageManagerVersion !== "string" ||
     !PACKAGE_MANAGER_VERSION.test(meta.packageManagerVersion)
   ) {
-    console.error(
+    throw new Error(
       `${fixtureName}/meta.json: packageManagerVersion must be a pinned version like "pnpm@9.15.0", got ${JSON.stringify(meta.packageManagerVersion)}`
     );
-    process.exit(1);
   }
 
   return meta;
+}
+
+function readFixtureMeta(metaPath: string, fixtureName: string): FixtureMeta {
+  try {
+    return parseFixtureMeta(fs.readFileSync(metaPath, "utf-8"), fixtureName);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
 }
 
 function discoverFixtures(args: CliArgs): DiscoveredFixture[] {
@@ -468,7 +479,9 @@ async function main(): Promise<void> {
   console.log("\nNo unexpected failures!");
 }
 
-main().catch((err) => {
-  console.error("Fatal error:", err);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main().catch((err) => {
+    console.error("Fatal error:", err);
+    process.exit(1);
+  });
+}

@@ -4,6 +4,10 @@
     "check-types": {
       "command": null
     },
+    "test": {
+      "dependsOn": [],
+      "tags": ["ci"]
+    },
     "check-lockfiles": {
       // The harness runs the turbo binary from target/; depending on the
       // crate's build task guarantees it exists and re-runs this check
