@@ -1,16 +1,44 @@
 import * as assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
 import { parseFixtureMeta } from "./check-lockfiles";
 import { LocalRunner } from "./runners/local";
 import type { TestCase } from "./types";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
 
 function writeExecutable(dir: string, name: string, script: string): string {
   const filePath = path.join(dir, name);
   fs.writeFileSync(filePath, script, { mode: 0o755 });
   return filePath;
+}
+
+/**
+ * Points a directory of our own at the running node binary, so a test can
+ * build a PATH that resolves `#!/usr/bin/env node` and nothing else.
+ */
+function nodeOnlyBinDir(parent: string): string {
+  const binDir = path.join(parent, "node-bin");
+  fs.mkdirSync(binDir, { recursive: true });
+  const target = path.join(
+    binDir,
+    process.platform === "win32" ? "node.exe" : "node"
+  );
+  try {
+    fs.symlinkSync(process.execPath, target);
+  } catch {
+    try {
+      fs.linkSync(process.execPath, target);
+    } catch {
+      fs.copyFileSync(process.execPath, target);
+      fs.chmodSync(target, 0o755);
+    }
+  }
+  return binDir;
 }
 
 function readJsonLines<T>(logPath: string): T[] {
@@ -100,6 +128,35 @@ describe("parseFixtureMeta", () => {
         /packageManagerVersion must be a pinned version/,
         `expected rejection for ${JSON.stringify(badVersion)}`
       );
+    }
+  });
+});
+
+describe("CLI entry point", () => {
+  test("runs discovery when the entry point is a symlink", async (t) => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lockfile-entry-"));
+    try {
+      const linkPath = path.join(tmpRoot, "entry.mts");
+      try {
+        fs.symlinkSync(path.join(here, "check-lockfiles.ts"), linkPath);
+      } catch {
+        t.skip("symlinks are not permitted here");
+        return;
+      }
+
+      // An explicit symlink leaves the link in process.argv[1] while the module
+      // resolves to the real file, which is the shape a `path.resolve` compare
+      // misses.
+      const result = spawnSync(
+        process.execPath,
+        ["--import", "tsx", linkPath, "--fixture", "no-such-fixture"],
+        { cwd: here, encoding: "utf8" }
+      );
+
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stdout, /Nothing to run\. Check your filters\./);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 });
@@ -352,6 +409,72 @@ fs.writeFileSync(path.join(outDir, "bun.lock"), "{}");
           delete process.env.STUB_CURL_FAIL;
         }
       });
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  test("reports the spawn failure when a validation executable is missing", async () => {
+    const tmpRoot = fs.mkdtempSync(
+      path.join(os.tmpdir(), "lockfile-spawn-test-")
+    );
+    try {
+      const fixtureDir = path.join(tmpRoot, "fixture");
+      const stubBin = path.join(tmpRoot, "bin");
+      fs.mkdirSync(fixtureDir, { recursive: true });
+      fs.mkdirSync(stubBin, { recursive: true });
+      fs.writeFileSync(path.join(fixtureDir, "bun.lock"), "{}");
+
+      writeExecutable(
+        stubBin,
+        "corepack",
+        `#!/usr/bin/env node
+process.exit(0);
+`
+      );
+      writeExecutable(
+        stubBin,
+        "curl",
+        `#!/usr/bin/env node
+process.stdout.write("#!/bin/sh\\necho installer\\n");
+`
+      );
+      // Provisioning succeeds but installs no `bun`, so validation has to
+      // report the spawn failure itself rather than only "exit 1".
+      writeExecutable(
+        stubBin,
+        "bash",
+        `#!/usr/bin/env node
+process.exit(0);
+`
+      );
+
+      const bunTestCase: TestCase = {
+        fixture: {
+          filename: "bun-missing",
+          filepath: fixtureDir,
+          packageManager: "bun",
+          lockfileName: "bun.lock",
+          packageManagerVersion: "bun@1.2.0"
+        },
+        targetWorkspace: { name: "web" },
+        label: "bun-missing → web"
+      };
+
+      const prevPath = process.env.PATH;
+      process.env.PATH = `${stubBin}:${nodeOnlyBinDir(tmpRoot)}`;
+      try {
+        const runner = new LocalRunner();
+        const results = await runner.runFixtureGroup([bunTestCase], "");
+        assert.equal(results[0].success, false);
+        assert.match(results[0].error ?? "", /spawn bun ENOENT/);
+      } finally {
+        if (prevPath === undefined) {
+          delete process.env.PATH;
+        } else {
+          process.env.PATH = prevPath;
+        }
+      }
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
