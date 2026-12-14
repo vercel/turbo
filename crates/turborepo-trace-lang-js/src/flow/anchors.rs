@@ -60,9 +60,10 @@
 //!      reads through its command line is named: with a command made of known
 //!      strings, every word of it that is a relative path is an entry below
 //!      that directory; with a part that is not known (or that the shell
-//!      expands, or more relative paths than [`MAX_COMMAND_WORDS`]), everything
-//!      below the directory, as for an escape. What the program reads on its
-//!      own account is not followed, with or without `cwd` (`Walk::child_cwd`);
+//!      expands), everything below the directory, as for an escape; with more
+//!      relative paths than [`MAX_COMMAND_WORDS`], everything below the
+//!      directories those paths reach. What the program reads on its own
+//!      account is not followed, with or without `cwd` (`Walk::child_cwd`);
 //!    - anything else (an argument of code that is not evaluated, a return
 //!      value, an export, a property): the value *escapes*, and the file names
 //!      everything at or below the directory it has there.
@@ -123,9 +124,8 @@ use crate::{
 const MAX_STEPS: u32 = 512;
 /// Most bindings a value is followed through.
 const MAX_DEPTH: u32 = 8;
-/// Most distinct relative paths one command line names: past it which of them
-/// the command names is not known, and everything below its directory is
-/// named.
+/// Most distinct relative paths one command line names one by one: past it the
+/// line is named as the directories its paths reach, which covers all of them.
 const MAX_COMMAND_WORDS: usize = 256;
 
 /// A function of a package that takes a directory (or a file) and reads only
@@ -1040,8 +1040,9 @@ impl<'a> Walk<'_, 'a, '_, '_> {
     /// The value is the `cwd` option (in the options object at argument
     /// `options`) of the call `c`. `true` when `c` starts a child process
     /// and the entries are made: the words of a known command line that are
-    /// relative paths, each below the directory; everything below it when a
-    /// part of the command is not known.
+    /// relative paths, each below the directory, or the directories they reach
+    /// when there are too many of them to name one by one; everything below it
+    /// when a part of the command is not known.
     ///
     /// This process reads nothing through the value, so it names nothing by
     /// itself. What the child reads on its own is not modelled, here or for
@@ -1091,7 +1092,7 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         for (base, v, leaf) in leaves {
             let dir = v.as_ref().map(prefix_of).filter(|p| p.1.is_empty());
             match (&command, dir) {
-                (Some(command), Some((dir, _))) => {
+                (Some(command), Some((dir, _))) if !command.overflow => {
                     for w in &command.paths {
                         let joined =
                             evaluator::normalize_value(Value::str(format!("{dir}/{w}")), true);
@@ -1107,6 +1108,16 @@ impl<'a> Walk<'_, 'a, '_, '_> {
                         }
                     }
                 }
+                // More paths than are named one by one: the directories they lead
+                // to, as far above the command's directory as a word climbs, name
+                // all of them.
+                (Some(command), Some((dir, _))) => self.entry(
+                    base,
+                    at.start,
+                    above(&dir, command.ups),
+                    EVERYTHING_BELOW,
+                    false,
+                ),
                 _ => self.escape_leaf(at, base, v.as_ref(), &leaf),
             }
         }
@@ -1388,29 +1399,39 @@ fn error_ctor(engine: &Engine<'_, '_>, callee: &Expression<'_>) -> bool {
 struct CommandLine {
     paths: Vec<String>,
     seen: HashSet<String>,
+    /// More paths than are named one by one: where they all lead is
+    /// [`CommandLine::ups`], not each of them.
+    overflow: bool,
+    /// Most directories above the command's working directory that a word
+    /// reaches (its `..` segments), counted for every word, also the ones past
+    /// the limit.
+    ups: u32,
 }
 
 impl CommandLine {
-    /// Adds the path word `w`. `false` when the line names more than
-    /// [`MAX_COMMAND_WORDS`] paths: which of them it names is then not known.
-    fn add(&mut self, w: &str) -> bool {
-        if self.seen.contains(w) {
-            return true;
+    /// Adds the path word `w`, while there are fewer than [`MAX_COMMAND_WORDS`]
+    /// of them. Its parent steps count either way: past the limit the words are
+    /// not named one by one, and the directory they lead to covers where every
+    /// one of them goes.
+    fn add(&mut self, w: &str) {
+        self.ups = self.ups.max(turborepo_trace_core::names::ups_of(w));
+        if self.overflow || self.seen.contains(w) {
+            return;
         }
         if self.paths.len() >= MAX_COMMAND_WORDS {
-            return false;
+            self.overflow = true;
+            return;
         }
         let owned = w.to_owned();
         self.seen.insert(owned.clone());
         self.paths.push(owned);
-        true
     }
 }
 
 /// The words of the command-line part `v` that are relative paths, added to
-/// `out`. `false` when the part is not made of known strings, has something a
-/// shell expands (a variable, a substitution, a glob, `~`), or names more paths
-/// than [`MAX_COMMAND_WORDS`]: which paths it names is then not known.
+/// `out`. `false` when the part is not made of known strings, or has something
+/// a shell expands (a variable, a substitution, a glob, `~`): which paths it
+/// names is then not known.
 fn command_words(v: &V<'_>, out: &mut CommandLine) -> bool {
     match v {
         V::Void => true,
@@ -1422,8 +1443,8 @@ fn command_words(v: &V<'_>, out: &mut CommandLine) -> bool {
                 let relative = !w.starts_with('/') && !w.starts_with('-');
                 let path = matches!(w, "." | "..")
                     || turborepo_trace_core::names::pattern_of(w, false).is_some();
-                if relative && path && !out.add(w) {
-                    return false;
+                if relative && path {
+                    out.add(w);
                 }
             }
             true
@@ -1432,6 +1453,15 @@ fn command_words(v: &V<'_>, out: &mut CommandLine) -> bool {
         V::Alts(alts) => alts.iter().all(|a| command_words(a, out)),
         _ => false,
     }
+}
+
+/// `dir` reached from `ups` directories above it: the place a command line that
+/// names more paths than are kept is named as, which covers the words that lead
+/// above `dir` too.
+fn above(dir: &str, ups: u32) -> String {
+    format!("{}{dir}", "../".repeat(ups as usize))
+        .trim_end_matches('/')
+        .to_owned()
 }
 
 /// The symbol a plain identifier pattern binds.
@@ -1765,20 +1795,50 @@ mod tests {
     #[test]
     fn a_command_that_names_more_paths_than_the_limit_names_everything_below_its_directory() {
         let command = |n: usize| {
-            let paths: Vec<String> = (0..n).map(|i| format!("scripts/build{i}.js")).collect();
+            let paths: Vec<String> = (0..n).map(|i| format!("d/{i}.js")).collect();
+            let words = paths.join(" ");
+            // One string the engine reads as a known command line.
+            assert!(words.len() < 4096, "{}", words.len());
             format!(
-                "import {{ execSync }} from 'child_process';\nexecSync('node {}', {{ cwd: \
-                 __dirname }});",
-                paths.join(" ")
+                "import {{ execSync }} from 'child_process';\nexecSync('node {words}', {{ cwd: \
+                 __dirname }});"
             )
         };
         // Every path the command names is an entry, up to the limit.
         let (list, _) = entries(&command(MAX_COMMAND_WORDS));
-        assert_eq!(list.len(), MAX_COMMAND_WORDS);
-        assert_eq!(list[0], "L scripts/build0.js **");
-        // One more than that is not known as a whole.
+        assert_eq!(list.len(), MAX_COMMAND_WORDS, "{list:?}");
+        assert_eq!(list[0], "L d/0.js **", "{list:?}");
+        // One more than that is not named one by one: the directory it names them
+        // below covers them all, and none of these words climbs above it.
         let (list, marks) = entries(&command(MAX_COMMAND_WORDS + 1));
         assert_eq!(list, vec!["L  **"], "{marks:?}");
+        assert_eq!((marks.0, marks.1), (false, false), "{marks:?}");
+    }
+
+    /// A line over the limit is not read word by word, and its words can lead
+    /// above the directory it runs in: it is named as the directories they
+    /// reach, which covers every one of them.
+    #[test]
+    fn a_command_over_the_limit_names_where_its_words_can_go() {
+        let command = |n: usize| {
+            let paths: Vec<String> = (0..n).map(|i| format!("../../{i}.js")).collect();
+            let words = paths.join(" ");
+            // One string of the file: the engine reads it as a known command line.
+            assert!(words.len() < 4096, "{}", words.len());
+            format!(
+                "import {{ execSync }} from 'child_process';\nexecSync('node {words}', {{ cwd: \
+                 __dirname }});"
+            )
+        };
+        // Under the limit every word is named where it goes: two directories above
+        // the file's own.
+        let (list, _) = entries(&command(MAX_COMMAND_WORDS));
+        assert_eq!(list.len(), MAX_COMMAND_WORDS, "{list:?}");
+        assert_eq!(list[0], "L ../../0.js **", "{list:?}");
+        // Over it their parent steps are not lost: the fallback is the place they
+        // all lead to.
+        let (list, marks) = entries(&command(MAX_COMMAND_WORDS + 1));
+        assert_eq!(list, vec!["L ../.. **"], "{marks:?}");
         assert_eq!((marks.0, marks.1), (false, false), "{marks:?}");
     }
 
