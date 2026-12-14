@@ -552,6 +552,25 @@ fn reads_outer() {
             "fs_read crate_root unused.txt [] runtime",
         ]
     );
+
+    // Glob imports hide outer constants in O(1) via scope generation floors so
+    // many constants combined with many sibling glob-import blocks stay linear.
+    let mut stress = String::from("mod empty {}\n");
+    for i in 0..1_000 {
+        stress.push_str(&format!("const C{i}: &str = \"f{i}.txt\";\n"));
+    }
+    for i in 0..1_000 {
+        stress.push_str(&format!("fn b{i}() {{ use empty::*; }}\n"));
+    }
+    stress.push_str("#[test]\nfn reads_glob() { use empty::*; std::fs::read(C0); }\n");
+    stress.push_str("#[test]\nfn reads_after() { std::fs::read(C0); }\n");
+    assert_eq!(
+        refs(&stress),
+        [
+            "fs_read crate_root <unknown> [] runtime !computed_specifier",
+            "fs_read crate_root f0.txt [] runtime",
+        ]
+    );
 }
 
 #[test]

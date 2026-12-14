@@ -147,6 +147,8 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
                 file_test: false,
                 file_only_test: false,
                 consts: HashMap::new(),
+                const_gen: 0,
+                root_min_const_gen: 0,
                 temporary: HashSet::new(),
                 fs_alias: HashMap::new(),
                 qual_alias: HashMap::new(),
@@ -175,12 +177,16 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
 struct Scope {
     close: u8,
     /// Restore bindings shadowed by this block when its delimiter closes.
-    shadowed: HashMap<String, Option<Ev>>,
+    shadowed: HashMap<String, Option<(u64, Ev)>>,
     /// Index in `Rec::scopes` of the nearest enclosing lexical
     /// (non-transparent) scope, or `None` when inside only transparent
     /// `cfg_if!` token groups at file top level. Maintained in O(1) on push
     /// so binding declarations never scan the scope stack.
     owner_scope: Option<usize>,
+    /// Minimum `const_gen` required for a constant in `Rec::consts` to be
+    /// visible in this scope. Bumped in O(1) by `use ...::*;` glob imports so
+    /// sibling glob blocks never drain or restore all outer constants.
+    min_const_gen: u64,
     /// True for an unknown `cfg_if!` branch (`cfg == Tri::Unknown`): closing it
     /// must invalidate any binding it declared in the enclosing scope instead
     /// of restoring a shadowed outer literal.
@@ -410,7 +416,12 @@ struct Rec<'a> {
     file_test: bool,
     /// `#![cfg(test)]`: only a test build has the file.
     file_only_test: bool,
-    consts: HashMap<String, Ev>,
+    consts: HashMap<String, (u64, Ev)>,
+    /// Monotonic generation stamped on constant insertions and glob imports so
+    /// `use ...::*;` hides outer constants in O(1) without draining `consts`.
+    const_gen: u64,
+    /// Minimum `const_gen` visible at file top level.
+    root_min_const_gen: u64,
     /// Temporary paths are only trusted within straight-line code.
     temporary: HashSet<String>,
     /// `use std::fs::read_to_string as rts;` → `rts` = (`fs`,
@@ -434,6 +445,23 @@ struct Rec<'a> {
 }
 
 impl<'a> Rec<'a> {
+    fn current_const_floor(&self) -> u64 {
+        self.scopes
+            .last()
+            .and_then(|s| s.owner_scope)
+            .map_or(self.root_min_const_gen, |owner| {
+                self.scopes[owner].min_const_gen
+            })
+    }
+
+    fn lookup_const(&self, name: &str) -> Option<&Ev> {
+        let floor = self.current_const_floor();
+        self.consts
+            .get(name)
+            .filter(|(const_gen, _)| *const_gen >= floor)
+            .map(|(_, ev)| ev)
+    }
+
     fn tok(&self, i: usize) -> Option<&'a Tok> {
         self.toks.get(i)
     }
@@ -648,6 +676,13 @@ impl<'a> Rec<'a> {
                         let enclosing_owner = self.scopes.last().and_then(|s| s.owner_scope);
                         for scope in drained.into_iter().rev() {
                             if scope.invalidates_outer {
+                                if scope.min_const_gen > self.current_const_floor() {
+                                    if let Some(owner) = enclosing_owner {
+                                        self.scopes[owner].min_const_gen = scope.min_const_gen;
+                                    } else {
+                                        self.root_min_const_gen = scope.min_const_gen;
+                                    }
+                                }
                                 for (name, previous) in scope.shadowed {
                                     self.consts.remove(&name);
                                     if let Some(owner) = enclosing_owner {
@@ -748,10 +783,12 @@ impl<'a> Rec<'a> {
         } else {
             Some(self.scopes.len())
         };
+        let min_const_gen = self.current_const_floor();
         self.scopes.push(Scope {
             close,
             shadowed: HashMap::new(),
             owner_scope,
+            min_const_gen,
             invalidates_outer,
             cfg,
             test,
@@ -1135,14 +1172,11 @@ impl<'a> Rec<'a> {
                 }
                 TokKind::Punct(b'*') => {
                     if self.flags().is_some() {
-                        let owner = self.scopes.last().and_then(|s| s.owner_scope);
-                        for (name, previous) in self.consts.drain() {
-                            if let Some(owner) = owner {
-                                self.scopes[owner]
-                                    .shadowed
-                                    .entry(name)
-                                    .or_insert(Some(previous));
-                            }
+                        self.const_gen += 1;
+                        if let Some(owner) = self.scopes.last().and_then(|s| s.owner_scope) {
+                            self.scopes[owner].min_const_gen = self.const_gen;
+                        } else {
+                            self.root_min_const_gen = self.const_gen;
                         }
                     }
                     leaf = false;
@@ -1280,7 +1314,8 @@ impl<'a> Rec<'a> {
             }
         }
         if ev.val.as_str().is_some() || ev.anchor != Anchor::Rel {
-            self.consts.insert(name, ev);
+            self.const_gen += 1;
+            self.consts.insert(name, (self.const_gen, ev));
         }
     }
 
@@ -1963,7 +1998,7 @@ impl<'a> Rec<'a> {
                     return Ev::anchored(Anchor::Temporary);
                 }
                 if segs.len() == 1
-                    && let Some(c) = self.consts.get(last)
+                    && let Some(c) = self.lookup_const(last)
                 {
                     return c.clone();
                 }
@@ -2070,7 +2105,7 @@ impl<'a> Rec<'a> {
                         named
                             .get(key)
                             .cloned()
-                            .or_else(|| self.consts.get(key).cloned())
+                            .or_else(|| self.lookup_const(key).cloned())
                     };
                     acc = acc.concat(Ev::str(std::mem::take(&mut lit)));
                     acc = acc.concat(v.unwrap_or_else(|| Ev::unknown(format!("{{{inner}}}"))));
