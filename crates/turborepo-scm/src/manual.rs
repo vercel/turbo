@@ -297,11 +297,11 @@ impl BoundedWalk {
             .unwrap_or_else(|| canonical_or_self(path))
     }
 
-    /// Lazily visits candidate alias spellings for `path` through pruned links
-    /// that reach a directory holding it (including chained pruned links such
-    /// as `adata -> bdata/inner -> zalias/inner`), nearest aliases first,
-    /// deduplicating in O(1) and stopping as soon as `visit` returns
-    /// `ControlFlow::Break`.
+    /// Lazily visits cycle-free candidate alias spellings for `path` through
+    /// pruned links that reach a directory holding it (including chained pruned
+    /// links such as `adata -> bdata/inner -> zalias/inner`), nearest aliases
+    /// first, deduplicating in O(1) and charging every candidate against
+    /// `remaining_probes` before retaining it or invoking `visit`.
     ///
     /// `physical_parent`, when provided, gives the canonical path of
     /// `path.parent()` even when that directory was skipped by `.gitignore`
@@ -310,15 +310,20 @@ impl BoundedWalk {
         &self,
         path: &Path,
         physical_parent: Option<&Path>,
+        remaining_probes: &mut usize,
         mut visit: impl FnMut(PathBuf) -> ControlFlow<()>,
     ) {
         let mut seen: HashSet<PathBuf> = HashSet::from([path.to_owned()]);
-        let mut queue: std::collections::VecDeque<(PathBuf, Option<PathBuf>)> =
+        let mut queue: std::collections::VecDeque<(PathBuf, Option<PathBuf>, Vec<PathBuf>)> =
             std::collections::VecDeque::from([(
                 path.to_owned(),
                 physical_parent.map(Path::to_owned),
+                Vec::new(),
             )]);
-        while let Some((seed, seed_phys)) = queue.pop_front() {
+        while let Some((seed, seed_phys, used_targets)) = queue.pop_front() {
+            if *remaining_probes == 0 {
+                return;
+            }
             let mut current = seed.as_path();
             let mut current_phys = seed_phys.as_deref();
             let mut names = Vec::new();
@@ -330,22 +335,43 @@ impl BoundedWalk {
                     .map(PathBuf::as_path)
                     .or(current_phys);
                 if let Some(physical) = physical
+                    && !used_targets.iter().any(|u| u == physical)
                     && let Some(aliases) = self.pruned_aliases.get(physical)
                 {
                     for alias in aliases {
+                        // Reject cyclic and self-contained alias chains: do not
+                        // substitute an alias whose enclosing directory lies
+                        // inside `physical` or any target already expanded on
+                        // this path.
+                        let alias_parent_phys = alias.parent().and_then(|p| self.canonical.get(p));
+                        if alias_parent_phys.is_some_and(|p| {
+                            p.starts_with(physical) || used_targets.iter().any(|u| p.starts_with(u))
+                        }) {
+                            continue;
+                        }
+                        if *remaining_probes == 0 {
+                            return;
+                        }
+                        *remaining_probes -= 1;
+
                         let mut aliased = alias.clone();
                         for name in names.iter().rev() {
                             aliased.push(*name);
                         }
-                        if seen.insert(aliased.clone()) {
-                            let next_phys = aliased
-                                .parent()
-                                .and_then(|p| self.canonical.get(p).cloned())
-                                .or_else(|| seed_phys.clone());
-                            if visit(aliased.clone()).is_break() {
-                                return;
-                            }
-                            queue.push_back((aliased, next_phys));
+                        if !seen.insert(aliased.clone()) {
+                            continue;
+                        }
+                        let next_phys = aliased
+                            .parent()
+                            .and_then(|p| self.canonical.get(p).cloned())
+                            .or_else(|| seed_phys.clone());
+                        if visit(aliased.clone()).is_break() {
+                            return;
+                        }
+                        if *remaining_probes > 0 {
+                            let mut next_used = used_targets.clone();
+                            next_used.push(physical.to_owned());
+                            queue.push_back((aliased, next_phys, next_used));
                         }
                     }
                 }
@@ -1028,18 +1054,21 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                             }
                             if ignore_checker.is_ignored(&path, true) && remaining_probes > 0 {
                                 let mut any_alias_visible = false;
-                                walk.for_each_alias(&path, Some(&physical_dir), |aliased| {
-                                    if remaining_probes == 0 {
-                                        any_alias_visible = true;
-                                        return ControlFlow::Break(());
-                                    }
-                                    remaining_probes -= 1;
-                                    if !ignore_checker.is_ignored(&aliased, true) {
-                                        any_alias_visible = true;
-                                        return ControlFlow::Break(());
-                                    }
-                                    ControlFlow::Continue(())
-                                });
+                                walk.for_each_alias(
+                                    &path,
+                                    Some(&physical_dir),
+                                    &mut remaining_probes,
+                                    |aliased| {
+                                        if !ignore_checker.is_ignored(&aliased, true) {
+                                            any_alias_visible = true;
+                                            return ControlFlow::Break(());
+                                        }
+                                        ControlFlow::Continue(())
+                                    },
+                                );
+                                if remaining_probes == 0 {
+                                    any_alias_visible = true;
+                                }
                                 if !any_alias_visible {
                                     continue;
                                 }
@@ -1069,40 +1098,41 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                 let mut recovered = false;
                 let mut fallback_alias: Option<AbsoluteSystemPathBuf> = None;
                 let mut err: Option<Error> = None;
-                walk.for_each_alias(&path, physical_parent.as_deref(), |aliased| {
-                    let Ok(abs) = AbsoluteSystemPath::from_std_path(&aliased) else {
-                        return ControlFlow::Continue(());
-                    };
-                    match is_excluded(abs) {
-                        Ok(true) => return ControlFlow::Continue(()),
-                        Ok(false) => {}
-                        Err(e) => {
-                            err = Some(e);
-                            return ControlFlow::Break(());
+                walk.for_each_alias(
+                    &path,
+                    physical_parent.as_deref(),
+                    &mut remaining_probes,
+                    |aliased| {
+                        let Ok(abs) = AbsoluteSystemPath::from_std_path(&aliased) else {
+                            return ControlFlow::Continue(());
+                        };
+                        match is_excluded(abs) {
+                            Ok(true) => return ControlFlow::Continue(()),
+                            Ok(false) => {}
+                            Err(e) => {
+                                err = Some(e);
+                                return ControlFlow::Break(());
+                            }
                         }
-                    }
-                    if fallback_alias.is_none() {
-                        fallback_alias = Some(abs.to_owned());
-                    }
-                    if remaining_probes == 0 {
-                        return ControlFlow::Break(());
-                    }
-                    remaining_probes -= 1;
-                    if ignore_checker.is_ignored(abs.as_std_path(), false) {
-                        return ControlFlow::Continue(());
-                    }
-                    match insert_discovered(&mut hashes, abs) {
-                        Ok(true) => {
-                            recovered = true;
-                            ControlFlow::Break(())
+                        if fallback_alias.is_none() {
+                            fallback_alias = Some(abs.to_owned());
                         }
-                        Ok(false) => ControlFlow::Continue(()),
-                        Err(e) => {
-                            err = Some(e);
-                            ControlFlow::Break(())
+                        if ignore_checker.is_ignored(abs.as_std_path(), false) {
+                            return ControlFlow::Continue(());
                         }
-                    }
-                });
+                        match insert_discovered(&mut hashes, abs) {
+                            Ok(true) => {
+                                recovered = true;
+                                ControlFlow::Break(())
+                            }
+                            Ok(false) => ControlFlow::Continue(()),
+                            Err(e) => {
+                                err = Some(e);
+                                ControlFlow::Break(())
+                            }
+                        }
+                    },
+                );
                 if let Some(e) = err {
                     return Err(e);
                 }
@@ -2688,6 +2718,42 @@ mod tests {
 
         file.create_with_contents("v2").unwrap();
         assert_ne!(before, hashed());
+    }
+
+    /// Cyclic pruned directory links (`a -> b` and `b -> a`) with an exclusion
+    /// matching the file under every alias must terminate cleanly within the
+    /// alias-recovery budget without producing unbounded paths.
+    #[cfg(unix)]
+    #[test]
+    fn test_cyclic_pruned_aliases_with_basename_exclusion_terminate() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let dir_a = package.join_component("dir_a");
+        let dir_b = package.join_component("dir_b");
+        dir_a.create_dir_all().unwrap();
+        dir_b.create_dir_all().unwrap();
+        dir_a
+            .join_component("secret.txt")
+            .create_with_contents("v1")
+            .unwrap();
+        std::os::unix::fs::symlink("../dir_b", dir_a.join_component("to_b_1")).unwrap();
+        std::os::unix::fs::symlink("../dir_b", dir_a.join_component("to_b_2")).unwrap();
+        std::os::unix::fs::symlink("../dir_a", dir_b.join_component("to_a")).unwrap();
+
+        let hashes = get_package_file_hashes_without_git(
+            &turbo_root,
+            &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+            &["!**/secret.txt"],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(
+            !hashes.keys().any(|k| k.as_str().ends_with("secret.txt")),
+            "basename exclusion should drop secret.txt under every alias"
+        );
     }
 
     /// Two links to the same directory are both pruned. When `.gitignore` hides
