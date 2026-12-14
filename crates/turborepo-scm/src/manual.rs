@@ -298,8 +298,10 @@ impl BoundedWalk {
     }
 
     /// Lazily visits candidate alias spellings for `path` through pruned links
-    /// that reach a directory holding it, nearest aliases first, deduplicating
-    /// in O(1) and stopping as soon as `visit` returns `ControlFlow::Break`.
+    /// that reach a directory holding it (including chained pruned links such
+    /// as `adata -> bdata/inner -> zalias/inner`), nearest aliases first,
+    /// deduplicating in O(1) and stopping as soon as `visit` returns
+    /// `ControlFlow::Break`.
     ///
     /// `physical_parent`, when provided, gives the canonical path of
     /// `path.parent()` even when that directory was skipped by `.gitignore`
@@ -310,46 +312,68 @@ impl BoundedWalk {
         physical_parent: Option<&Path>,
         mut visit: impl FnMut(PathBuf) -> ControlFlow<()>,
     ) {
-        let mut current = path;
-        let mut current_phys = physical_parent;
-        let mut names = Vec::new();
-        let mut seen: HashSet<PathBuf> = HashSet::new();
-        while let Some((parent, name)) = current.parent().zip(current.file_name()) {
-            names.push(name);
-            let physical = self
-                .canonical
-                .get(parent)
-                .map(PathBuf::as_path)
-                .or(current_phys);
-            if let Some(physical) = physical
-                && let Some(aliases) = self.pruned_aliases.get(physical)
-            {
-                for alias in aliases {
-                    let mut aliased = alias.clone();
-                    for name in names.iter().rev() {
-                        aliased.push(*name);
-                    }
-                    if seen.insert(aliased.clone()) && visit(aliased).is_break() {
-                        return;
+        let mut seen: HashSet<PathBuf> = HashSet::from([path.to_owned()]);
+        let mut queue: std::collections::VecDeque<(PathBuf, Option<PathBuf>)> =
+            std::collections::VecDeque::from([(
+                path.to_owned(),
+                physical_parent.map(Path::to_owned),
+            )]);
+        while let Some((seed, seed_phys)) = queue.pop_front() {
+            let mut current = seed.as_path();
+            let mut current_phys = seed_phys.as_deref();
+            let mut names = Vec::new();
+            while let Some((parent, name)) = current.parent().zip(current.file_name()) {
+                names.push(name);
+                let physical = self
+                    .canonical
+                    .get(parent)
+                    .map(PathBuf::as_path)
+                    .or(current_phys);
+                if let Some(physical) = physical
+                    && let Some(aliases) = self.pruned_aliases.get(physical)
+                {
+                    for alias in aliases {
+                        let mut aliased = alias.clone();
+                        for name in names.iter().rev() {
+                            aliased.push(*name);
+                        }
+                        if seen.insert(aliased.clone()) {
+                            let next_phys = aliased
+                                .parent()
+                                .and_then(|p| self.canonical.get(p).cloned())
+                                .or_else(|| seed_phys.clone());
+                            if visit(aliased.clone()).is_break() {
+                                return;
+                            }
+                            queue.push_back((aliased, next_phys));
+                        }
                     }
                 }
+                current = parent;
+                current_phys = current_phys.and_then(Path::parent);
             }
-            current = parent;
-            current_phys = current_phys.and_then(Path::parent);
         }
     }
 
     /// Physical directories in `pruned_aliases` that are not descendants of
     /// another physical directory in `pruned_aliases`, sorted for determinism.
+    ///
+    /// `PathBuf::cmp` compares component-by-component, so every descendant of a
+    /// directory immediately follows it in sorted order before any
+    /// non-descendant sibling; checking `top.last()` is therefore exact in
+    /// O(N log N).
     fn top_pruned_targets(&self) -> Vec<PathBuf> {
         let mut targets: Vec<PathBuf> = self.pruned_aliases.keys().cloned().collect();
         targets.sort();
         let mut top: Vec<PathBuf> = Vec::with_capacity(targets.len());
         for target in targets {
-            let covered = top.iter().any(|ancestor| target.starts_with(ancestor));
-            if !covered {
-                top.push(target);
+            if top
+                .last()
+                .is_some_and(|ancestor| target.starts_with(ancestor))
+            {
+                continue;
             }
+            top.push(target);
         }
         top
     }
@@ -411,18 +435,29 @@ impl BoundedEntryFilter {
     }
 }
 
-/// Evaluates `.gitignore` / `.ignore` visibility along a logical path's
+/// Evaluates `.ignore` and `.gitignore` visibility along a logical path's
 /// ancestor chain without calling `readdir` or retaining sibling file lists.
 ///
-/// Per-directory ignore files inside `root` are compiled at most once per
-/// physical directory, so many aliases to the same directory share one matcher.
+/// Preserves `ignore::WalkBuilder`'s source-type precedence across the full
+/// ancestor chain: `.ignore` rules (deepest to shallowest, including ancestors
+/// above `root`) are evaluated before `.gitignore` rules (deepest to
+/// shallowest, including ancestors above `root`), `.git/info/exclude`, and
+/// global gitignore. Per-directory ignore files inside `root` are compiled at
+/// most once per physical directory so many aliases to the same directory share
+/// one matcher.
 struct IgnoreChecker {
     root: PathBuf,
-    /// Matchers for directories strictly above `root` (deepest first),
-    /// followed by `.git/info/exclude` (when present) and global gitignore.
-    ancestor_matchers: Vec<Gitignore>,
-    /// Compiled `.gitignore` + `.ignore` matcher per physical directory.
-    physical_matchers: HashMap<PathBuf, Option<Gitignore>>,
+    /// `.ignore` matchers for directories strictly above `root` (deepest
+    /// first).
+    ancestor_dotignore: Vec<Gitignore>,
+    /// `.gitignore` matchers for directories strictly above `root` (deepest
+    /// first), followed by `.git/info/exclude` (when present) and global
+    /// gitignore.
+    ancestor_gitignore: Vec<Gitignore>,
+    /// Compiled `.ignore` matcher per physical directory inside `root`.
+    physical_dotignore: HashMap<PathBuf, Option<Gitignore>>,
+    /// Compiled `.gitignore` matcher per physical directory inside `root`.
+    physical_gitignore: HashMap<PathBuf, Option<Gitignore>>,
     /// Cached logical directory -> physical directory mapping.
     dir_physical: HashMap<PathBuf, PathBuf>,
     /// Cached ignore verdict for logical directories under `root`.
@@ -435,27 +470,45 @@ impl IgnoreChecker {
         git_root: Option<&AbsoluteSystemPath>,
         known_canonical: &HashMap<PathBuf, PathBuf>,
     ) -> Self {
-        let mut ancestor_matchers = Vec::new();
+        let mut ancestor_dotignore = Vec::new();
+        let mut ancestor_gitignore = Vec::new();
+        let mut exclude_roots: Vec<PathBuf> = Vec::new();
+
         let mut parent = root.parent();
         while let Some(dir) = parent {
-            if let Some(matcher) = compile_dir_ignore(dir, dir) {
-                ancestor_matchers.push(matcher);
+            if let Some(matcher) = compile_single_ignore(dir, dir, ".ignore") {
+                ancestor_dotignore.push(matcher);
+            }
+            if let Some(matcher) = compile_single_ignore(dir, dir, ".gitignore") {
+                ancestor_gitignore.push(matcher);
+            }
+            if dir.join(".git").join("info").join("exclude").is_file() {
+                exclude_roots.push(dir.to_owned());
             }
             parent = dir.parent();
         }
+        if root.join(".git").join("info").join("exclude").is_file() {
+            exclude_roots.insert(0, root.to_owned());
+        }
         if let Some(gr) = git_root {
-            let exclude = gr.as_std_path().join(".git").join("info").join("exclude");
-            if exclude.is_file() {
-                let mut builder = GitignoreBuilder::new(gr.as_std_path());
-                builder.add(&exclude);
-                if let Ok(matcher) = builder.build() {
-                    ancestor_matchers.push(matcher);
-                }
+            let gr_path = gr.as_std_path().to_owned();
+            if gr_path.join(".git").join("info").join("exclude").is_file()
+                && !exclude_roots.contains(&gr_path)
+            {
+                exclude_roots.insert(0, gr_path);
+            }
+        }
+        for gr in exclude_roots {
+            let exclude = gr.join(".git").join("info").join("exclude");
+            let mut builder = GitignoreBuilder::new(&gr);
+            builder.add(&exclude);
+            if let Ok(matcher) = builder.build() {
+                ancestor_gitignore.push(matcher);
             }
         }
         let (global, _) = Gitignore::global();
         if !global.is_empty() {
-            ancestor_matchers.push(global);
+            ancestor_gitignore.push(global);
         }
 
         let mut dir_physical = known_canonical.clone();
@@ -465,10 +518,27 @@ impl IgnoreChecker {
 
         Self {
             root: root.to_owned(),
-            ancestor_matchers,
-            physical_matchers: HashMap::new(),
+            ancestor_dotignore,
+            ancestor_gitignore,
+            physical_dotignore: HashMap::new(),
+            physical_gitignore: HashMap::new(),
             dir_physical,
             dir_ignored: HashMap::new(),
+        }
+    }
+
+    /// Records that `dir` (and its ancestors up to `self.root`) were already
+    /// accepted by `WalkBuilder` and are therefore not ignored.
+    fn mark_dir_visible(&mut self, dir: &Path) {
+        let mut cursor = Some(dir);
+        while let Some(d) = cursor {
+            if d == self.root || !d.starts_with(&self.root) {
+                break;
+            }
+            if self.dir_ignored.insert(d.to_owned(), false).is_some() {
+                break;
+            }
+            cursor = d.parent();
         }
     }
 
@@ -508,23 +578,37 @@ impl IgnoreChecker {
     }
 
     /// Evaluates ignore rules for `path` assuming all strict ancestors inside
-    /// `self.root` are already known not to be ignored. Deepest rules win.
+    /// `self.root` are already known not to be ignored. Matches `WalkBuilder`'s
+    /// precedence: all `.ignore` files (deepest to shallowest) before all
+    /// `.gitignore` files (deepest to shallowest), `.git/info/exclude`, and
+    /// global gitignore.
     fn matches_single(&mut self, path: &Path, is_dir: bool) -> bool {
-        // Walk logical directories from `path.parent()` up to `self.root`.
+        // Collect logical directories from `path.parent()` up to `self.root`
+        // once so both passes reuse the exact same chain.
+        let mut dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut cursor = path.parent();
         while let Some(dir) = cursor {
             if !dir.starts_with(&self.root) {
                 break;
             }
             let physical = self.physical_of(dir);
+            dirs.push((dir.to_owned(), physical));
+            if dir == self.root {
+                break;
+            }
+            cursor = dir.parent();
+        }
+
+        // Pass 1: `.ignore` across the entire ancestor chain.
+        for (dir, physical) in &dirs {
             let matcher_present = self
-                .physical_matchers
+                .physical_dotignore
                 .entry(physical.clone())
-                .or_insert_with(|| compile_dir_ignore(&physical, &physical))
+                .or_insert_with(|| compile_single_ignore(physical, physical, ".ignore"))
                 .is_some();
             if matcher_present
                 && let Ok(rel) = path.strip_prefix(dir)
-                && let Some(Some(matcher)) = self.physical_matchers.get(&physical)
+                && let Some(Some(matcher)) = self.physical_dotignore.get(physical)
             {
                 let anchored = physical.join(rel);
                 match matcher.matched(&anchored, is_dir) {
@@ -533,14 +617,36 @@ impl IgnoreChecker {
                     ignore::Match::None => {}
                 }
             }
-            if dir == self.root {
-                break;
+        }
+        for matcher in &self.ancestor_dotignore {
+            match matcher.matched(path, is_dir) {
+                ignore::Match::Ignore(_) => return true,
+                ignore::Match::Whitelist(_) => return false,
+                ignore::Match::None => {}
             }
-            cursor = dir.parent();
         }
 
-        // Ancestors above `self.root`, `.git/info/exclude`, and global ignore.
-        for matcher in &self.ancestor_matchers {
+        // Pass 2: `.gitignore` across the entire ancestor chain, then
+        // `.git/info/exclude` and global gitignore.
+        for (dir, physical) in &dirs {
+            let matcher_present = self
+                .physical_gitignore
+                .entry(physical.clone())
+                .or_insert_with(|| compile_single_ignore(physical, physical, ".gitignore"))
+                .is_some();
+            if matcher_present
+                && let Ok(rel) = path.strip_prefix(dir)
+                && let Some(Some(matcher)) = self.physical_gitignore.get(physical)
+            {
+                let anchored = physical.join(rel);
+                match matcher.matched(&anchored, is_dir) {
+                    ignore::Match::Ignore(_) => return true,
+                    ignore::Match::Whitelist(_) => return false,
+                    ignore::Match::None => {}
+                }
+            }
+        }
+        for matcher in &self.ancestor_gitignore {
             match matcher.matched(path, is_dir) {
                 ignore::Match::Ignore(_) => return true,
                 ignore::Match::Whitelist(_) => return false,
@@ -570,25 +676,16 @@ impl IgnoreChecker {
     }
 }
 
-/// Compiles `.gitignore` and `.ignore` inside `dir`, anchored at `anchor`.
-/// Returns `None` when neither file exists.
-fn compile_dir_ignore(dir: &Path, anchor: &Path) -> Option<Gitignore> {
-    let gitignore = dir.join(".gitignore");
-    let dotignore = dir.join(".ignore");
-    let has_git = gitignore.is_file();
-    let has_dot = dotignore.is_file();
-    if !has_git && !has_dot {
+/// Compiles a single ignore file (`filename`, e.g. `.ignore` or `.gitignore`)
+/// inside `dir`, anchored at `anchor`. Returns `None` when the file does not
+/// exist.
+fn compile_single_ignore(dir: &Path, anchor: &Path, filename: &str) -> Option<Gitignore> {
+    let file = dir.join(filename);
+    if !file.is_file() {
         return None;
     }
     let mut builder = GitignoreBuilder::new(anchor);
-    // `.ignore` overrides `.gitignore` in `ignore::WalkBuilder`, and later
-    // rules override earlier rules in `GitignoreBuilder`.
-    if has_git {
-        builder.add(&gitignore);
-    }
-    if has_dot {
-        builder.add(&dotignore);
-    }
+    builder.add(&file);
     builder.build().ok()
 }
 
@@ -863,12 +960,14 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         let mut ignore_checker =
             IgnoreChecker::new(full_package_path.as_std_path(), git_root, &walk.canonical);
 
-        // Drop pruned aliases that are themselves ignored by `.gitignore` once
-        // up front so recovery never probes dead aliases per file.
-        walk.pruned_aliases.retain(|_, aliases| {
-            aliases.retain(|alias| !ignore_checker.is_ignored(alias, true));
-            !aliases.is_empty()
-        });
+        // Every pruned alias was already accepted by `WalkBuilder` before
+        // `allows_link` ran, so the alias directory and its ancestors are known
+        // visible.
+        for aliases in walk.pruned_aliases.values() {
+            for alias in aliases {
+                ignore_checker.mark_dir_visible(alias);
+            }
+        }
 
         if !walk.pruned_aliases.is_empty() {
             let mut remaining_probes = MAX_ALIAS_RECOVERY_PROBES;
@@ -2465,6 +2564,130 @@ mod tests {
         );
         // 49 remaining real files + 50 pruned links + .gitignore
         assert_eq!(hashes.len(), 49 + 50 + 1);
+    }
+
+    /// Package-level `.ignore` whitelisting must override a deeper `.gitignore`
+    /// rule across directories during alias recovery, matching `WalkBuilder`.
+    #[cfg(unix)]
+    #[test]
+    fn test_alias_recovery_respects_ancestor_dotignore_over_nested_gitignore() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let data = package.join_component("adata");
+        data.create_dir_all().unwrap();
+        let file = data.join_component("file.txt");
+        file.create_with_contents("v1").unwrap();
+        data.join_component(".gitignore")
+            .create_with_contents("file.txt\n")
+            .unwrap();
+        package
+            .join_component(".ignore")
+            .create_with_contents("!**/file.txt\n")
+            .unwrap();
+        std::os::unix::fs::symlink("adata", package.join_component("zalias")).unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &["!adata/file.txt"],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        assert!(
+            before.contains_key(&RelativeUnixPathBuf::new("zalias/file.txt").unwrap()),
+            "ancestor .ignore whitelist must keep zalias/file.txt visible despite nested \
+             .gitignore"
+        );
+
+        file.create_with_contents("v2").unwrap();
+        assert_ne!(
+            before,
+            hashed(),
+            "editing the whitelisted alias file must change the package hashes"
+        );
+    }
+
+    /// Many disjoint sibling directories each with a later-sorting pruned alias
+    /// and no dropped files must select top targets in O(N log N).
+    #[cfg(unix)]
+    #[test]
+    fn test_many_disjoint_pruned_alias_targets_without_dropped_files() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        package.create_dir_all().unwrap();
+        let count = 300;
+        for i in 0..count {
+            let dir_name = format!("dir_{i:03}");
+            let dir = package.join_component(&dir_name);
+            dir.create_dir_all().unwrap();
+            dir.join_component("file.txt")
+                .create_with_contents(format!("v{i}"))
+                .unwrap();
+            std::os::unix::fs::symlink(&dir_name, package.join_component(&format!("zlink_{i:03}")))
+                .unwrap();
+        }
+
+        let hashes = get_package_file_hashes_without_git::<&str>(
+            &turbo_root,
+            &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+            &[],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // 300 real files + 300 pruned symlink blobs
+        assert_eq!(hashes.len(), count * 2);
+    }
+
+    /// A file ignored under both its real path and a first-hop pruned link is
+    /// still recovered through a second-hop unignored pruned link.
+    #[cfg(unix)]
+    #[test]
+    fn test_chained_pruned_aliases_recover_ignored_real_file() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let adata = package.join_component("adata");
+        let bdata = package.join_component("bdata");
+        adata.create_dir_all().unwrap();
+        bdata.create_dir_all().unwrap();
+        let file = adata.join_component("file.txt");
+        file.create_with_contents("v1").unwrap();
+        std::os::unix::fs::symlink("../adata", bdata.join_component("inner")).unwrap();
+        std::os::unix::fs::symlink("bdata", package.join_component("zalias")).unwrap();
+        package
+            .join_component(".gitignore")
+            .create_with_contents("/adata/file.txt\n/bdata/inner/file.txt\n")
+            .unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git::<&str>(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &[],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        assert!(
+            before.contains_key(&RelativeUnixPathBuf::new("zalias/inner/file.txt").unwrap()),
+            "chained pruned alias should recover the file: {:?}",
+            before.keys().collect::<Vec<_>>()
+        );
+
+        file.create_with_contents("v2").unwrap();
+        assert_ne!(before, hashed());
     }
 
     /// Two links to the same directory are both pruned. When `.gitignore` hides
