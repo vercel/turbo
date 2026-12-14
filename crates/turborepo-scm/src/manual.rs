@@ -952,12 +952,11 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         hashes.retain(|key, _| !exclude_pattern.is_match(key.as_str()));
     }
 
-    // Files an exclusion dropped at their own path, in case a link the walk
-    // pruned reads the same content under a name the exclusion doesn't match.
-    let mut dropped: Vec<PathBuf> = Vec::new();
     // Regular files hashed by the walk or recovery (with an optional physical
-    // parent for recovered aliases), tracked only when `.gitattributes` is
-    // active so aliases with a different `text` attribute keep their own hash.
+    // parent for recovered aliases), tracked only when `.gitattributes` has
+    // path-scoped `text` rules so aliases with a different `text` attribute
+    // keep their own hash.
+    let track_hashed_files = attrs.is_some_and(crate::crlf::GitAttrs::has_path_scoped_rules);
     let mut hashed_files: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
 
     // Check whether an input exclusion drops `path`, without hashing it.
@@ -1079,9 +1078,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         }
 
         let discovered = AbsoluteSystemPath::from_std_path(dirent.path())?;
-        if !insert_discovered(&mut hashes, discovered)? {
-            dropped.push(dirent.path().to_path_buf());
-        } else if attrs.is_some() {
+        if insert_discovered(&mut hashes, discovered)? && track_hashed_files {
             hashed_files.push((dirent.path().to_path_buf(), None));
         }
     }
@@ -1114,10 +1111,8 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
 
         if !walk.pruned_aliases.is_empty() {
             let mut remaining_probes = MAX_ALIAS_RECOVERY_PROBES;
-            let mut recovery_candidates: usize = 0;
-            let mut dropped_set: HashSet<PathBuf> = dropped.iter().cloned().collect();
-            let mut dropped_with_phys: Vec<(PathBuf, Option<PathBuf>, bool)> =
-                dropped.into_iter().map(|p| (p, None, false)).collect();
+            let mut dropped_set: HashSet<PathBuf> = HashSet::new();
+            let mut dropped_with_phys: Vec<(PathBuf, Option<PathBuf>, bool)> = Vec::new();
 
             // Scan each physical directory that has pruned aliases at most once
             // to discover files hidden by `.gitignore` only at their real path
@@ -1217,8 +1212,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                             .and_then(|abs| full_package_path.anchor(abs).ok())
                                             .is_some_and(|rel| hashes.contains_key(&rel.to_unix()));
                                         if !link_hashed && dropped_set.insert(dir.to_owned()) {
-                                            recovery_candidates += 1;
-                                            if recovery_candidates > remaining_probes {
+                                            if dropped_with_phys.len() >= remaining_probes {
                                                 return Err(alias_recovery_budget_exceeded(
                                                     &full_package_path,
                                                 ));
@@ -1279,8 +1273,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                             .and_then(|abs| full_package_path.anchor(abs).ok())
                                             .is_some_and(|rel| hashes.contains_key(&rel.to_unix()));
                                         if !link_hashed && dropped_set.insert(path.clone()) {
-                                            recovery_candidates += 1;
-                                            if recovery_candidates > remaining_probes {
+                                            if dropped_with_phys.len() >= remaining_probes {
                                                 return Err(alias_recovery_budget_exceeded(
                                                     &full_package_path,
                                                 ));
@@ -1344,8 +1337,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                 continue;
                             }
                             if dropped_set.insert(path.clone()) {
-                                recovery_candidates += 1;
-                                if recovery_candidates > remaining_probes {
+                                if dropped_with_phys.len() >= remaining_probes {
                                     return Err(alias_recovery_budget_exceeded(&full_package_path));
                                 }
                                 dropped_with_phys.push((path, Some(physical_dir.clone()), false));
@@ -1434,7 +1426,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                         };
                         match inserted {
                             Ok(true) => {
-                                if !is_dir && attrs.is_some() {
+                                if !is_dir && track_hashed_files {
                                     let phys_parent = physical_parent.clone().or_else(|| {
                                         path.parent().and_then(|p| walk.canonical.get(p).cloned())
                                     });
