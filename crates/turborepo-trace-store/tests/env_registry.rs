@@ -328,6 +328,44 @@ fn a_spent_budget_recovers_a_variable_the_walk_never_reached() {
 }
 
 #[test]
+fn a_spent_budget_recovers_a_variable_a_helper_binds_from_an_argument() {
+    let t = tempfile::tempdir().unwrap();
+    let r = std::fs::canonicalize(t.path()).unwrap();
+    write(&r, ".gitignore", ".turbotrace\n");
+    write(&r, "package.json", r#"{"name":"root","version":"1.0.0"}"#);
+    write(&r, "fixtures/prices.json", "{}\n");
+    write(
+        &r,
+        "test/helper.ts",
+        "export function getEnv(key: string): string | undefined {\n  return \
+         process.env[key];\n}\n",
+    );
+    // Both reads name the variable through the helper's argument, and the first one
+    // spends the budget.
+    write(
+        &r,
+        "test/reader.ts",
+        "import { readFileSync } from 'node:fs';\nimport { getEnv } from './helper';\nexport \
+         const prices = JSON.parse(readFileSync(getEnv('CHAIN_A1') || getEnv('CHAIN_INDEP'), \
+         'utf8'));\n",
+    );
+    for i in 0..12 {
+        write(&r, &format!("test/cycle{i:02}.ts"), &cycle_files());
+    }
+    write(
+        &r,
+        "test/zz-indep.ts",
+        "process.env.CHAIN_INDEP = require('node:path').join(__dirname, \
+         '../fixtures/prices.json');\n",
+    );
+    let g = graph(&r);
+    let (patch, stats) = g.env_patch(&[]);
+    assert_eq!((stats.uses, stats.resolved), (1, 0), "{stats:?}");
+    let p = Patched::new(&g, patch);
+    assert!(depends_on(&p, "test/reader.ts", "test/zz-indep.ts"));
+}
+
+#[test]
 fn declared_values_and_known_variables() {
     let t = repo();
     let r = std::fs::canonicalize(t.path()).unwrap();

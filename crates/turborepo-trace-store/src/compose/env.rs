@@ -781,7 +781,7 @@ impl<'g> Eval<'g> {
                 if !found.contains(&s.node) {
                     found.push(s.node);
                 }
-                self.named_vars(&s.value.alts, &s.value.calls, s.node, &mut named, 0);
+                self.named_vars(&s.value.alts, &s.value.calls, s.node, None, &mut named, 0);
                 for n in named.drain(..) {
                     if seen.insert(n.clone()) {
                         queue.push(n);
@@ -793,12 +793,15 @@ impl<'g> Eval<'g> {
     }
 
     /// The variables `alts` name, with the arguments of the calls they make and
-    /// the summaries of the helpers those calls reach.
+    /// the summaries of the helpers those calls reach. `bind` is the call a
+    /// helper summary is being read for, which names the variable an
+    /// argument passes.
     fn named_vars(
         &self,
         alts: &[EnvAlt],
         calls: &[EnvCall],
         node: u32,
+        bind: Option<&EnvCall>,
         out: &mut Vec<String>,
         depth: u32,
     ) {
@@ -810,14 +813,27 @@ impl<'g> Eval<'g> {
             for p in &t.parts {
                 match p {
                     EnvPart::Var(EnvName::Name(n)) => out.push(n.clone()),
+                    // In a helper summary: the variable the call's argument `i` names.
+                    EnvPart::Var(EnvName::Arg(i)) => {
+                        let Some(arg) = bind.and_then(|c| c.args.get(*i as usize)) else {
+                            continue;
+                        };
+                        for a in &arg.value {
+                            if let EnvAlt::Term(t) = a
+                                && let [EnvPart::Lit(s)] = t.parts.as_slice()
+                            {
+                                out.push(s.clone());
+                            }
+                        }
+                    }
                     EnvPart::Call(i) => {
                         let Some(call) = calls.get(*i as usize) else {
                             continue;
                         };
                         for arg in &call.args {
-                            self.named_vars(&arg.value, calls, node, out, depth + 1);
+                            self.named_vars(&arg.value, calls, node, bind, out, depth + 1);
                             if let Some(r) = &arg.returns {
-                                self.named_vars(r, calls, node, out, depth + 1);
+                                self.named_vars(r, calls, node, bind, out, depth + 1);
                             }
                         }
                         for e in GraphView::out_edges(self.g, NodeId(node)) {
@@ -826,7 +842,7 @@ impl<'g> Eval<'g> {
                                 && GraphView::lang(self.g, t) == Some("js")
                                 && let Some(h) = self.helpers.get(&(t.0, call.export.as_str()))
                             {
-                                self.named_vars(&h.alts, &h.calls, t.0, out, depth + 1);
+                                self.named_vars(&h.alts, &h.calls, t.0, Some(call), out, depth + 1);
                             }
                         }
                     }
@@ -1801,7 +1817,7 @@ impl Graph {
             // inputs too, starting from the variables of the use's own expression.
             if ev.steps > MAX_STEPS {
                 let mut roots = ev.vars.clone();
-                ev.named_vars(&u.value.alts, &u.value.calls, u.node, &mut roots, 0);
+                ev.named_vars(&u.value.alts, &u.value.calls, u.node, None, &mut roots, 0);
                 for s in ev.assignment_files(&roots) {
                     if s != u.node && !ev.sites.contains(&s) {
                         patch.input(from, self.path_of(s as usize));
