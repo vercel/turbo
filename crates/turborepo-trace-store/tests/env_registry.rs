@@ -5,7 +5,11 @@
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::{path::Path, sync::Arc};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use turborepo_trace_core::{
     Language,
@@ -160,6 +164,59 @@ fn unevaluable_assignment_keeps_the_record_until_an_evaluator_answers() {
         members.contains(&(".scratch".to_owned(), "prices-*{,/**}".to_owned())),
         "{members:?}"
     );
+}
+
+/// The reader whose path comes from the top of a chain.
+const CHAIN_READER: &str = "import { readFileSync } from 'node:fs';\nexport const prices = \
+                            JSON.parse(readFileSync(process.env.CHAIN_A1!, 'utf8'));\n";
+
+/// The chain the test's files repeat: `CHAIN_A1` is `CHAIN_A2` is ... is the
+/// fixture path.
+fn chain_files() -> String {
+    let mut s = String::new();
+    for i in 1..8 {
+        s.push_str(&format!(
+            "process.env.CHAIN_A{i} = process.env.CHAIN_A{};\n",
+            i + 1
+        ));
+    }
+    s.push_str(
+        "process.env.CHAIN_A8 = require('node:path').join(__dirname, '../fixtures/prices.json');\n",
+    );
+    s
+}
+
+fn chain_graph(files: usize) -> (tempfile::TempDir, Graph) {
+    let t = tempfile::tempdir().unwrap();
+    let r = std::fs::canonicalize(t.path()).unwrap();
+    write(&r, ".gitignore", ".turbotrace\n");
+    write(&r, "package.json", r#"{"name":"root","version":"1.0.0"}"#);
+    write(&r, "fixtures/prices.json", "{}\n");
+    write(&r, "test/reader.ts", CHAIN_READER);
+    for i in 0..files {
+        write(&r, &format!("test/setup{i}.ts"), &chain_files());
+    }
+    let g = graph(&r);
+    (t, g)
+}
+
+#[test]
+fn a_chain_of_assignments_shared_by_many_files_resolves_once() {
+    let mut elapsed = Vec::new();
+    for files in [1, 20] {
+        let (_t, g) = chain_graph(files);
+        let started = Instant::now();
+        let (patch, stats) = g.env_patch(&[]);
+        elapsed.push(started.elapsed());
+        assert_eq!((stats.uses, stats.resolved), (1, 1), "{stats:?}");
+        let p = Patched::new(&g, patch);
+        assert_eq!(env_records(&p, "test/reader.ts"), 0);
+        assert!(depends_on(&p, "test/reader.ts", "fixtures/prices.json"));
+    }
+    // Without a kept value of each variable, every file multiplies the paths
+    // through the chain: eight such files take 18 seconds in a debug build, and
+    // twenty do not finish.
+    assert!(elapsed[1] < Duration::from_secs(10), "{elapsed:?}");
 }
 
 #[test]

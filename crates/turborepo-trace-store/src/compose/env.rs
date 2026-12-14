@@ -177,6 +177,11 @@ use crate::shard::kind;
 const MAX_VALUES: usize = 64;
 /// Maximum nesting of helper calls and variable references.
 const MAX_DEPTH: u32 = 8;
+/// Maximum evaluation steps of one use: a memoized variable keeps a chain of
+/// assignments shared by many files linear, and a shape no memoized variable
+/// covers (calls of helpers nested in helpers) gives up here, with the use's
+/// record kept, instead of spending more CPU on one file read.
+const MAX_STEPS: usize = 500_000;
 /// Stands for unknown text in an assembled path.
 const WILD: char = '\u{0}';
 
@@ -475,12 +480,33 @@ struct Eval<'g> {
     vars: Vec<String>,
     /// One of them is declared in the hints file.
     declared: bool,
+    /// The value of a variable already evaluated, by depth: files that share an
+    /// acyclic chain of assignments would otherwise expand it once per path
+    /// through the chain.
+    memo: HashMap<String, Vec<(u32, Rc<Memo>)>>,
+    /// Evaluation steps taken, bounded by [`MAX_STEPS`].
+    steps: usize,
+    /// Evaluations that stopped at a variable already being evaluated: what
+    /// they produce depends on that, so it is not memoized.
+    cuts: usize,
+}
+
+/// The value of one variable, and what evaluating it added to the use.
+struct Memo {
+    out: Vec<Conc>,
+    /// Variables the use reads (appended to [`Eval::vars`]).
+    vars: Vec<String>,
+    /// Files with an assignment of one of them (appended to [`Eval::sites`]).
+    sites: Vec<u32>,
+    /// The variable is declared in the hints file ([`Eval::declared`]).
+    declared: bool,
 }
 
 impl<'g> Eval<'g> {
     fn alts(&mut self, alts: &[EnvAlt], cx: Cx<'_>, depth: u32) -> Result<Vec<Conc>, String> {
         let mut out: Vec<Conc> = Vec::new();
         for a in alts {
+            self.step()?;
             match a {
                 EnvAlt::Unknown(r) => return Err(format!("cannot evaluate `{r}`")),
                 EnvAlt::Term(t) => {
@@ -523,6 +549,7 @@ impl<'g> Eval<'g> {
             ext_head: false,
         }];
         for (i, p) in parts.iter().enumerate() {
+            self.step()?;
             let vals: Vec<Conc> = match p {
                 EnvPart::Lit(s) => {
                     for c in &mut acc {
@@ -627,6 +654,64 @@ impl<'g> Eval<'g> {
     /// Every value of variable `name`: what the repository assigns and
     /// declares, and "set outside the repository".
     fn variable(&mut self, name: &str, depth: u32) -> Result<Vec<Conc>, String> {
+        if self.visiting.iter().any(|v| v == name) {
+            self.cuts += 1;
+            self.step()?;
+            return Ok(self.own(name));
+        }
+        if let Some(out) = self.remembered(name, depth)? {
+            return Ok(out);
+        }
+        let (vars_at, sites_at, cuts_at) = (self.vars.len(), self.sites.len(), self.cuts);
+        let out = self.evaluate(name, depth);
+        if let Ok(v) = &out
+            && self.cuts == cuts_at
+        {
+            let memo = Rc::new(Memo {
+                out: v.clone(),
+                vars: self.vars[vars_at..].to_vec(),
+                sites: self.sites[sites_at..].to_vec(),
+                declared: self.declared,
+            });
+            self.memo
+                .entry(name.to_owned())
+                .or_default()
+                .push((depth, memo));
+        }
+        out
+    }
+
+    /// The value of `name` at `depth` that an earlier evaluation of it
+    /// produced, with the variables and files that evaluation found: a value
+    /// is the same whatever path reached it, since an evaluation that stopped
+    /// at a variable already being evaluated is not kept.
+    fn remembered(&mut self, name: &str, depth: u32) -> Result<Option<Vec<Conc>>, String> {
+        let Some(memo) = self
+            .memo
+            .get(name)
+            .and_then(|es| es.iter().find(|(d, _)| *d == depth))
+            .map(|(_, m)| Rc::clone(m))
+        else {
+            return Ok(None);
+        };
+        self.step()?;
+        for v in &memo.vars {
+            if !self.vars.iter().any(|x| x == v) {
+                self.vars.push(v.clone());
+            }
+        }
+        for &s in &memo.sites {
+            if !self.sites.contains(&s) {
+                self.sites.push(s);
+            }
+        }
+        self.declared |= memo.declared;
+        Ok(Some(memo.out.clone()))
+    }
+
+    /// The values of `name` that come from no assignment of it in the
+    /// repository.
+    fn own(&mut self, name: &str) -> Vec<Conc> {
         if !self.vars.iter().any(|v| v == name) {
             self.vars.push(name.to_owned());
         }
@@ -658,12 +743,26 @@ impl<'g> Eval<'g> {
                 });
             }
         }
-        if self.visiting.iter().any(|v| v == name) {
-            return Ok(out);
+        out
+    }
+
+    /// Charges one evaluation step to the use, and gives up when the budget is
+    /// spent: the value stays unknown, and the use's record says why.
+    fn step(&mut self) -> Result<(), String> {
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            return Err("the value takes too many steps to evaluate".to_owned());
         }
+        Ok(())
+    }
+
+    /// [`Eval::variable`] without the memo.
+    fn evaluate(&mut self, name: &str, depth: u32) -> Result<Vec<Conc>, String> {
+        let mut out = self.own(name);
         let mut failed = None;
         // Command lines of tasks: `X=value cmd`.
         for t in self.tasks.get(name).map_or(&[][..], Vec::as_slice) {
+            self.step()?;
             if let Some(d) = t.def
                 && !self.sites.contains(&d)
             {
@@ -712,6 +811,10 @@ impl<'g> Eval<'g> {
         };
         self.visiting.push(name.to_owned());
         for s in sites.iter() {
+            if let Err(e) = self.step() {
+                failed.get_or_insert(e);
+                break;
+            }
             if !self.sites.contains(&s.node) {
                 self.sites.push(s.node);
             }
@@ -789,6 +892,7 @@ impl<'g> Eval<'g> {
         }
         let mut out = Vec::new();
         for t in targets {
+            self.step()?;
             let Some(helper) = self.helpers.get(&(t, call.export.as_str())) else {
                 return Err(format!(
                     "call {}#{}: not an environment helper in {}",
@@ -1531,6 +1635,9 @@ impl Graph {
                 sites: Vec::new(),
                 vars: Vec::new(),
                 declared: false,
+                memo: HashMap::new(),
+                steps: 0,
+                cuts: 0,
             };
             let cx = Cx {
                 node: u.node,
