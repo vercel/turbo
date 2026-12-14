@@ -412,4 +412,60 @@ fn an_alias_with_an_arrow_in_its_request_selects_its_importing_tests() {
         ),
     );
     assert_eq!(since(r, &[]), [arrow_test]);
+
+    // A literal specifier containing ` | ` is matched verbatim and not split
+    // into unrelated alternatives.
+    git(r, &["checkout", "-q", "."]);
+    let pipe_test = "packages/a/test/pipe.test.ts";
+    write(
+        r,
+        "packages/a/src/pipe.ts",
+        "import { value } from 'alpha | beta';\n\nexport const pipe = value;\n",
+    );
+    write(
+        r,
+        pipe_test,
+        "import { expect, test } from 'vitest';\nimport { pipe } from \
+         '../src/pipe';\n\ntest('pipe', () => expect(pipe).toBe(1));\n",
+    );
+    write(
+        r,
+        "packages/a/vitest.config.ts",
+        &with_aliases(
+            &format!(
+                "{}{}",
+                alias_entry("alpha", "./test/stubs/arrow-one.ts"),
+                alias_entry("alpha | beta", "./test/stubs/arrow-one.ts"),
+            ),
+            "node",
+        ),
+    );
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "add pipe literal specifier"]);
+    write(
+        r,
+        "packages/a/vitest.config.ts",
+        &with_aliases(
+            &format!(
+                "{}{}",
+                alias_entry("alpha", "./test/stubs/arrow-two.ts"),
+                alias_entry("alpha | beta", "./test/stubs/arrow-one.ts"),
+            ),
+            "node",
+        ),
+    );
+    assert_eq!(since(r, &[]), Vec::<String>::new());
+    write(
+        r,
+        "packages/a/vitest.config.ts",
+        &with_aliases(
+            &format!(
+                "{}{}",
+                alias_entry("alpha", "./test/stubs/arrow-one.ts"),
+                alias_entry("alpha | beta", "./test/stubs/arrow-two.ts"),
+            ),
+            "node",
+        ),
+    );
+    assert_eq!(since(r, &[]), [pipe_test]);
 }

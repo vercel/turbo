@@ -296,13 +296,9 @@ fn reaching(
     while let Some(v) = todo.pop() {
         if !turborepo_trace_store::tasks::is_pseudo_lang(g.lang(v)) && !g.is_external(v) {
             let hit = view.out_edges(v).any(|e| match edge_request(&e) {
-                Request::Exact(request) => *memo.entry(request).or_insert_with(|| {
-                    changed.affects(request)
-                        || (request.contains(" | ")
-                            && request
-                                .split(" | ")
-                                .any(|part| !part.is_empty() && changed.affects(part)))
-                }),
+                Request::Exact(request) => *memo
+                    .entry(request)
+                    .or_insert_with(|| changed.affects(request)),
                 Request::Ambiguous => true,
                 Request::None => false,
             });
