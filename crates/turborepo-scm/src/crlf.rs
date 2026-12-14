@@ -16,7 +16,7 @@
 //!   index blob and is not replicated here.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet, VecDeque},
     io::{Read, Seek, SeekFrom},
 };
 
@@ -230,19 +230,27 @@ fn scan_path_scoped_roots(bytes: &[u8]) -> (bool, Box<[String]>) {
         }
     }
 
-    let mut text_affecting: HashSet<&str> = HashSet::from(["text", "binary"]);
-    loop {
-        let mut changed = false;
-        for (macro_name, refs) in &macros {
-            if !text_affecting.contains(macro_name.as_str())
-                && refs.iter().any(|r| text_affecting.contains(r.as_str()))
-            {
-                text_affecting.insert(macro_name.as_str());
-                changed = true;
-            }
+    // Build reverse-dependency edges (`referenced_attr -> macros referencing it`)
+    // and propagate `text`-affecting membership in O(V + E) time via BFS.
+    let mut dependents: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (macro_name, refs) in &macros {
+        for r in refs {
+            dependents
+                .entry(r.as_str())
+                .or_default()
+                .push(macro_name.as_str());
         }
-        if !changed {
-            break;
+    }
+
+    let mut text_affecting: HashSet<&str> = HashSet::from(["text", "binary"]);
+    let mut queue: VecDeque<&str> = VecDeque::from(["text", "binary"]);
+    while let Some(attr) = queue.pop_front() {
+        if let Some(users) = dependents.get(attr) {
+            for &macro_name in users {
+                if text_affecting.insert(macro_name) {
+                    queue.push_back(macro_name);
+                }
+            }
         }
     }
 
@@ -1547,5 +1555,15 @@ mod tests {
                 "expected {text_macro_rule:?} to mark `adata` path-scoped, got ({any}, {roots:?})"
             );
         }
+
+        // Reverse-ordered macro chain must resolve in linear time.
+        let mut chain = String::new();
+        for i in 0..5_000 {
+            chain.push_str(&format!("[attr]m{i} m{}\n", i + 1));
+        }
+        chain.push_str("[attr]m5000 text\nadata/** m0\n");
+        let (any, roots) = scan_path_scoped_roots(chain.as_bytes());
+        assert!(!any);
+        assert_eq!(&*roots, &["adata".to_string()]);
     }
 }

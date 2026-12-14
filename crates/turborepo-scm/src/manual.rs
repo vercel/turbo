@@ -1114,6 +1114,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
 
         if !walk.pruned_aliases.is_empty() {
             let mut remaining_probes = MAX_ALIAS_RECOVERY_PROBES;
+            let mut recovery_candidates: usize = 0;
             let mut dropped_set: HashSet<PathBuf> = dropped.iter().cloned().collect();
             let mut dropped_with_phys: Vec<(PathBuf, Option<PathBuf>, bool)> =
                 dropped.into_iter().map(|p| (p, None, false)).collect();
@@ -1216,6 +1217,12 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                             .and_then(|abs| full_package_path.anchor(abs).ok())
                                             .is_some_and(|rel| hashes.contains_key(&rel.to_unix()));
                                         if !link_hashed && dropped_set.insert(dir.to_owned()) {
+                                            recovery_candidates += 1;
+                                            if recovery_candidates > remaining_probes {
+                                                return Err(alias_recovery_budget_exceeded(
+                                                    &full_package_path,
+                                                ));
+                                            }
                                             dropped_with_phys.push((
                                                 dir.to_owned(),
                                                 Some(link_parent_phys),
@@ -1272,6 +1279,12 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                             .and_then(|abs| full_package_path.anchor(abs).ok())
                                             .is_some_and(|rel| hashes.contains_key(&rel.to_unix()));
                                         if !link_hashed && dropped_set.insert(path.clone()) {
+                                            recovery_candidates += 1;
+                                            if recovery_candidates > remaining_probes {
+                                                return Err(alias_recovery_budget_exceeded(
+                                                    &full_package_path,
+                                                ));
+                                            }
                                             dropped_with_phys.push((
                                                 path,
                                                 Some(physical_dir.clone()),
@@ -1331,6 +1344,10 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                 continue;
                             }
                             if dropped_set.insert(path.clone()) {
+                                recovery_candidates += 1;
+                                if recovery_candidates > remaining_probes {
+                                    return Err(alias_recovery_budget_exceeded(&full_package_path));
+                                }
                                 dropped_with_phys.push((path, Some(physical_dir.clone()), false));
                             }
                         }
