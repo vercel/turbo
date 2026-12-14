@@ -3,10 +3,7 @@
 //! event. Under a package manager with a terminal, the wrapper reads Ctrl+C in
 //! raw mode and relays it over its fd 3 pipe instead.
 #![cfg(windows)]
-#![feature(windows_process_extensions_show_window)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
-
-mod common;
 
 use std::{
     fs,
@@ -19,10 +16,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{
-    combined_output,
-    process_launcher::{CapturedProcess, Entrypoint, ProcessLauncher},
-};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde_json::json;
 use windows_sys::Win32::{
@@ -39,6 +32,11 @@ use windows_sys::Win32::{
             QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
         },
     },
+};
+
+use crate::common::{
+    self, combined_output,
+    process_launcher::{CapturedProcess, Entrypoint, ProcessLauncher},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);

@@ -1,14 +1,13 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{fs, path::Path, time::Duration};
 
-use common::{
-    combined_output,
+use serde_json::{Value, json};
+
+use crate::common::{
+    self, combined_output,
     process_launcher::{CapturedProcess, Entrypoint, ProcessLauncher},
 };
-use serde_json::{Value, json};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -352,11 +351,12 @@ fn held(process: &mut CapturedProcess, cwd: &Path) -> [i32; 2] {
 fn global_turbo_becomes_the_local_cli_it_hands_off_to() {
     use std::os::unix::process::ExitStatusExt;
 
-    use common::process::unix::TaskTreeGuard;
     use nix::{
         sys::signal::{self, Signal},
         unistd::Pid,
     };
+
+    use crate::common::process::unix::TaskTreeGuard;
 
     let launcher = ProcessLauncher::new();
     for entry in [Entrypoint::Standalone, Entrypoint::NpmWrapper] {
@@ -423,11 +423,12 @@ fn global_turbo_becomes_the_local_cli_it_hands_off_to() {
 #[cfg(unix)]
 #[test]
 fn launcher_captures_shutdown_and_guard_cleans_task_tree() {
-    use common::process::unix::wait_for_process_gone;
     use nix::{
         sys::signal::{self, Signal},
         unistd::Pid,
     };
+
+    use crate::common::process::unix::wait_for_process_gone;
 
     let launcher = ProcessLauncher::new();
     for entry in [Entrypoint::Standalone, Entrypoint::NpmWrapper] {

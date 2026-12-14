@@ -7,8 +7,6 @@
 ))]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-mod common;
-
 use std::{
     fs,
     io::Write,
@@ -19,6 +17,8 @@ use std::{
 
 use sha2::{Digest, Sha256};
 use turborepo_setup::test_support::{LoopbackServer, OwnedSetupFixture};
+
+use crate::common;
 
 /// Records how it was started outside the repository, then exits 7.
 const NODE: &str = "#!/bin/sh\npwd > \"$HOME/exec-record\"\nprintf '%s\\n' \"$0\" \"$@\" >> \
