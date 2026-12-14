@@ -1103,7 +1103,7 @@ name = "acme""#,
             let manifest = root.join_components(&["crates", name, "Cargo.toml"]);
             manifest.ensure_dir().unwrap();
             manifest
-                .create_with_contents(&format!(
+                .create_with_contents(format!(
                     r#"[package]
 name = "{name}"
 version = "0.1.0""#
