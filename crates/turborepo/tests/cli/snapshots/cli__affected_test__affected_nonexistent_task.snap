@@ -1,5 +1,5 @@
 ---
-source: crates/turborepo/tests/affected_test.rs
+source: crates/turborepo/tests/cli/affected_test.rs
 assertion_line: 982
 expression: stderr.to_string()
 ---

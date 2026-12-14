@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::fs;
 
-use common::{git, run_turbo, run_turbo_with_env, setup};
+use crate::common::{git, run_turbo, run_turbo_with_env, setup};
 
 #[test]
 fn test_affected_includes_reverse_deps() {

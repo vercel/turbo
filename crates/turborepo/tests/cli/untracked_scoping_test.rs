@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{fs, path::Path};
 
-use common::{git, run_turbo, setup};
+use crate::common::{git, run_turbo, setup};
 
 /// A turbo.json without `globalDependencies` (the `basic_monorepo` fixture
 /// declares `foo.txt`, which keeps the whole-repo scan) and without task
@@ -641,7 +639,7 @@ fn watch_runs_hash_untracked_files_throughout_the_session() {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    for key in common::ambient_turbo_env_keys() {
+    for key in crate::common::ambient_turbo_env_keys() {
         cmd.env_remove(&key);
     }
     cmd.env("TURBO_GLOBAL_WARNING_DISABLED", "1")
