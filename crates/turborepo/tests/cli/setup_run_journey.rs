@@ -11,8 +11,6 @@
 ))]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{
     ffi::OsString,
     fs,
@@ -33,9 +31,11 @@ use sha2::{Digest, Sha256, Sha512};
 use turborepo_setup::test_support::LoopbackServer;
 use turborepo_shim::TurboState;
 
-const CA: &[u8] = include_bytes!("fixtures/setup_upstream/ca.pem");
-const CERT: &[u8] = include_bytes!("fixtures/setup_upstream/server.pem");
-const KEY: &[u8] = include_bytes!("fixtures/setup_upstream/server-key.pem");
+use crate::common;
+
+const CA: &[u8] = include_bytes!("../fixtures/setup_upstream/ca.pem");
+const CERT: &[u8] = include_bytes!("../fixtures/setup_upstream/server.pem");
+const KEY: &[u8] = include_bytes!("../fixtures/setup_upstream/server-key.pem");
 const ORIGINS: [&str; 2] = ["nodejs.org:443", "registry.npmjs.org:443"];
 const TOOLS_ONLY: &[&str] = &["setup", "--tools-only"];
 // Managed pnpm reports how turbo dispatched it, then runs `node` from PATH.
@@ -871,7 +871,10 @@ fn repository_local_cli_pins_after_global_setup() {
     // through the handoff.
     fs::remove_file(&binary).unwrap();
     fs::copy(env!("CARGO_BIN_EXE_turbo"), &binary).unwrap();
-    let version = include_str!("../../../version.txt").lines().next().unwrap();
+    let version = include_str!("../../../../version.txt")
+        .lines()
+        .next()
+        .unwrap();
     fs::write(
         pin.join("package.json"),
         json!({"version": version}).to_string(),

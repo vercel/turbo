@@ -6,14 +6,14 @@
 ))]
 #![allow(clippy::unwrap_used)]
 
-mod common;
-
 use std::{
     fs, io,
     net::TcpListener,
     path::{Path, PathBuf},
     process::Command,
 };
+
+use crate::common;
 
 fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     let mut files = vec![];

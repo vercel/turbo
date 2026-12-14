@@ -1,7 +1,5 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{
     collections::BTreeSet,
     fs,
@@ -9,7 +7,7 @@ use std::{
     process::Output,
 };
 
-use common::{git, run_turbo_with_env};
+use crate::common::{git, run_turbo_with_env};
 
 fn commit(dir: &Path, message: &str) {
     git(dir, &["add", "."]);
@@ -92,7 +90,7 @@ fn write_lock(dir: &Path, store: Option<&Path>, revision: char) {
     if let Some(store) = store {
         let parsed = turborepo_setup::lock::Lock::parse(lock_bytes.as_bytes()).unwrap();
         let node = turborepo_setup::node_provision::NodePlan::from_lock(&parsed, platform).unwrap();
-        common::setup::install_tools(
+        crate::common::setup::install_tools(
             dir,
             store,
             vec![node.inventory_tool().clone()],
