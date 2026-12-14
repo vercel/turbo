@@ -1171,7 +1171,7 @@ impl<'a> Rec<'a> {
                     }
                 }
                 TokKind::Punct(b'*') => {
-                    if self.flags().is_some() {
+                    if self.flags().is_some() && path.as_slice() != ["super"] {
                         self.const_gen += 1;
                         if let Some(owner) = self.scopes.last().and_then(|s| s.owner_scope) {
                             self.scopes[owner].min_const_gen = self.const_gen;
@@ -1217,8 +1217,9 @@ impl<'a> Rec<'a> {
         let Some(name) = path.last().cloned() else {
             return;
         };
+        let from_super = path.len() == 2 && path[0] == "super" && alias.is_none();
         let local = alias.unwrap_or_else(|| name.clone());
-        if self.flags().is_some() {
+        if self.flags().is_some() && !from_super {
             self.temporary.remove(&local);
             if let Some(previous) = self.consts.remove(&local)
                 && let Some(owner) = self.scopes.last().and_then(|s| s.owner_scope)

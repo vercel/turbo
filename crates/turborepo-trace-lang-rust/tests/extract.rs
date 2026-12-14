@@ -571,6 +571,35 @@ fn reads_outer() {
             "fs_read crate_root f0.txt [] runtime",
         ]
     );
+
+    // `use super::*;` and `use super::FIXTURE;` in an inline `mod tests`
+    // re-import the parent module's constants and must preserve them.
+    let super_import = r#"
+const FIXTURE: &str = "fixtures/data.txt";
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reads_via_glob() {
+        std::fs::read(FIXTURE);
+    }
+}
+#[cfg(test)]
+mod tests_named {
+    use super::FIXTURE;
+    #[test]
+    fn reads_via_named() {
+        std::fs::read(FIXTURE);
+    }
+}
+"#;
+    assert_eq!(
+        refs(super_import),
+        [
+            "fs_read crate_root fixtures/data.txt [conditional] runtime",
+            "fs_read crate_root fixtures/data.txt [conditional] runtime",
+        ]
+    );
 }
 
 #[test]
