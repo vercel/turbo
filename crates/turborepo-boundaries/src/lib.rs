@@ -92,6 +92,11 @@ impl PackageScope<'_> {
 }
 
 pub trait PackageGraphProvider: Send + Sync {
+    /// Name used in JavaScript imports and package-name permissions. Graph
+    /// traversal and configuration lookups still require the concrete identity.
+    fn javascript_name<'a>(&'a self, name: &'a PackageName) -> &'a str {
+        name.as_str()
+    }
     /// Authoritative scopes. Implementations must not derive these facts from
     /// compatibility manifests.
     fn package_scopes(&self) -> Box<dyn Iterator<Item = PackageScope<'_>> + '_>;
@@ -111,6 +116,17 @@ pub trait PackageGraphProvider: Send + Sync {
 }
 
 impl PackageGraphProvider for PackageGraph {
+    fn javascript_name<'a>(&'a self, name: &'a PackageName) -> &'a str {
+        if name.as_str().contains(':')
+            && self.package_toolchain(name)
+                == Some(&turborepo_repository::toolchain::ToolchainId::JAVASCRIPT)
+            && let Some((bare, _)) = self.package_selectors(name)
+        {
+            return bare;
+        }
+        name.as_str()
+    }
+
     fn package_scopes(&self) -> Box<dyn Iterator<Item = PackageScope<'_>> + '_> {
         Box::new(self.node_views().filter_map(|(node, view)| match node {
             PackageNode::Workspace(name) => Some(PackageScope {
@@ -624,8 +640,10 @@ impl BoundariesChecker {
         let _span = info_span!("check_boundaries").entered();
         let rules_map = Self::get_processed_rules_map(ctx.root_boundaries_config);
         let packages: Vec<_> = ctx.pkg_dep_graph.package_scopes().collect();
-        let workspace_packages: HashSet<_> =
-            packages.iter().map(|scope| scope.name.clone()).collect();
+        let workspace_packages: HashSet<_> = packages
+            .iter()
+            .map(|scope| PackageName::from(ctx.pkg_dep_graph.javascript_name(&scope.name)))
+            .collect();
         let mut result = BoundariesResult::default();
 
         {
@@ -785,7 +803,10 @@ impl BoundariesChecker {
         let internal_dependencies = ctx
             .pkg_dep_graph
             .immediate_dependencies(&PackageNode::Workspace(package_name.to_owned()))
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .map(|node| ctx.pkg_dep_graph.javascript_name(node.as_package_name()))
+            .collect();
 
         let mut files = {
             let _span = info_span!("globwalk", package = %package_name).entered();
@@ -862,7 +883,7 @@ impl BoundariesChecker {
         let dependency_locations = DependencyLocations {
             workspace_packages,
             ambient_modules: &ambient_modules,
-            package: package_name,
+            package: ctx.pkg_dep_graph.javascript_name(package_name),
             internal_dependencies: &internal_dependencies,
             external_declarations: ctx.pkg_dep_graph.external_declarations(package_name),
             implicit_dependencies,

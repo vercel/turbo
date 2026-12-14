@@ -409,6 +409,201 @@ fn test_prune_vlt() {
     );
 }
 
+fn add_rust_members(dir: &Path, names: &[&str]) {
+    fs::write(
+        dir.join("Cargo.toml"),
+        r#"[workspace]
+members = ["crates/*"]
+resolver = "2"
+[workspace.metadata]
+name = "rust-workspace"
+"#,
+    )
+    .unwrap();
+    let mut lock = String::from("version = 4\n");
+    for name in names {
+        let member = dir.join("crates").join(name);
+        fs::create_dir_all(member.join("src")).unwrap();
+        fs::write(member.join("src/lib.rs"), "").unwrap();
+        let package = format!("name = \"{name}\"\nversion = \"1.0.0\"\n");
+        fs::write(member.join("Cargo.toml"), format!("[package]\n{package}")).unwrap();
+        lock.push_str(&format!("[[package]]\n{package}"));
+    }
+    fs::write(dir.join("Cargo.lock"), lock).unwrap();
+}
+
+#[test]
+fn shared_names_keep_only_required_javascript_peers() {
+    for production in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        setup_task_aware_prune(dir, None);
+        add_rust_members(dir, &["peer", "optional-peer"]);
+        fs::write(
+            dir.join("turbo.json"),
+            r#"{"futureFlags":{"experimentalCargoWorkspaces":true},"tasks":{}}"#,
+        )
+        .unwrap();
+        let mut args = vec!["prune", "tool"];
+        if production {
+            args.push("--production");
+        }
+        let output = run_turbo(dir, &args);
+        assert!(output.status.success(), "{}", combined_output(&output));
+        let out = dir.join("out");
+        assert!(out.join("packages/peer/package.json").is_file());
+        assert!(!out.join("packages/optional-peer").exists());
+        assert!(!out.join("crates").exists());
+    }
+}
+
+#[test]
+fn shared_names_inherit_the_declaring_toolchains_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup_task_aware_prune(dir, Some(true));
+    add_rust_members(dir, &["config"]);
+    fs::remove_file(dir.join("packages/unrelated/turbo.json")).unwrap();
+    fs::write(
+        dir.join("turbo.json"),
+        serde_json::json!({
+            "futureFlags": {"experimentalCargoWorkspaces": true, "affectedUsingTaskInputs": true},
+            "tasks": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/config/turbo.json"),
+        r#"{"extends":["//"],"tasks":{"build":{"env":["INHERITED"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/web/turbo.json"),
+        r#"{"extends":["//","config"]}"#,
+    )
+    .unwrap();
+    let output = run_turbo(dir, &["run", "web#build", "--dry=json"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        summary["tasks"][0]["resolvedTaskDefinition"]["env"],
+        serde_json::json!(["INHERITED"])
+    );
+    // The qualified spelling must still work after pruning removes the Rust
+    // namesake and the config package returns to its unqualified graph ID.
+    fs::write(
+        dir.join("packages/web/turbo.json"),
+        r#"{"extends":["//","javascript:config"]}"#,
+    )
+    .unwrap();
+    let output = run_turbo(dir, &["prune", "web"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    assert!(dir.join("out/packages/config/turbo.json").is_file());
+    assert!(!dir.join("out/crates/config").exists());
+    let output = run_turbo(&dir.join("out"), &["run", "web#build", "--dry=json"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let pruned: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        pruned["tasks"][0]["resolvedTaskDefinition"]["env"],
+        serde_json::json!(["INHERITED"])
+    );
+}
+
+fn prune_vlt_with_shared_names(target: &str) -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup_vlt_prune(dir);
+    // The root links devtool by range, while app uses workspace:*. The
+    // omitted Rust lib must not cause the retained JS lib to be stripped.
+    let manifest = dir.join("package.json");
+    let mut root: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    root["devDependencies"] = serde_json::json!({"devtool": "^1.0.0", "lib": "workspace:*"});
+    fs::write(manifest, root.to_string()).unwrap();
+    add_rust_members(dir, &["lib", "devtool"]);
+    fs::write(
+        dir.join("turbo.json"),
+        serde_json::json!({
+            "futureFlags": {"experimentalCargoWorkspaces": true},
+            "tasks": {
+                "javascript:app#build": {"dependsOn": ["lib#build"]},
+                "lib#build": {"env": ["SHARED"]},
+                "javascript:lib#build": {"cache": false},
+                "rust:lib#build": {"outputs": ["target/**"]},
+                "devtool#build": {}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = run_turbo(dir, &["prune", target, "--production"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    temp
+}
+
+#[test]
+fn test_prune_vlt_shared_names_resolves_targets_before_selecting_dependencies() {
+    for (target, js, rust) in [
+        ("lib", true, true),
+        ("javascript:lib", true, false),
+        ("rust:lib", false, true),
+        ("javascript:app", true, false),
+    ] {
+        let temp = prune_vlt_with_shared_names(target);
+        let out = temp.path().join("out");
+        assert_eq!(
+            out.join("packages/lib/package.json").is_file(),
+            js,
+            "{target}"
+        );
+        assert_eq!(
+            out.join("crates/lib/Cargo.toml").is_file(),
+            rust,
+            "{target}"
+        );
+        assert_eq!(
+            out.join("packages/app/package.json").is_file(),
+            target == "javascript:app",
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn test_prune_vlt_shared_names_retains_only_matching_task_keys() {
+    let temp = prune_vlt_with_shared_names("app");
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(temp.path().join("out/turbo.json")).unwrap()).unwrap();
+    assert_eq!(
+        config["tasks"],
+        serde_json::json!({
+            "javascript:app#build": {"dependsOn": ["lib#build"]},
+            "lib#build": {"env": ["SHARED"]},
+            "javascript:lib#build": {"cache": false}
+        })
+    );
+}
+
+#[test]
+fn test_prune_vlt_shared_names_removes_omitted_dev_workspace() {
+    let temp = prune_vlt_with_shared_names("app");
+    let out = temp.path().join("out");
+    assert_eq!(ls_dir(&out.join("packages")), ["app", "lib"]);
+    let root: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("package.json")).unwrap()).unwrap();
+    assert_eq!(
+        root["devDependencies"],
+        serde_json::json!({"lib": "workspace:*"})
+    );
+    let app: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("packages/app/package.json")).unwrap()).unwrap();
+    assert_eq!(
+        app["devDependencies"],
+        serde_json::json!({"is-buffer": "^2.0.5"})
+    );
+}
+
 #[test]
 fn test_prune_vlt_production() {
     let tempdir = tempfile::tempdir().unwrap();

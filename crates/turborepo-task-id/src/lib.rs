@@ -20,7 +20,7 @@ use std::{
 use schemars::{JsonSchema, r#gen::SchemaGenerator, schema::Schema};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
-use turborepo_repository::package_graph::{PackageName, ROOT_PKG_NAME};
+use turborepo_repository::package_graph::{PackageGraph, PackageName, ROOT_PKG_NAME};
 
 pub const TASK_DELIMITER: &str = "#";
 
@@ -283,6 +283,30 @@ impl<'a> TaskName<'a> {
 
     pub fn task(&self) -> &str {
         &self.task
+    }
+
+    /// Expand an authored selector once, before graph traversal. Unscoped tasks
+    /// stay relative to their workspace. Preserve unknown packages so callers
+    /// can report the original spelling and source location.
+    pub fn resolve_packages(self, graph: &PackageGraph) -> impl Iterator<Item = Self> + use<'a> {
+        let packages = self
+            .package()
+            .map(|name| graph.resolve_package_selector(name))
+            .unwrap_or_default();
+        let Self { package, task } = self;
+        let fallback = packages.is_empty().then_some(package);
+        fallback
+            .into_iter()
+            .chain(packages.into_iter().map(|package| {
+                Some(match package {
+                    PackageName::Root => ROOT_PKG_NAME.into(),
+                    PackageName::Other(name) => name.into(),
+                })
+            }))
+            .map(move |package| Self {
+                package,
+                task: task.clone(),
+            })
     }
 
     pub fn into_non_workspace_task(self) -> Self {

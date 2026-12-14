@@ -172,3 +172,114 @@ fn go_build_definition_is_invariant_across_task_entrypoints() {
         );
     }
 }
+
+fn shared_api_graph(root: &AbsoluteSystemPathBuf) -> PackageGraph {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime
+        .block_on(
+            PackageGraph::builder(root, PackageJson::default())
+                .with_package_discovery(super::MockDiscovery)
+                .with_lockfile(Some(Box::new(super::MockLockfile)))
+                .with_package_jsons(Some(package_jsons! { root, "api" => [] }))
+                .with_contributor(Arc::new(GoObservation { root: root.clone() }))
+                .build(),
+        )
+        .unwrap()
+}
+
+#[test]
+fn shared_output_selector_matches_only_reachable_producers() {
+    let tmp = TempDir::new().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+    let graph = shared_api_graph(&root);
+    let loader = TestTurboJsonLoader::new(HashMap::from([(
+        PackageName::Root,
+        turbo_json(json!({"tasks": {
+            "api#generate": {"outputs": ["generated/**"]},
+            "lib#check": {
+                "dependsOn": ["javascript:api#generate"],
+                "inputs": [{"mode": "dependencyOutputs", "from": ["api#generate"]}]
+            }
+        }})),
+    )]));
+    let engine = EngineBuilder::new(&root, &graph, &loader, false)
+        .with_workspaces(vec![PackageName::from("lib")])
+        .with_tasks([Spanned::new(TaskName::from("check"))])
+        .build()
+        .unwrap();
+    let task = TaskId::new("lib", "check");
+    let inputs = engine
+        .task_definition(&task)
+        .unwrap()
+        .inputs
+        .dependency_outputs
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        engine.dependency_output_producers(&task, inputs.from.as_deref()),
+        [TaskId::new("javascript:api", "generate")]
+    );
+}
+
+#[test]
+fn package_definitions_layer_by_selector_not_internal_id() {
+    let tmp = TempDir::new().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+    let graph = shared_api_graph(&root);
+    let loader = TestTurboJsonLoader::new(HashMap::from([(
+        PackageName::Root,
+        turbo_json(json!({
+            "tasks": {
+                "api#check": { "cache": false, "env": ["SHARED"] },
+                "go:api#check": { "env": ["GO"] },
+                "lib#check": { "cache": false, "env": ["BARE"] },
+                "go:lib#check": { "env": ["QUALIFIED"] },
+                "go:lib#only": {},
+                "api#shared": {}
+            }
+        })),
+    )]));
+    // Entrypoints have already been resolved to graph IDs. Probing the
+    // JavaScript package must not discover the Go package's native build.
+    assert!(
+        !EngineBuilder::has_task_definition_in_repo(
+            &loader,
+            &graph,
+            &TaskName::from("javascript:api#build"),
+        )
+        .unwrap()
+    );
+    assert!(
+        EngineBuilder::has_task_definition_in_repo(&loader, &graph, &TaskName::from("lib#only"),)
+            .unwrap()
+    );
+    let engine = EngineBuilder::new(&root, &graph, &loader, false)
+        .with_workspaces(vec![
+            PackageName::from("javascript:api"),
+            PackageName::from("go:api"),
+            PackageName::from("lib"),
+        ])
+        .with_tasks(["check", "only", "shared"].map(|name| Spanned::new(TaskName::from(name))))
+        .build()
+        .unwrap();
+    for (id, env) in [
+        ("javascript:api", "SHARED"),
+        ("go:api", "GO"),
+        ("lib", "QUALIFIED"),
+    ] {
+        let definition = engine.task_definition(&TaskId::new(id, "check")).unwrap();
+        assert!(!definition.cache, "{id}");
+        assert_eq!(definition.env, [env], "{id}");
+        assert_eq!(
+            engine.task_definition(&TaskId::new(id, "only")).is_some(),
+            id == "lib"
+        );
+        assert_eq!(
+            engine.task_definition(&TaskId::new(id, "shared")).is_some(),
+            id != "lib"
+        );
+    }
+}

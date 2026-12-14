@@ -197,6 +197,8 @@ pub(crate) struct RepositoryKnowledge {
     workspace_roots: Vec<WorkspaceRootKnowledge>,
     scopes: Vec<ScopeKnowledge>,
     scope_lookup: HashMap<String, usize>,
+    /// Identities that needed qualification, indexed by manifest name.
+    pub(crate) qualified_scopes: HashMap<String, Vec<String>>,
     /// Directories shared by multiple task namespaces, including the root
     /// namespace and aggregate scopes (but not the structural graph sentinel).
     shared_directories: HashSet<AnchoredSystemPathBuf>,
@@ -289,6 +291,20 @@ impl RepositoryKnowledge {
 
     pub(crate) fn scopes(&self) -> impl Iterator<Item = &ScopeKnowledge> {
         self.scopes.iter()
+    }
+
+    /// Package managers use the manifest name, not the graph identity. Strip
+    /// only qualifications introduced by graph assembly, never a literal colon.
+    pub(crate) fn manifest_name<'a>(&self, identity: &'a str) -> &'a str {
+        if let Some((_, name)) = identity.split_once(':')
+            && self
+                .qualified_scopes
+                .get(name)
+                .is_some_and(|ids| ids.iter().any(|id| id == identity))
+        {
+            return name;
+        }
+        identity
     }
 
     pub(crate) fn scope(&self, identity: &str) -> Option<&ScopeKnowledge> {
@@ -463,6 +479,7 @@ impl RepositoryKnowledge {
             workspace_roots,
             scopes,
             scope_lookup,
+            qualified_scopes: HashMap::new(),
             shared_directories,
             shared_physical_directories,
         })

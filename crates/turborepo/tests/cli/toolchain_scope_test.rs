@@ -607,6 +607,81 @@ fn dry_run_task<'a>(summary: &'a serde_json::Value, task_id: &str) -> &'a serde_
         })
 }
 
+#[test]
+fn shared_package_selectors_expand_once_across_toolchains() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    write_rust_workspace(dir);
+    write_file(
+        dir,
+        "packages/js-app/package.json",
+        r#"{
+        "name": "rust-app", "scripts": {"build": "echo js"}
+    }"#,
+    );
+    write_file(
+        dir,
+        "turbo.json",
+        r#"{
+        "futureFlags": {"experimentalCargoWorkspaces": true},
+        "tasks": {
+            "rust-app#build": {"cache": false, "env": ["SHARED"]},
+            "rust:rust-app#build": {"cache": true},
+            "js-lib#build": {"dependsOn": ["rust-app#build"]},
+            "javascript:js-lib#js-only": {"dependsOn": ["javascript:rust-app#build"]}
+        }
+    }"#,
+    );
+    setup::setup_git(dir).unwrap();
+    let run = |args: &[&str]| {
+        let output = crate::common::run_turbo(dir, &[&["run"][..], args, &["--dry=json"]].concat());
+        assert_success(&output, &args.join(" "));
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let both = BTreeSet::from([
+        "javascript:rust-app#build".to_string(),
+        "rust:rust-app#build".to_string(),
+    ]);
+    let summary = run(&["rust-app#build"]);
+    assert_eq!(task_ids(&summary), both);
+    assert_eq!(task_ids(&run(&["build", "--filter=rust-app"])), both);
+    for (id, cache) in [
+        ("javascript:rust-app#build", false),
+        ("rust:rust-app#build", true),
+    ] {
+        let definition = &dry_run_task(&summary, id)["resolvedTaskDefinition"];
+        assert_eq!(definition["cache"], cache);
+        assert!(
+            definition["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|key| key == "SHARED")
+        );
+    }
+    for (selector, id) in [
+        ("javascript:rust-app", "javascript:rust-app#build"),
+        ("rust:rust-app", "rust:rust-app#build"),
+    ] {
+        let only = BTreeSet::from([id.to_string()]);
+        assert_eq!(task_ids(&run(&[&format!("{selector}#build")])), only);
+        assert_eq!(
+            task_ids(&run(&["build", &format!("--filter={selector}")])),
+            only
+        );
+    }
+    let summary = run(&["js-lib#build"]);
+    assert_eq!(
+        dry_run_task(&summary, "js-lib#build")["dependencies"],
+        serde_json::json!(["javascript:rust-app#build", "rust:rust-app#build"])
+    );
+    let summary = run(&["javascript:js-lib#js-only"]);
+    assert_eq!(
+        dry_run_task(&summary, "js-lib#js-only")["dependencies"],
+        serde_json::json!(["javascript:rust-app#build"])
+    );
+}
+
 #[cfg(unix)]
 mod spy {
     use std::{

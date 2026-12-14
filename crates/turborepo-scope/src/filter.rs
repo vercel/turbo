@@ -49,15 +49,12 @@ impl PackageInference {
 
         // Keep every package at the most specific directory containing cwd.
         // Different toolchains may contribute distinct identities at the same path.
-        let mut best_match: Option<(Vec<String>, AnchoredSystemPathBuf)> = None;
+        let mut best_match: Option<(Vec<PackageName>, AnchoredSystemPathBuf)> = None;
 
         for (graph_name, package_path) in pkg_graph.package_scope_directories() {
             if !pkg_graph.is_real_package(&graph_name) {
                 continue;
             }
-            let PackageName::Other(package_name) = graph_name else {
-                continue;
-            };
             let pkg_path = turbo_root.resolve(package_path);
 
             // Check if the inference path is inside this package (pkg_path is a prefix of
@@ -75,16 +72,25 @@ impl PackageInference {
                 };
 
                 if is_better_match {
-                    best_match = Some((vec![package_name], package_path.to_owned()));
+                    best_match = Some((vec![graph_name], package_path.to_owned()));
                 } else if let Some((names, directory)) = &mut best_match
                     && &**directory == package_path
                 {
-                    names.push(package_name);
+                    names.push(graph_name);
                 }
             }
         }
 
-        if let Some((mut package_names, directory_root)) = best_match {
+        if let Some((packages, directory_root)) = best_match {
+            // Inference selects identities, not every package sharing a bare name.
+            let mut package_names = packages
+                .iter()
+                .filter_map(|package| {
+                    pkg_graph
+                        .package_selectors(package)
+                        .map(|(_, qualified)| qualified)
+                })
+                .collect::<Vec<_>>();
             // Selector expansion must not depend on contributor discovery order.
             package_names.sort();
             return Self {
@@ -616,7 +622,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
 
         // if we have a filter, use it to filter the entry packages
         let filtered_entry_packages = if !selector.name_pattern.is_empty() {
-            match_package_names(&selector.name_pattern, &self.all_packages(), entry_packages)?
+            self.match_package_names(&selector.name_pattern, entry_packages)?
         } else {
             entry_packages
         };
@@ -770,9 +776,7 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
                     .collect();
                 selector_valid = true;
             }
-            let all_packages = self.all_packages();
-            entry_packages =
-                match_package_names(&selector.name_pattern, &all_packages, entry_packages)?;
+            entry_packages = self.match_package_names(&selector.name_pattern, entry_packages)?;
         }
 
         // if neither a name pattern, parent dir, or from ref is provided, then
@@ -811,34 +815,28 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
             .chain(self.pkg_graph.aggregate_scope_names())
             .map(|name| PackageName::Other(name.to_string()))
     }
-}
 
-/// match the provided name pattern against the provided set of packages
-/// and return the set of packages that match the pattern
-///
-/// the pattern is normalized, replacing `\*` with `.*`
-fn match_package_names(
-    name_pattern: &str,
-    all_packages: &HashSet<PackageName>,
-    mut packages: HashMap<PackageName, PackageInclusionReason>,
-) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
-    let matcher = SimpleGlob::new(name_pattern)?;
-    let matched_packages = all_packages
-        .iter()
-        .filter(|e| matcher.is_match(e.as_ref()))
-        .cloned()
-        .collect::<HashSet<_>>();
-
-    // If the pattern was an exact name and it matched no packages, then error
-    if matcher.is_exact() && matched_packages.is_empty() {
-        return Err(ResolutionError::NoPackagesMatchedWithName(
-            name_pattern.to_owned(),
-        ));
+    fn match_package_names(
+        &self,
+        name_pattern: &str,
+        mut packages: HashMap<PackageName, PackageInclusionReason>,
+    ) -> Result<HashMap<PackageName, PackageInclusionReason>, ResolutionError> {
+        let matcher = SimpleGlob::new(name_pattern)?;
+        // Validate against the whole graph, not just the directory/Git range.
+        if matcher.is_exact()
+            && self
+                .pkg_graph
+                .resolve_package_selector(name_pattern)
+                .is_empty()
+        {
+            return Err(ResolutionError::NoPackagesMatchedWithName(
+                name_pattern.to_owned(),
+            ));
+        }
+        let matches = matcher.package_matcher(self.pkg_graph);
+        packages.retain(|package, _| matches(package));
+        Ok(packages)
     }
-
-    packages.retain(|pkg, _| matched_packages.contains(pkg));
-
-    Ok(packages)
 }
 
 /// Errors that can occur during scope resolution.
@@ -2012,6 +2010,67 @@ mod test {
     }
 
     #[tokio::test]
+    async fn package_filters_match_bare_and_toolchain_qualified_names() {
+        let (_tempdir, root, graph) = make_colocated_graph(&[
+            (ToolchainId::RUST, "child", "Cargo.toml"),
+            (ToolchainId::GO, "child", "go.mod"),
+            (ToolchainId::PYTHON, "unique", "pyproject.toml"),
+        ])
+        .await;
+        let resolver = FilterResolver::new_with_change_detector(
+            &graph,
+            &root,
+            None,
+            TestChangeDetector::new(&[]),
+        );
+        for (pattern, expected) in [
+            ("child", &["javascript:child", "rust:child", "go:child"][..]),
+            ("chi*", &["javascript:child", "rust:child", "go:child"]),
+            ("rust:child", &["rust:child"]),
+            ("go:*", &["go:child"]),
+            ("python:unique", &["unique"]),
+            ("python:*", &["unique"]),
+            ("javascript:child", &["javascript:child"]),
+            ("javascript:@repo/js", &["@repo/js"]),
+            (
+                "javascript:*",
+                &[
+                    "apps",
+                    "javascript:child",
+                    "@repo/js",
+                    "unrelated",
+                    "native-dep",
+                ],
+            ),
+            ("rust*", &[]),
+        ] {
+            let (selected, _) = resolver.resolve(&None, &[pattern.to_string()]).unwrap();
+            assert_eq!(
+                selected.into_keys().collect::<HashSet<_>>(),
+                expected.iter().copied().map(PackageName::from).collect(),
+                "{pattern}"
+            );
+        }
+
+        let inference = PackageInference::calculate(
+            &root,
+            &AnchoredSystemPathBuf::from_raw("apps/shared/child").unwrap(),
+            &graph,
+        );
+        let inferred = FilterResolver::new_with_change_detector(
+            &graph,
+            &root,
+            Some(inference),
+            TestChangeDetector::new(&[]),
+        );
+        let (selected, _) = inferred.resolve(&None, &[]).unwrap();
+        assert_eq!(
+            selected.into_keys().collect::<Vec<_>>(),
+            [PackageName::from("javascript:child")]
+        );
+    }
+
+    #[tokio::test]
     async fn test_colocated_package_inference_selects_all_deepest_packages() {
         let go = (ToolchainId::GO, "example.com/go", "go.mod");
         let rust = (ToolchainId::RUST, "rust-pkg", "Cargo.toml");
@@ -2294,7 +2353,7 @@ mod test {
 
         assert_eq!(
             inference.package_names,
-            vec!["backend".to_string()],
+            vec!["javascript:backend".to_string()],
             "Expected to infer 'backend' package"
         );
         assert_eq!(
@@ -2308,7 +2367,7 @@ mod test {
 
         assert_eq!(
             inference.package_names,
-            vec!["backend".to_string()],
+            vec!["javascript:backend".to_string()],
             "Expected to infer 'backend' package from subdirectory"
         );
         assert_eq!(
@@ -2335,7 +2394,7 @@ mod test {
 
         assert_eq!(
             inference.package_names,
-            vec!["ui".to_string()],
+            vec!["javascript:ui".to_string()],
             "Expected to infer the deepest package 'ui'"
         );
         assert_eq!(
@@ -2349,7 +2408,7 @@ mod test {
 
         assert_eq!(
             inference.package_names,
-            vec!["web".to_string()],
+            vec!["javascript:web".to_string()],
             "Expected to infer 'web' package"
         );
         assert_eq!(
