@@ -351,6 +351,7 @@ fn canonical_parents_distinguish_joined_leaves_from_filename_suffixes() {
     );
 }
 
+// Vercel CI SCM base probe: give this run a distinct Rust test input.
 #[test]
 fn runtime_reads() {
     let src = r#"
