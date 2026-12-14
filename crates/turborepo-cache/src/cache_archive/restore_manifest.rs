@@ -3,7 +3,8 @@ use std::{collections::HashMap, io::BufWriter, time::UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, IntoUnix, RelativeUnixPath};
 
-use crate::{CacheError, cache_archive::generate_temp_path};
+use super::Error;
+use crate::cache_archive::generate_temp_path;
 
 /// Version of what a manifest records. Only a manifest of this version
 /// records symlinks and directories as well as regular files (version 0
@@ -151,7 +152,7 @@ impl RestoreManifest {
         &mut self,
         path: String,
         disk_path: &AbsoluteSystemPath,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), Error> {
         self.record_file_metadata(path, &disk_path.symlink_metadata()?)
     }
 
@@ -161,11 +162,11 @@ impl RestoreManifest {
         &mut self,
         path: String,
         meta: &std::fs::Metadata,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), Error> {
         let mtime_nanos = meta
             .modified()?
             .duration_since(UNIX_EPOCH)
-            .map_err(|e| CacheError::InvalidManifest(e.to_string()))?
+            .map_err(|e| Error::InvalidManifest(e.to_string()))?
             .as_nanos() as i128;
 
         #[cfg(unix)]
@@ -285,7 +286,7 @@ impl RestoreManifest {
         Ok(serde_json::from_slice(&contents).ok())
     }
 
-    pub fn write_atomic(&self, path: &AbsoluteSystemPath) -> Result<(), CacheError> {
+    pub fn write_atomic(&self, path: &AbsoluteSystemPath) -> Result<(), Error> {
         // A restored archive can leave a link in the cache directory, naming
         // Git metadata as its target. A fresh name, created exclusively, is
         // what keeps this write off that link.
@@ -296,7 +297,7 @@ impl RestoreManifest {
             .open(tmp_path.as_path())?;
         let mut writer = BufWriter::new(file);
         serde_json::to_writer(&mut writer, self)
-            .map_err(|e| CacheError::InvalidManifest(e.to_string()))?;
+            .map_err(|e| Error::InvalidManifest(e.to_string()))?;
         std::io::Write::flush(&mut writer)?;
         drop(writer);
         std::fs::rename(tmp_path.as_path(), path.as_path())?;

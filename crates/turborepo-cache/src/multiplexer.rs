@@ -12,7 +12,7 @@ use turborepo_api_client::{APIAuth, APIClient};
 use crate::{
     CacheConfig, CacheError, CacheHitMetadata, CacheOpts, LazyScmState,
     fs::{FSCache, LocalLookup},
-    http::{HTTPCache, UploadMap},
+    http::{self, HTTPCache, UploadMap},
 };
 
 /// Restore manifests up to this size (roughly 1,700 recorded outputs with
@@ -183,7 +183,7 @@ impl CacheMultiplexer {
             install_result??;
 
             return match http_result {
-                Err(CacheError::ApiClientError(
+                Err(http::Error::ApiClientError(
                     box turborepo_api_client::Error::CacheDisabled { .. },
                     ..,
                 )) => {
@@ -191,9 +191,9 @@ impl CacheMultiplexer {
                     self.should_use_http_cache.store(false, Ordering::Relaxed);
                     Ok(())
                 }
-                Err(CacheError::ForbiddenRemoteCacheWrite) if http.uploads_disabled() => Ok(()),
-                Err(CacheError::RemoteCacheUnavailable) => Ok(()), // local write succeeded
-                Err(e) => Err(e),
+                Err(http::Error::ForbiddenRemoteCacheWrite) if http.uploads_disabled() => Ok(()),
+                Err(http::Error::RemoteCacheUnavailable) => Ok(()), // local write succeeded
+                Err(e) => Err(e.into()),
                 Ok(()) => Ok(()),
             };
         }
@@ -230,7 +230,7 @@ impl CacheMultiplexer {
         };
 
         match http_result {
-            Some(Err(CacheError::ApiClientError(
+            Some(Err(http::Error::ApiClientError(
                 box turborepo_api_client::Error::CacheDisabled { .. },
                 ..,
             ))) => {
@@ -238,7 +238,7 @@ impl CacheMultiplexer {
                 self.should_use_http_cache.store(false, Ordering::Relaxed);
                 Ok(())
             }
-            Some(Err(CacheError::ForbiddenRemoteCacheWrite))
+            Some(Err(http::Error::ForbiddenRemoteCacheWrite))
                 if self
                     .http
                     .as_ref()
@@ -246,10 +246,10 @@ impl CacheMultiplexer {
             {
                 Ok(())
             }
-            Some(Err(CacheError::RemoteCacheUnavailable)) if self.cache_config.local.write => {
+            Some(Err(http::Error::RemoteCacheUnavailable)) if self.cache_config.local.write => {
                 Ok(())
             }
-            Some(Err(e)) => Err(e),
+            Some(Err(e)) => Err(e.into()),
             None | Some(Ok(())) => Ok(()),
         }
     }
@@ -292,8 +292,8 @@ impl CacheMultiplexer {
                 }
                 Err(error) => Err(error),
             };
-            if let response @ Ok(Some(_)) = response {
-                return response;
+            if let Ok(Some(hit)) = response {
+                return Ok(Some(hit));
             }
             // Ok(None) or Err: fall through to the remote cache, matching
             // previous behavior.
@@ -427,9 +427,7 @@ impl CacheMultiplexer {
             && let Some(fs) = &self.fs
         {
             match fs.exists(key) {
-                cache_hit @ Ok(Some(_)) => {
-                    return cache_hit;
-                }
+                Ok(Some(hit)) => return Ok(Some(hit)),
                 Ok(None) => {}
                 Err(err) => debug!("failed to check fs cache: {:?}", err),
             }
@@ -439,9 +437,7 @@ impl CacheMultiplexer {
             && let Some(http) = self.get_http_cache()
         {
             match http.exists(key).await {
-                cache_hit @ Ok(Some(_)) => {
-                    return cache_hit;
-                }
+                Ok(Some(hit)) => return Ok(Some(hit)),
                 Ok(None) => {}
                 Err(err) => debug!("failed to check http cache: {:?}", err),
             }
@@ -745,13 +741,55 @@ mod tests {
         remote_only.http.as_ref().unwrap().trip_outage_for_test();
         assert!(matches!(
             remote_only.put(&root, "remote-only", &[], 42).await,
-            Err(CacheError::RemoteCacheUnavailable)
+            Err(CacheError::Remote(http::Error::RemoteCacheUnavailable))
         ));
         Ok(())
     }
 
     /// With local and remote writes both enabled, one canonical archive must
     /// be built: the bytes installed locally are exactly the bytes uploaded.
+    /// A rejected upload is the remote store's failure, and the run answers it
+    /// by policy. The entry stays in the local cache, uploads stop for the rest
+    /// of the run, and a later write does not repeat the rejected request.
+    #[tokio::test]
+    async fn test_rejected_upload_keeps_the_local_entry_and_stops_uploads() -> Result<()> {
+        let server = httpmock::MockServer::start_async().await;
+        let put = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT);
+                then.status(403).json_body(serde_json::json!({
+                    "error": { "code": "forbidden", "message": "no write access" },
+                }));
+            })
+            .await;
+
+        let repo_root = tempdir()?;
+        let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
+        let file = AnchoredSystemPathBuf::from_raw("out/output.txt")?;
+        std::fs::create_dir_all(root.resolve(&file).parent().unwrap())?;
+        std::fs::write(root.resolve(&file), "local fallback")?;
+        let cache = mock_server_multiplexer(&both_write_opts(), &root, &server)?;
+
+        cache
+            .put(&root, "rejected", std::slice::from_ref(&file), 42)
+            .await?;
+        assert!(
+            cache.http.as_ref().unwrap().uploads_disabled(),
+            "a rejected upload disables the rest of the run's uploads"
+        );
+        assert_eq!(
+            cache.exists("rejected").await?.unwrap().source,
+            CacheSource::Local
+        );
+        put.assert_calls_async(1).await;
+
+        cache
+            .put(&root, "after-rejection", std::slice::from_ref(&file), 42)
+            .await?;
+        put.assert_calls_async(1).await;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_put_builds_one_archive_for_local_and_remote() -> Result<()> {
         let (port, handle) = start_mock().await;
