@@ -1461,13 +1461,15 @@ fn command_words(v: &V<'_>, out: &mut CommandLine) -> bool {
     }
 }
 
-/// `dir` reached from `ups` directories above it: the place a command line that
-/// names more paths than are kept is named as, which covers the words that lead
-/// above `dir` too.
+/// `dir` climbed by `ups` directories: the place a command line that names more
+/// paths than are kept is named as, which covers the words that lead above
+/// `dir` too. `work/../` is the directory `work` is in, whatever that is, the
+/// same way `work/../f0.js` is `f0.js` for one word.
 fn above(dir: &str, ups: u32) -> String {
-    format!("{}{dir}", "../".repeat(ups as usize))
-        .trim_end_matches('/')
-        .to_owned()
+    let climbed = format!("{dir}/{}", "../".repeat(ups as usize));
+    evaluator::normalize_value(Value::str(climbed), true)
+        .as_str()
+        .map_or_else(String::new, |rel| rel.trim_matches('/').to_owned())
 }
 
 /// The symbol a plain identifier pattern binds.
@@ -1826,26 +1828,52 @@ mod tests {
     /// reach, which covers every one of them.
     #[test]
     fn a_command_over_the_limit_names_where_its_words_can_go() {
-        let command = |n: usize| {
-            let paths: Vec<String> = (0..n).map(|i| format!("../../{i}.js")).collect();
+        let command = |cwd: &str, word: &str, n: usize| {
+            let paths: Vec<String> = (0..n).map(|i| format!("{word}{i}.js")).collect();
             let words = paths.join(" ");
             // One string of the file: the engine reads it as a known command line.
             assert!(words.len() < 4096, "{}", words.len());
             format!(
                 "import {{ execSync }} from 'child_process';\nexecSync('node {words}', {{ cwd: \
-                 __dirname }});"
+                 {cwd} }});"
             )
         };
-        // Under the limit every word is named where it goes: two directories above
-        // the file's own.
-        let (list, _) = entries(&command(MAX_COMMAND_WORDS));
-        assert_eq!(list.len(), MAX_COMMAND_WORDS, "{list:?}");
-        assert_eq!(list[0], "L ../../0.js **", "{list:?}");
-        // Over it their parent steps are not lost: the fallback is the place they
-        // all lead to.
-        let (list, marks) = entries(&command(MAX_COMMAND_WORDS + 1));
-        assert_eq!(list, vec!["L ../.. **"], "{marks:?}");
-        assert_eq!((marks.0, marks.1), (false, false), "{marks:?}");
+        for (cwd, word, under, over) in [
+            // Two directories above the file's own.
+            ("__dirname", "../../", "L ../../0.js **", "L ../.. **"),
+            // Words that climb out of the command's directory: the place they lead
+            // to is the working directory itself, not the sibling it sits in.
+            (
+                "require('path').join(process.cwd(), 'work')",
+                "../",
+                "C 0.js **",
+                "C  **",
+            ),
+            // Words below it: that directory is the place.
+            (
+                "require('path').join(process.cwd(), 'work')",
+                "d/",
+                "C work/d/0.js **",
+                "C work **",
+            ),
+            // A directory already two above the working directory, climbed once more.
+            (
+                "require('path').resolve(process.cwd(), '..', '..')",
+                "../",
+                "C ../../../0.js **",
+                "C ../../.. **",
+            ),
+        ] {
+            // Under the limit every word is named where it goes.
+            let (list, _) = entries(&command(cwd, word, MAX_COMMAND_WORDS));
+            assert_eq!(list.len(), MAX_COMMAND_WORDS, "{cwd} {word} {list:?}");
+            assert_eq!(list[0], under, "{cwd} {word} {list:?}");
+            // Over it their parent steps are not lost: the fallback is the place
+            // they all lead to.
+            let (list, marks) = entries(&command(cwd, word, MAX_COMMAND_WORDS + 1));
+            assert_eq!(list, vec![over], "{cwd} {word} {marks:?}");
+            assert_eq!((marks.0, marks.1), (false, false), "{cwd} {marks:?}");
+        }
     }
 
     /// Every entry a file names is kept: the walk deduplicates them, it does
