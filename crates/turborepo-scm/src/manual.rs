@@ -184,6 +184,7 @@ fn alias_recovery_budget_exceeded(package: &AbsoluteSystemPath) -> Error {
 /// `skipped_dir` is pruned along with its contents.
 struct BoundedWalk {
     walk_root: PathBuf,
+    canonical_walk_root: PathBuf,
     repo_root: PathBuf,
     skipped_dir: Option<PathBuf>,
     /// The directory each entered path physically is, so that a directory
@@ -217,9 +218,10 @@ impl BoundedWalk {
             skipped_dir: skipped_dir.map(|dir| dir.as_std_path().to_owned()),
             canonical: HashMap::from([(walk_root.clone(), canonical.clone())]),
             entered: HashSet::from([canonical.clone()]),
-            entered_path: HashMap::from([(canonical, walk_root.clone())]),
+            entered_path: HashMap::from([(canonical.clone(), walk_root.clone())]),
             pruned: Vec::new(),
             pruned_aliases: HashMap::new(),
+            canonical_walk_root: canonical,
             walk_root,
         }
     }
@@ -239,8 +241,32 @@ impl BoundedWalk {
         }
         if !entry.path_is_symlink() {
             let canonical = self.canonical_of(path);
-            self.enter(path, canonical);
-            return true;
+            let is_real_spelling = path
+                .strip_prefix(&self.walk_root)
+                .ok()
+                .is_some_and(|rel| self.canonical_walk_root.join(rel) == canonical);
+            if self.enter(path, canonical.clone()) {
+                return true;
+            }
+            if is_real_spelling {
+                self.canonical.insert(path.to_owned(), canonical);
+                return true;
+            }
+            // An ordinary directory reached beneath an earlier symlink (e.g.
+            // deepest-target-first overlapping ancestor links) has already been
+            // entered; prune the duplicate subtree and record `path` as an
+            // alias for recovery without retaining N × M directory spellings.
+            let self_contained = path
+                .parent()
+                .and_then(|parent| self.canonical.get(parent))
+                .is_some_and(|parent_phys| parent_phys.starts_with(&canonical));
+            if !self_contained {
+                self.pruned_aliases
+                    .entry(canonical)
+                    .or_default()
+                    .push(path.to_owned());
+            }
+            return false;
         }
         self.allows_link(path)
     }
@@ -297,9 +323,9 @@ impl BoundedWalk {
     /// Record that the walk entered `path`, which physically is `canonical`,
     /// and say whether this is the first time it entered that directory.
     fn enter(&mut self, path: &Path, canonical: PathBuf) -> bool {
-        self.canonical.insert(path.to_owned(), canonical.clone());
         let first = self.entered.insert(canonical.clone());
         if first {
+            self.canonical.insert(path.to_owned(), canonical.clone());
             self.entered_path.insert(canonical, path.to_owned());
         }
         first
@@ -444,6 +470,7 @@ impl BoundedEntryFilter {
                 let mut guard = arc.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 let empty = BoundedWalk {
                     walk_root: guard.walk_root.clone(),
+                    canonical_walk_root: guard.canonical_walk_root.clone(),
                     repo_root: guard.repo_root.clone(),
                     skipped_dir: guard.skipped_dir.clone(),
                     canonical: HashMap::new(),
@@ -3390,6 +3417,75 @@ mod tests {
             before,
             hashed(),
             "editing bdata/x must invalidate package hashes via zalias/link/x"
+        );
+    }
+
+    /// Deepest-target-first overlapping ancestor links (`a000 -> zdata/d/.../d`
+    /// followed by shallower ancestors) must prune already-entered descendant
+    /// directories beneath later links so `BoundedWalk::canonical` stays O(N +
+    /// M) rather than retaining N × M directory spellings.
+    #[cfg(unix)]
+    #[test]
+    fn test_deepest_first_overlapping_ancestor_links_keep_canonical_map_linear() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let mut chain = package.join_component("zdata");
+        let mut rel_targets = vec![String::from("zdata")];
+        for i in 0..8 {
+            chain = chain.join_component(&format!("d{i}"));
+            rel_targets.push(format!("{}/d{i}", rel_targets.last().unwrap()));
+        }
+        chain.create_dir_all().unwrap();
+        for m in 0..40 {
+            chain
+                .join_component(&format!("empty_{m:02}"))
+                .create_dir_all()
+                .unwrap();
+        }
+        let leaf = chain.join_component("leaf.txt");
+        leaf.create_with_contents("v1").unwrap();
+
+        // Create links sorted deepest-target first: a00 -> deepest, a08 -> zdata.
+        for (idx, target) in rel_targets.iter().rev().enumerate() {
+            std::os::unix::fs::symlink(target, package.join_component(&format!("a{idx:02}")))
+                .unwrap();
+        }
+
+        let bounded = BoundedEntryFilter::new(&package, &turbo_root, None);
+        let walker = WalkBuilder::new(&package)
+            .filter_entry(bounded.predicate())
+            .follow_links(true)
+            .sort_by_file_name(|a, b| a.cmp(b))
+            .git_ignore(true)
+            .require_git(false)
+            .hidden(false)
+            .build();
+        for entry in walker {
+            let _ = entry.unwrap();
+        }
+        let walk = bounded.into_walk();
+        // Unique physical directories: package + zdata + 8 d* + 40 empty_* = 50.
+        // At most 2 spellings each (one symlink-entered + one real spelling),
+        // far below N × M (9 × 40 = 360).
+        assert!(
+            walk.canonical.len() <= 120,
+            "canonical map grew superlinearly under deepest-first ancestor links: {}",
+            walk.canonical.len()
+        );
+
+        let hashes = get_package_file_hashes_without_git::<&str>(
+            &turbo_root,
+            &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+            &[],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            hashes.keys().any(|k| k.as_str().ends_with("leaf.txt")),
+            "leaf.txt must still be hashed: {:?}",
+            hashes.keys().collect::<Vec<_>>()
         );
     }
 
