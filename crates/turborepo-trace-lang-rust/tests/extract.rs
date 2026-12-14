@@ -372,6 +372,77 @@ fn two(path: &str) { std::fs::read(path); }
 }
 
 #[test]
+fn cfg_if_constants_remain_visible_in_the_enclosing_scope() {
+    let unix_branch = r#"
+cfg_if::cfg_if! {
+    if #[cfg(unix)] {
+        const FIXTURE: &str = "fixtures/unix.txt";
+    } else {
+        const FIXTURE: &str = "fixtures/other.txt";
+    }
+}
+#[test]
+fn reads_fixture() {
+    std::fs::read(FIXTURE);
+}
+"#;
+    assert_eq!(
+        refs(unix_branch),
+        ["fs_read crate_root fixtures/unix.txt [] runtime"]
+    );
+
+    let else_branch = r#"
+cfg_if::cfg_if! {
+    if #[cfg(windows)] {
+        const FIXTURE: &str = "fixtures/win.txt";
+    } else {
+        const FIXTURE: &str = "fixtures/fallback.txt";
+    }
+}
+#[test]
+fn reads_fixture() {
+    std::fs::read(FIXTURE);
+}
+"#;
+    assert_eq!(
+        refs(else_branch),
+        ["fs_read crate_root fixtures/fallback.txt [] runtime"]
+    );
+}
+
+#[test]
+fn copying_into_a_temporary_directory_preserves_the_source_dependency() {
+    let src = r#"
+#[test]
+fn copies_fixture() {
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("data.txt");
+    std::fs::copy("fixtures/data.txt", &dst).unwrap();
+    std::fs::read_to_string(&dst).unwrap();
+}
+"#;
+    let got = refs(src);
+    assert!(
+        got.iter()
+            .any(|r| r == "fs_read crate_root fixtures/data.txt [] runtime"),
+        "{got:?}"
+    );
+
+    // Unmodeled copy helpers also invalidate temporary provenance so the
+    // subsequent read keeps conservative uncertainty.
+    let helper = r#"
+#[test]
+fn helper_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("data.txt");
+    copy_dir("fixtures", dir.path());
+    std::fs::read_to_string(&dst).unwrap();
+}
+"#;
+    assert_eq!(refs(helper).len(), 1);
+}
+
+#[test]
 fn fresh_temporary_paths_do_not_hide_repository_reads() {
     let src = r#"
 #[test] fn example() {

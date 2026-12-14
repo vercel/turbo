@@ -153,6 +153,7 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
                 insta: None,
                 attr_refs: Vec::new(),
                 last_closed: None,
+                transparent_open: None,
             };
             rec.run(out);
         }
@@ -175,6 +176,9 @@ struct Scope {
     close: u8,
     /// Restore bindings shadowed by this block when its delimiter closes.
     shadowed: HashMap<String, Option<Ev>>,
+    /// True for non-lexical macro token groups such as `cfg_if! { ... }` and
+    /// its branch blocks, whose items belong to the enclosing scope.
+    transparent: bool,
     cfg: Tri,
     test: bool,
     /// Only a test build has what is inside ([`AttrInfo::only_test`]).
@@ -418,6 +422,9 @@ struct Rec<'a> {
     /// The last closed `}`: its token index and the chain condition of its
     /// scope.
     last_closed: Option<(usize, Option<Tri>)>,
+    /// Opening delimiter token index of a `cfg_if!` macro invocation whose
+    /// token group does not introduce a lexical scope.
+    transparent_open: Option<usize>,
 }
 
 impl<'a> Rec<'a> {
@@ -584,16 +591,20 @@ impl<'a> Rec<'a> {
         let mut i = 0usize;
         while i < n {
             let t = self.toks[i];
-            // Blocks, closure parameters and patterns can introduce bindings
-            // that the simple `let name = ...` evaluator cannot see.
+            // Blocks, closure parameters, patterns, and operations that can
+            // populate a temporary directory from repository files invalidate
+            // temporary provenance.
             if !self.temporary.is_empty()
                 && (matches!(t.kind, TokKind::Punct(b'{' | b'}' | b'|' | b'#'))
                     || (self.keyword(i, "let")
                         && (self.ident(i + 1).is_none() || !self.punct(i + 2, b'=')))
-                    || matches!(
-                        self.ident(i),
-                        Some("symlink" | "symlink_file" | "symlink_dir" | "hard_link")
-                    ))
+                    || self.ident(i).is_some_and(|id| {
+                        id.starts_with("copy")
+                            || matches!(
+                                id,
+                                "symlink" | "symlink_file" | "symlink_dir" | "hard_link" | "rename"
+                            )
+                    }))
             {
                 self.temporary.clear();
             }
@@ -618,7 +629,11 @@ impl<'a> Rec<'a> {
                     }
                 }
                 TokKind::Punct(c @ (b'{' | b'(' | b'[')) => {
+                    let transparent = self.transparent_open.take_if(|o| *o == i).is_some();
                     self.open(c, None);
+                    if transparent && let Some(s) = self.scopes.last_mut() {
+                        s.transparent = true;
+                    }
                 }
                 TokKind::Punct(c @ (b'}' | b')' | b']')) => {
                     // Pop to the matching opener within a few levels; a stray closer is
@@ -710,6 +725,7 @@ impl<'a> Rec<'a> {
         self.scopes.push(Scope {
             close,
             shadowed: HashMap::new(),
+            transparent: chain.is_some(),
             cfg,
             test,
             only_test,
@@ -732,6 +748,7 @@ impl<'a> Rec<'a> {
                     self.open(b'{', None);
                     if let Some(s) = self.scopes.last_mut() {
                         s.cfg = s.cfg.and(c);
+                        s.transparent = true;
                     }
                     return Some(i + 2);
                 }
@@ -754,6 +771,9 @@ impl<'a> Rec<'a> {
                 self.tok(o)
                     .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'(' | b'[' | b'{')))
             }) {
+                if name == "cfg_if" {
+                    self.transparent_open = Some(open);
+                }
                 self.macro_call(i, name, open, out);
             }
             return None;
@@ -1156,7 +1176,7 @@ impl<'a> Rec<'a> {
         self.temporary.remove(&name);
         let previous = self.consts.remove(&name);
         if (previous.is_some() || value.is_some())
-            && let Some(scope) = self.scopes.last_mut()
+            && let Some(scope) = self.scopes.iter_mut().rev().find(|s| !s.transparent)
         {
             scope.shadowed.entry(name.clone()).or_insert(previous);
         }

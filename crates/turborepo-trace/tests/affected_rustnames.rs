@@ -178,6 +178,25 @@ fn reading_a_fresh_temporary_file_does_not_select_sibling_tests() {
 }
 
 #[test]
+fn copying_a_fixture_into_a_temporary_directory_still_selects_the_test() {
+    let r = repo();
+    r.write(LOADER, "pub fn load() {}");
+    r.write(REPORT, "pub fn report() {}");
+    r.write(
+        RENDER,
+        r#"#[test] fn render() {
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("data.txt");
+        std::fs::copy("fixtures/data.txt", &dst).unwrap();
+        std::fs::read_to_string(&dst).unwrap();
+    }"#,
+    );
+    r.write("crates/report/fixtures/data.txt", "input");
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(r.affected("crates/report/fixtures/data.txt"), [RENDER]);
+}
+
+#[test]
 fn a_formatted_fixture_path_does_not_select_sibling_directories() {
     let r = repo();
     r.write(
