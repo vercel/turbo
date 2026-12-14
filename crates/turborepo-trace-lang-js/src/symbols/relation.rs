@@ -59,7 +59,7 @@
 
 use std::{cell::RefCell, collections::BTreeMap, path::Path};
 
-use super::{Asked, Callee, Cond, Export, FUEL, Kind, Module, Oracle, Prop, Step, Taint};
+use super::{Asked, Budget, Callee, Cond, Export, FUEL, Kind, Module, Oracle, Prop, Step, Taint};
 use crate::{
     Dialect,
     extract::exports::{self as ex, Names, scan_shape},
@@ -345,6 +345,7 @@ impl Module {
         // it only builds a value (`None`: it never does).
         let mut roots: Vec<Vec<u32>> = vec![Vec::new(); self.stmts.len()];
         let mut reduced: Vec<Option<Vec<Atom>>> = vec![None; self.stmts.len()];
+        let mut budget = Budget::new();
         for (i, s) in self.stmts.iter().enumerate() {
             let Some(e) = s.evaluated.as_ref().filter(|e| !e.unless.is_empty()) else {
                 continue;
@@ -358,7 +359,10 @@ impl Module {
                 })
                 .collect();
             let rec = Recorder::default();
-            if e.unless.iter().all(|c| self.holds(c, None, &rec, FUEL)) {
+            if e.unless
+                .iter()
+                .all(|c| self.holds(c, None, &rec, FUEL, &mut budget))
+            {
                 reduced[i] = Some(rec.0.into_inner());
             }
         }
