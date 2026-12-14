@@ -402,29 +402,6 @@ impl BoundedWalk {
         }
         false
     }
-
-    /// Physical directories in `pruned_aliases` that are not descendants of
-    /// another physical directory in `pruned_aliases`, sorted for determinism.
-    ///
-    /// `PathBuf::cmp` compares component-by-component, so every descendant of a
-    /// directory immediately follows it in sorted order before any
-    /// non-descendant sibling; checking `top.last()` is therefore exact in
-    /// O(N log N).
-    fn top_pruned_targets(&self) -> Vec<PathBuf> {
-        let mut targets: Vec<PathBuf> = self.pruned_aliases.keys().cloned().collect();
-        targets.sort();
-        let mut top: Vec<PathBuf> = Vec::with_capacity(targets.len());
-        for target in targets {
-            if top
-                .last()
-                .is_some_and(|ancestor| target.starts_with(ancestor))
-            {
-                continue;
-            }
-            top.push(target);
-        }
-        top
-    }
 }
 
 /// The entry filter for one manual `ignore` walk, holding its [`BoundedWalk`]
@@ -1023,11 +1000,16 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
             let mut dropped_with_phys: Vec<(PathBuf, Option<PathBuf>)> =
                 dropped.into_iter().map(|p| (p, None)).collect();
 
-            // Scan each top-most physical directory that has pruned aliases at
-            // most once to discover files hidden by `.gitignore` only at their
-            // real path while visible through an alias.
+            // Scan each physical directory that has pruned aliases at most once
+            // to discover files hidden by `.gitignore` only at their real path
+            // while visible through an alias. Iterating sorted targets and
+            // skipping already-visited directories keeps nested targets
+            // reachable even when an ancestor scan pruned their directory under
+            // an earlier alias spelling.
+            let mut targets: Vec<PathBuf> = walk.pruned_aliases.keys().cloned().collect();
+            targets.sort();
             let mut visited_physical: HashSet<PathBuf> = HashSet::new();
-            for target in walk.top_pruned_targets() {
+            for target in targets {
                 let Some(walked_root) = walk.entered_path.get(&target).cloned() else {
                     continue;
                 };
@@ -1071,23 +1053,28 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                             } else {
                                 physical_dir.join(entry.file_name())
                             };
-                            if !visited_physical.insert(child_phys.clone()) {
+                            if visited_physical.contains(&child_phys) {
                                 continue;
                             }
                             if ignore_checker.is_ignored(&path, true) && remaining_probes > 0 {
-                                let mut any_alias_visible = false;
-                                walk.for_each_alias(
-                                    &path,
-                                    Some(&physical_dir),
-                                    &mut remaining_probes,
-                                    |aliased| {
-                                        if !ignore_checker.is_ignored(&aliased, true) {
-                                            any_alias_visible = true;
-                                            return ControlFlow::Break(());
-                                        }
-                                        ControlFlow::Continue(())
-                                    },
-                                );
+                                // A directory that has its own pruned alias is
+                                // already known visible through that alias.
+                                let mut any_alias_visible =
+                                    walk.pruned_aliases.contains_key(&child_phys);
+                                if !any_alias_visible {
+                                    walk.for_each_alias(
+                                        &path,
+                                        Some(&physical_dir),
+                                        &mut remaining_probes,
+                                        |aliased| {
+                                            if !ignore_checker.is_ignored(&aliased, true) {
+                                                any_alias_visible = true;
+                                                return ControlFlow::Break(());
+                                            }
+                                            ControlFlow::Continue(())
+                                        },
+                                    );
+                                }
                                 if remaining_probes == 0 {
                                     any_alias_visible = true;
                                 }
@@ -1095,6 +1082,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                     continue;
                                 }
                             }
+                            visited_physical.insert(child_phys.clone());
                             subdirs.push((path, child_phys));
                         } else if meta.is_file() {
                             let Ok(abs) = AbsoluteSystemPath::from_std_path(&path) else {
@@ -2844,6 +2832,92 @@ mod tests {
             hashed(),
             "editing the later aliased input must invalidate the package hashes"
         );
+    }
+
+    /// A nested pruned alias target (`zbuild -> mdata/build`) must still be
+    /// recovered even when the ancestor scan entered `aalias -> mdata` and
+    /// ignored `aalias/build` and `zalias/build`.
+    #[cfg(unix)]
+    #[test]
+    fn test_nested_pruned_target_recovered_when_ancestor_scan_prunes_it() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let build = package.join_components(&["mdata", "build"]);
+        build.create_dir_all().unwrap();
+        let file = build.join_component("x.txt");
+        file.create_with_contents("v1").unwrap();
+        std::os::unix::fs::symlink("mdata", package.join_component("aalias")).unwrap();
+        std::os::unix::fs::symlink("mdata", package.join_component("zalias")).unwrap();
+        std::os::unix::fs::symlink("mdata/build", package.join_component("zbuild")).unwrap();
+        package
+            .join_component(".gitignore")
+            .create_with_contents("/aalias/build/\n/zalias/build/\n/mdata/build/x.txt\n")
+            .unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git::<&str>(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &[],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        assert!(
+            before.contains_key(&RelativeUnixPathBuf::new("zbuild/x.txt").unwrap()),
+            "nested pruned alias zbuild/x.txt must be recovered: {:?}",
+            before.keys().collect::<Vec<_>>()
+        );
+
+        file.create_with_contents("v2").unwrap();
+        assert_ne!(before, hashed());
+    }
+
+    /// Rejecting an ignored symlink route (`adata/a -> sub`) during recovery
+    /// must not mark `sub` visited and suppress the subsequent ordinary `sub`
+    /// directory (`zalias/sub/file.txt`).
+    #[cfg(unix)]
+    #[test]
+    fn test_rejected_symlink_route_does_not_suppress_later_visible_directory() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let data = package.join_component("adata");
+        let sub = data.join_component("sub");
+        sub.create_dir_all().unwrap();
+        let file = sub.join_component("file.txt");
+        file.create_with_contents("v1").unwrap();
+        std::os::unix::fs::symlink("sub", data.join_component("a")).unwrap();
+        std::os::unix::fs::symlink("adata", package.join_component("zalias")).unwrap();
+        package
+            .join_component(".gitignore")
+            .create_with_contents("/adata/a/\n/adata/sub/\n/zalias/a/\n")
+            .unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git::<&str>(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &[],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        assert!(
+            before.contains_key(&RelativeUnixPathBuf::new("zalias/sub/file.txt").unwrap()),
+            "zalias/sub/file.txt must be recovered: {:?}",
+            before.keys().collect::<Vec<_>>()
+        );
+
+        file.create_with_contents("v2").unwrap();
+        assert_ne!(before, hashed());
     }
 
     /// Two links to the same directory are both pruned. When `.gitignore` hides
