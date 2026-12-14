@@ -766,6 +766,14 @@ impl<'g> Eval<'g> {
         let mut found: Vec<u32> = Vec::new();
         let mut named: Vec<String> = Vec::new();
         while let Some(name) = queue.pop() {
+            // Command lines of tasks: `X=value cmd`.
+            for t in self.tasks.get(&name).map_or(&[][..], Vec::as_slice) {
+                if let Some(d) = t.def
+                    && !found.contains(&d)
+                {
+                    found.push(d);
+                }
+            }
             let Some(sites) = self.sets.get(&name) else {
                 continue;
             };
@@ -1790,9 +1798,11 @@ impl Graph {
             }
             // A budget spent before the walk finished leaves the assignments the use
             // reads unknown, so the files whose assignment the walk never reached are
-            // inputs too.
+            // inputs too, starting from the variables of the use's own expression.
             if ev.steps > MAX_STEPS {
-                for s in ev.assignment_files(&ev.vars) {
+                let mut roots = ev.vars.clone();
+                ev.named_vars(&u.value.alts, &u.value.calls, u.node, &mut roots, 0);
+                for s in ev.assignment_files(&roots) {
                     if s != u.node && !ev.sites.contains(&s) {
                         patch.input(from, self.path_of(s as usize));
                     }

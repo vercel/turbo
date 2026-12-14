@@ -297,6 +297,37 @@ fn a_spent_budget_keeps_the_files_a_skipped_expression_reads() {
 }
 
 #[test]
+fn a_spent_budget_recovers_a_variable_the_walk_never_reached() {
+    let t = tempfile::tempdir().unwrap();
+    let r = std::fs::canonicalize(t.path()).unwrap();
+    write(&r, ".gitignore", ".turbotrace\n");
+    write(&r, "package.json", r#"{"name":"root","version":"1.0.0"}"#);
+    write(&r, "fixtures/prices.json", "{}\n");
+    // The first variable of the read spends the budget, so the second one is never
+    // evaluated: it is only reachable from the use's own expression.
+    write(
+        &r,
+        "test/reader.ts",
+        "import { readFileSync } from 'node:fs';\nexport const prices = \
+         JSON.parse(readFileSync(process.env.CHAIN_A1 || process.env.CHAIN_INDEP, 'utf8'));\n",
+    );
+    for i in 0..12 {
+        write(&r, &format!("test/cycle{i:02}.ts"), &cycle_files());
+    }
+    write(
+        &r,
+        "test/zz-indep.ts",
+        "process.env.CHAIN_INDEP = require('node:path').join(__dirname, \
+         '../fixtures/prices.json');\n",
+    );
+    let g = graph(&r);
+    let (patch, stats) = g.env_patch(&[]);
+    assert_eq!((stats.uses, stats.resolved), (1, 0), "{stats:?}");
+    let p = Patched::new(&g, patch);
+    assert!(depends_on(&p, "test/reader.ts", "test/zz-indep.ts"));
+}
+
+#[test]
 fn declared_values_and_known_variables() {
     let t = repo();
     let r = std::fs::canonicalize(t.path()).unwrap();
