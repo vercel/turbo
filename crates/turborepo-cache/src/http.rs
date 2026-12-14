@@ -1529,9 +1529,13 @@ mod test {
         }
     }
 
-    /// A 403 the server answered without a JSON body, which the API client
-    /// reports as a transport error rather than an error code.
-    fn bare_forbidden() -> turborepo_api_client::Error {
+    /// A 403 that reaches the caller as a transport error instead of a decoded
+    /// error code, which is how `login`, `link`, and the caching-status request
+    /// see one. Artifact requests decode their 403 in `handle_403`, so a
+    /// rejection from the cache service arrives here as
+    /// `UnknownStatus { code: "forbidden" }`, or as `InvalidJson` when the body
+    /// is not the API's error JSON.
+    fn transport_forbidden() -> turborepo_api_client::Error {
         let response = reqwest::Response::from(
             http::Response::builder()
                 .status(reqwest::StatusCode::FORBIDDEN)
@@ -1552,8 +1556,8 @@ mod test {
     }
 
     #[test]
-    fn test_forbidden_response_without_a_body_is_a_forbidden_write() {
-        let err = HTTPCache::convert_api_error("hash", bare_forbidden());
+    fn test_transport_forbidden_is_a_forbidden_write() {
+        let err = HTTPCache::convert_api_error("hash", transport_forbidden());
         assert!(
             matches!(err, CacheError::ForbiddenRemoteCacheWrite),
             "{err:?}"
@@ -1570,7 +1574,7 @@ mod test {
     }
 
     #[tokio::test]
-    async fn test_forbidden_response_without_a_body_recovers_and_retries() {
+    async fn test_transport_forbidden_recovers_and_retries() {
         let cache = cache_with_token("expired-token");
         let attempted_tokens = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let operation_tokens = attempted_tokens.clone();
@@ -1586,7 +1590,7 @@ mod test {
                             .unwrap()
                             .push(auth.token.expose().to_string());
                         if auth.token.expose() == "expired-token" {
-                            Err(bare_forbidden())
+                            Err(transport_forbidden())
                         } else {
                             Ok("retried")
                         }
