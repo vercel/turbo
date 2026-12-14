@@ -381,6 +381,28 @@ impl BoundedWalk {
         }
     }
 
+    /// Whether any ancestor directory of `path` has at least one pruned alias,
+    /// checked in O(depth) without iterating over aliases.
+    fn has_pruned_alias(&self, path: &Path, physical_parent: Option<&Path>) -> bool {
+        let mut current = path;
+        let mut current_phys = physical_parent;
+        while let Some(parent) = current.parent() {
+            let physical = self
+                .canonical
+                .get(parent)
+                .map(PathBuf::as_path)
+                .or(current_phys);
+            if let Some(physical) = physical
+                && self.pruned_aliases.contains_key(physical)
+            {
+                return true;
+            }
+            current = parent;
+            current_phys = current_phys.and_then(Path::parent);
+        }
+        false
+    }
+
     /// Physical directories in `pruned_aliases` that are not descendants of
     /// another physical directory in `pruned_aliases`, sorted for determinism.
     ///
@@ -1138,9 +1160,27 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                 }
                 if !recovered
                     && remaining_probes == 0
-                    && let Some(alias) = fallback_alias
+                    && walk.has_pruned_alias(&path, physical_parent.as_deref())
                 {
-                    insert_discovered(&mut hashes, &alias)?;
+                    // Budget exhausted: conservatively include the file's bytes
+                    // once (via its first non-excluded alias if one was found,
+                    // or directly at its walked path) so editing a file visible
+                    // through a pruned alias can never reuse a stale cache key.
+                    let target = match fallback_alias.as_deref() {
+                        Some(alias) => alias,
+                        None => AbsoluteSystemPath::from_std_path(&path)?,
+                    };
+                    let relative_path = full_package_path.anchor(target)?.to_unix();
+                    if let std::collections::hash_map::Entry::Vacant(entry) =
+                        hashes.entry(relative_path)
+                    {
+                        let attr_path = effective_attrs_root.anchor(target)?.to_unix();
+                        if let Some(hash) =
+                            hash_discovered_file(turbo_root, target, attr_path.as_str(), attrs)?
+                        {
+                            entry.insert(hash);
+                        }
+                    }
                 }
             }
         }
@@ -2753,6 +2793,56 @@ mod tests {
         assert!(
             !hashes.keys().any(|k| k.as_str().ends_with("secret.txt")),
             "basename exclusion should drop secret.txt under every alias"
+        );
+    }
+
+    /// Exhausting the shared alias-recovery probe budget with excluded padding
+    /// must not silently omit a later file reachable through a pruned alias:
+    /// editing that file must still change the package hashes.
+    #[cfg(unix)]
+    #[test]
+    fn test_budget_exhaustion_still_hashes_later_aliased_inputs_conservatively() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let data = package.join_component("adata");
+        data.create_dir_all().unwrap();
+        // 260 basename-excluded files × 260 pruned aliases = 67,600 probes,
+        // exceeding MAX_ALIAS_RECOVERY_PROBES (65,536) before `z_target.txt`.
+        for i in 0..260 {
+            data.join_component(&format!("pad_{i:03}.tmp"))
+                .create_with_contents("p")
+                .unwrap();
+        }
+        let target = data.join_component("z_target.txt");
+        target.create_with_contents("v1").unwrap();
+        for i in 0..260 {
+            std::os::unix::fs::symlink("adata", package.join_component(&format!("zalias_{i:03}")))
+                .unwrap();
+        }
+
+        let hashed = || {
+            get_package_file_hashes_without_git(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &["!**/*.tmp", "!adata/z_target.txt"],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        assert!(
+            before.keys().any(|k| k.as_str().ends_with("z_target.txt")),
+            "later aliased input must still contribute to hashes after budget exhaustion"
+        );
+
+        target.create_with_contents("v2").unwrap();
+        assert_ne!(
+            before,
+            hashed(),
+            "editing the later aliased input must invalidate the package hashes"
         );
     }
 
