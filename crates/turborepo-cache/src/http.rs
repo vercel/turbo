@@ -17,6 +17,7 @@ use turborepo_api_client::{
     analytics::{self, AnalyticsEvent},
 };
 use turborepo_types::Credential;
+use turborepo_vercel_api::ArtifactHeaders;
 
 use crate::{
     CacheHitMetadata, CacheOpts, CacheSource, LazyScmState,
@@ -36,8 +37,8 @@ pub enum Error {
     #[error("failed to contact remote cache: {0}")]
     ApiClientError(Box<turborepo_api_client::Error>, #[backtrace] Backtrace),
     #[error(
-        "artifact verification failed: Downloaded artifact is missing required x-artifact-tag \
-         header"
+        "artifact verification failed: Downloaded artifact is missing required {} header",
+        ArtifactHeaders::TAG
     )]
     ArtifactTagMissing(#[backtrace] Backtrace),
     #[error("invalid artifact verification tag")]
@@ -621,8 +622,8 @@ impl HTTPCache {
         };
 
         let duration = Self::get_duration_from_response(&response)?;
-        let sha = Self::get_header_string(&response, "x-artifact-sha");
-        let dirty_hash = Self::get_header_string(&response, "x-artifact-dirty-hash");
+        let sha = Self::get_header_string(&response, ArtifactHeaders::SHA);
+        let dirty_hash = Self::get_header_string(&response, ArtifactHeaders::DIRTY_HASH);
 
         Ok(Some(CacheHitMetadata {
             source: CacheSource::Remote,
@@ -641,7 +642,7 @@ impl HTTPCache {
     }
 
     fn get_duration_from_response(response: &Response) -> Result<u64, Error> {
-        if let Some(duration_value) = response.headers().get("x-artifact-duration") {
+        if let Some(duration_value) = response.headers().get(ArtifactHeaders::DURATION_MS) {
             let duration = duration_value
                 .to_str()
                 .map_err(|_| Error::InvalidDuration(Backtrace::capture()))?;
@@ -842,13 +843,13 @@ impl HTTPCache {
         };
 
         let duration = Self::get_duration_from_response(&response)?;
-        let sha = Self::get_header_string(&response, "x-artifact-sha");
-        let dirty_hash = Self::get_header_string(&response, "x-artifact-dirty-hash");
+        let sha = Self::get_header_string(&response, ArtifactHeaders::SHA);
+        let dirty_hash = Self::get_header_string(&response, ArtifactHeaders::DIRTY_HASH);
 
         let expected_tag = if self.signer_verifier.is_some() {
             let tag = response
                 .headers()
-                .get("x-artifact-tag")
+                .get(ArtifactHeaders::TAG)
                 .ok_or(Error::ArtifactTagMissing(Backtrace::capture()))?;
 
             Some(

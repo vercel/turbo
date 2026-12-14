@@ -27,8 +27,8 @@ use sha2::{Digest, Sha256};
 use turborepo_ci::{Vendor, is_ci};
 use turborepo_types::Credential;
 use turborepo_vercel_api::{
-    APIError, CachingStatus, CachingStatusResponse, PreflightResponse, Team, TeamsResponse, User,
-    UserResponse, VerificationResponse, VerifiedSsoUser,
+    APIError, ArtifactHeaders, CachingStatus, CachingStatusResponse, PreflightResponse, Team,
+    TeamsResponse, User, UserResponse, VerificationResponse, VerifiedSsoUser,
     token::{ResponseTokenMetadata, Scope},
 };
 use url::Url;
@@ -342,7 +342,7 @@ impl Client for APIClient {
         if is_ci()
             && let Some(vendor_constant) = Vendor::get_constant()
         {
-            request_builder = request_builder.header("x-artifact-client-ci", vendor_constant);
+            request_builder = request_builder.header(ArtifactHeaders::CLIENT_CI, vendor_constant);
         }
 
         request_builder
@@ -554,13 +554,16 @@ impl CacheClient for APIClient {
         Self::add_team_params_to_url(&mut request_url, team_id, team_slug);
 
         if self.use_preflight {
+            let preflight_headers = format!(
+                "Authorization, Content-Type, User-Agent, {}",
+                ArtifactHeaders::METADATA.join(", ")
+            );
             let preflight_response = self
                 .do_preflight_with_rate_limit(
                     token,
                     request_url.clone(),
                     "PUT",
-                    "Authorization, Content-Type, User-Agent, x-artifact-duration, \
-                     x-artifact-tag, x-artifact-sha, x-artifact-dirty-hash",
+                    &preflight_headers,
                     Some(self.artifact_rate_limit(token, team_id, team_slug)),
                 )
                 .await?;
@@ -574,7 +577,7 @@ impl CacheClient for APIClient {
         let mut request_builder = self
             .upload_request(Method::PUT, request_url, allow_auth.then_some(token))?
             .header("Content-Type", "application/octet-stream")
-            .header("x-artifact-duration", duration.to_string())
+            .header(ArtifactHeaders::DURATION_MS, duration.to_string())
             .header("User-Agent", self.user_agent.clone())
             .header("Content-Length", body_length)
             .body(stream);
@@ -586,15 +589,15 @@ impl CacheClient for APIClient {
         request_builder = Self::add_ci_header(request_builder);
 
         if let Some(tag) = tag {
-            request_builder = request_builder.header("x-artifact-tag", tag);
+            request_builder = request_builder.header(ArtifactHeaders::TAG, tag);
         }
 
         if let Some(sha) = sha {
-            request_builder = request_builder.header("x-artifact-sha", sha);
+            request_builder = request_builder.header(ArtifactHeaders::SHA, sha);
         }
 
         if let Some(dirty_hash) = dirty_hash {
-            request_builder = request_builder.header("x-artifact-dirty-hash", dirty_hash);
+            request_builder = request_builder.header(ArtifactHeaders::DIRTY_HASH, dirty_hash);
         }
 
         let response = retry::make_rate_limited_request(
@@ -1099,7 +1102,7 @@ impl APIClient {
         }
 
         if let Some(constant) = turborepo_ci::Vendor::get_constant() {
-            request_builder = request_builder.header("x-artifact-client-ci", constant);
+            request_builder = request_builder.header(ArtifactHeaders::CLIENT_CI, constant);
         }
 
         Ok(request_builder)
@@ -2348,6 +2351,112 @@ mod test {
             .artifact_exists("nonexistent-hash", &token, None, None)
             .await?;
         assert!(missing.is_none());
+
+        handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_sends_artifact_metadata_under_literal_wire_names() -> Result<()> {
+        let server = httpmock::MockServer::start_async().await;
+        let upload = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/wire-names")
+                    .header("x-artifact-duration", "456")
+                    .header("x-artifact-tag", "tag-value")
+                    .header("x-artifact-sha", "head-sha")
+                    .header("x-artifact-dirty-hash", "dirty-sha");
+                then.status(202);
+            })
+            .await;
+        let client = APIClient::new(server.base_url(), None, None, "2.0.0", false)?;
+
+        client
+            .put_artifact(
+                "wire-names",
+                tokio_stream::iter([Ok(Bytes::from_static(b"artifact"))]),
+                8,
+                456,
+                Some("tag-value"),
+                &Credential::generic("token".into()),
+                None,
+                None,
+                Some("head-sha"),
+                Some("dirty-sha"),
+            )
+            .await?;
+
+        upload.assert_calls_async(1).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_preflight_asks_for_the_literal_header_list() -> Result<()> {
+        let server = httpmock::MockServer::start_async().await;
+        let preflight = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::OPTIONS)
+                    .path("/v8/artifacts/preflight-list")
+                    .header(
+                        "access-control-request-headers",
+                        "Authorization, Content-Type, User-Agent, x-artifact-duration, \
+                         x-artifact-tag, x-artifact-sha, x-artifact-dirty-hash",
+                    );
+                then.status(200)
+                    .header("Location", server.url("/v8/artifacts/preflight-list"));
+            })
+            .await;
+        let upload = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/preflight-list");
+                then.status(202);
+            })
+            .await;
+        let client = APIClient::new(server.base_url(), None, None, "2.0.0", true)?;
+
+        client
+            .put_artifact(
+                "preflight-list",
+                tokio_stream::iter([Ok(Bytes::from_static(b"artifact"))]),
+                8,
+                456,
+                None,
+                &Credential::generic("token".into()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await?;
+
+        preflight.assert_calls_async(1).await;
+        upload.assert_calls_async(1).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mock_server_refuses_an_upload_that_misses_the_duration_header() -> Result<()> {
+        let port = turborepo_vercel_api_mock::request_open_port().unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(start_test_server(port, Some(ready_tx)));
+        tokio::time::timeout(Duration::from_secs(5), ready_rx).await??;
+
+        let response = reqwest::Client::new()
+            .put(format!(
+                "http://localhost:{port}/v8/artifacts/missing-duration"
+            ))
+            .header("x-artifact-duration-v2", "456")
+            .header("content-length", "0")
+            .send()
+            .await?;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.text().await?,
+            "x-artifact-duration header is missing"
+        );
 
         handle.abort();
         Ok(())
