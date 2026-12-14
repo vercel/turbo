@@ -20,6 +20,8 @@ pub mod cache_archive;
 pub mod config;
 /// Human-readable duration parsing (e.g. "7d", "24h")
 pub mod duration;
+/// On-disk file names for local cache entries.
+mod format;
 /// File system cache
 pub mod fs;
 /// Remote cache
@@ -44,6 +46,7 @@ use std::{
 
 pub use async_cache::AsyncCache;
 use camino::Utf8PathBuf;
+pub use format::{EntryFile, EntryFileKind, EntryPaths, parse_entry_file_name};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

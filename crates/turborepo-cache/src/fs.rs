@@ -10,7 +10,10 @@ use turborepo_api_client::{analytics, analytics::AnalyticsEvent};
 
 use crate::{
     CacheHitMetadata, CacheSource, LazyScmState,
-    cache_archive::{CacheReader, CacheWriter, generate_temp_path},
+    cache_archive::{CacheReader, CacheWriter},
+    format::{
+        EntryFileKind, EntryPaths, generate_temp_path, is_temp_file_name, parse_entry_file_name,
+    },
 };
 
 /// Everything that can go wrong in the local cache: its directory, the archive
@@ -48,10 +51,6 @@ pub(crate) enum LocalLookup {
     /// The manifest is over the caller's size limit and was not read.
     ManifestTooLarge,
 }
-
-/// Uniquifies temporary archive names for concurrent installs of distinct
-/// hashes within this process.
-static ARCHIVE_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[derive(Debug, Deserialize, Serialize)]
 struct CacheMetadata {
@@ -151,19 +150,15 @@ impl FSCache {
         hash: &str,
         max_manifest_bytes: u64,
     ) -> Result<LocalLookup, Error> {
-        let cache_path = self
-            .cache_directory
-            .join_component(&format!("{hash}.tar.zst"));
+        let paths = EntryPaths::new(&self.cache_directory, hash);
 
         // Check if the archive exists before doing any work.
-        if !cache_path.as_path().exists() {
+        if !paths.archive().as_path().exists() {
             self.log_fetch(analytics::CacheEvent::Miss, hash, 0);
             return Ok(LocalLookup::Miss);
         }
 
-        let manifest_path = self
-            .cache_directory
-            .join_component(&format!("{hash}-manifest.json"));
+        let manifest_path = paths.manifest();
 
         let Ok(previous_manifest) =
             crate::cache_archive::RestoreManifest::read_at_most(&manifest_path, max_manifest_bytes)
@@ -176,11 +171,7 @@ impl FSCache {
         if let Some(ref manifest) = previous_manifest
             && let Some(file_list) = manifest.validate_all(anchor)
         {
-            let meta = CacheMetadata::read(
-                &self
-                    .cache_directory
-                    .join_component(&format!("{hash}-meta.json")),
-            )?;
+            let meta = CacheMetadata::read(&paths.meta())?;
             self.log_fetch(analytics::CacheEvent::Hit, hash, meta.duration);
             return Ok(LocalLookup::Unchanged(
                 CacheHitMetadata {
@@ -206,12 +197,8 @@ impl FSCache {
         hash: &str,
         previous_manifest: Option<crate::cache_archive::RestoreManifest>,
     ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, Error> {
-        let cache_path = self
-            .cache_directory
-            .join_component(&format!("{hash}.tar.zst"));
-        let manifest_path = self
-            .cache_directory
-            .join_component(&format!("{hash}-manifest.json"));
+        let paths = EntryPaths::new(&self.cache_directory, hash);
+        let cache_path = paths.archive();
 
         let mut cache_reader = match CacheReader::open(&cache_path) {
             Ok(reader) => reader,
@@ -229,13 +216,9 @@ impl FSCache {
 
         // Write the manifest before returning: a detached writer is lost when
         // the process exits first, and every later hit then restores again.
-        let _ = new_manifest.write_atomic(&manifest_path);
+        let _ = new_manifest.write_atomic(&paths.manifest());
 
-        let meta = CacheMetadata::read(
-            &self
-                .cache_directory
-                .join_component(&format!("{hash}-meta.json")),
-        )?;
+        let meta = CacheMetadata::read(&paths.meta())?;
 
         self.log_fetch(analytics::CacheEvent::Hit, hash, meta.duration);
 
@@ -252,22 +235,12 @@ impl FSCache {
 
     #[tracing::instrument(skip_all)]
     pub(crate) fn exists(&self, hash: &str) -> Result<Option<CacheHitMetadata>, Error> {
-        let cache_dir = self.cache_directory.as_str();
-        let mut buf = String::with_capacity(cache_dir.len() + 1 + hash.len() + "-meta.json".len());
-        buf.push_str(cache_dir);
-        buf.push(std::path::MAIN_SEPARATOR);
-        buf.push_str(hash);
-        let prefix_len = buf.len();
-
-        buf.push_str(".tar.zst");
-        if !std::path::Path::new(&buf).exists() {
+        let paths = EntryPaths::new(&self.cache_directory, hash);
+        if !paths.archive().as_path().exists() {
             return Ok(None);
         }
 
-        buf.truncate(prefix_len);
-        buf.push_str("-meta.json");
-
-        let meta = CacheMetadata::read(&AbsoluteSystemPathBuf::try_from(buf.as_str())?);
+        let meta = CacheMetadata::read(&paths.meta());
 
         let (duration, sha, dirty_hash) = match meta {
             Ok(m) => (m.duration, m.sha, m.dirty_hash),
@@ -286,25 +259,20 @@ impl FSCache {
     /// archive.
     fn write_sidecars(
         &self,
-        hash: &str,
+        paths: EntryPaths<'_>,
         manifest: &crate::cache_archive::RestoreManifest,
         duration: u64,
     ) -> Result<(), Error> {
         // Write manifest alongside the archive so the first fetch() can
         // skip decompression when outputs are still on disk.
-        let manifest_path = self
-            .cache_directory
-            .join_component(&format!("{hash}-manifest.json"));
-        let _ = manifest.write_atomic(&manifest_path);
+        let _ = manifest.write_atomic(&paths.manifest());
 
         // Write metadata file atomically using write-to-temp-then-rename pattern
-        let metadata_path = self
-            .cache_directory
-            .join_component(&format!("{hash}-meta.json"));
+        let metadata_path = paths.meta();
 
         let resolved = self.scm_state.get();
         let meta = CacheMetadata {
-            hash: hash.to_string(),
+            hash: paths.hash().to_string(),
             duration,
             sha: resolved.and_then(|s| s.sha.clone()),
             dirty_hash: resolved.and_then(|s| s.dirty_hash.clone()),
@@ -337,9 +305,8 @@ impl FSCache {
         files: &[AnchoredSystemPathBuf],
         duration: u64,
     ) -> Result<(), Error> {
-        let cache_path = self
-            .cache_directory
-            .join_component(&format!("{hash}.tar.zst"));
+        let paths = EntryPaths::new(&self.cache_directory, hash);
+        let cache_path = paths.archive();
 
         let mut cache_item = CacheWriter::create(&cache_path)?;
         let manifest = cache_item.add_files(anchor, files)?;
@@ -347,7 +314,7 @@ impl FSCache {
         // Finish the archive (performs atomic rename from temp to final path)
         cache_item.finish()?;
 
-        self.write_sidecars(hash, &manifest, duration)?;
+        self.write_sidecars(paths, &manifest, duration)?;
 
         Ok(())
     }
@@ -362,17 +329,12 @@ impl FSCache {
         artifact: &crate::artifact_body::Artifact,
         duration: u64,
     ) -> Result<(), Error> {
-        let cache_path = self
-            .cache_directory
-            .join_component(&format!("{hash}.tar.zst"));
+        let paths = EntryPaths::new(&self.cache_directory, hash);
+        let cache_path = paths.archive();
 
         // Write to a temporary sibling and atomically rename, matching the
         // publication semantics of CacheWriter::create.
-        let temp_path = self.cache_directory.join_component(&format!(
-            ".{hash}.tar.zst.{}.{}.tmp",
-            std::process::id(),
-            ARCHIVE_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let temp_path = generate_temp_path(&cache_path);
         {
             let file = temp_path.create()?;
             // Match the 1 MiB flush granularity of CacheWriter::create so the
@@ -384,7 +346,7 @@ impl FSCache {
         }
         temp_path.rename(&cache_path)?;
 
-        self.write_sidecars(hash, artifact.manifest(), duration)?;
+        self.write_sidecars(paths, artifact.manifest(), duration)?;
 
         Ok(())
     }
@@ -435,7 +397,7 @@ pub(crate) fn evict_cache_dir(
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
 
-        if name_str.ends_with(".tmp") {
+        if is_temp_file_name(&name_str) {
             // Only clean up orphaned .tmp files older than 1 hour to avoid
             // racing with in-progress writes from concurrent processes.
             if let Ok(meta) = entry.metadata() {
@@ -453,7 +415,10 @@ pub(crate) fn evict_cache_dir(
             continue;
         }
 
-        if !name_str.ends_with(".tar.zst") {
+        let Some(entry_file) = parse_entry_file_name(&name_str) else {
+            continue;
+        };
+        if entry_file.is_temp || entry_file.kind != EntryFileKind::Archive {
             continue;
         }
 
@@ -467,16 +432,15 @@ pub(crate) fn evict_cache_dir(
             Err(_) => continue,
         };
 
-        let hash = name_str.trim_end_matches(".tar.zst").to_owned();
+        let hash = entry_file.hash.to_owned();
+        let paths = EntryPaths::new(cache_directory, &hash);
         let mut entry_size = metadata.len();
 
         // Include sidecar sizes for accurate budget tracking
-        let meta_path = cache_directory.join_component(&format!("{hash}-meta.json"));
-        if let Ok(m) = std::fs::symlink_metadata(meta_path.as_std_path()) {
+        if let Ok(m) = std::fs::symlink_metadata(paths.meta().as_std_path()) {
             entry_size += m.len();
         }
-        let manifest_path = cache_directory.join_component(&format!("{hash}-manifest.json"));
-        if let Ok(m) = std::fs::symlink_metadata(manifest_path.as_std_path()) {
+        if let Ok(m) = std::fs::symlink_metadata(paths.manifest().as_std_path()) {
             entry_size += m.len();
         }
 
@@ -484,7 +448,7 @@ pub(crate) fn evict_cache_dir(
         if let Some(max_age) = max_age {
             let cutoff = now.checked_sub(max_age).unwrap_or(std::time::UNIX_EPOCH);
             if mtime < cutoff {
-                remove_cache_entry(cache_directory, &hash, entry_size, &mut reclaimed_bytes);
+                remove_cache_entry(paths, entry_size, &mut reclaimed_bytes);
                 removed_count += 1;
                 continue;
             }
@@ -509,8 +473,7 @@ pub(crate) fn evict_cache_dir(
                     break;
                 }
                 remove_cache_entry(
-                    cache_directory,
-                    &entry.hash,
+                    EntryPaths::new(cache_directory, &entry.hash),
                     entry.size,
                     &mut reclaimed_bytes,
                 );
@@ -532,20 +495,10 @@ pub(crate) fn evict_cache_dir(
     (removed_count, reclaimed_bytes)
 }
 
-fn remove_cache_entry(
-    cache_directory: &AbsoluteSystemPath,
-    hash: &str,
-    entry_size: u64,
-    reclaimed_bytes: &mut u64,
-) {
-    let archive_path = cache_directory.join_component(&format!("{hash}.tar.zst"));
-    let _ = std::fs::remove_file(archive_path.as_std_path());
-
-    let meta_path = cache_directory.join_component(&format!("{hash}-meta.json"));
-    let _ = std::fs::remove_file(meta_path.as_std_path());
-
-    let manifest_path = cache_directory.join_component(&format!("{hash}-manifest.json"));
-    let _ = std::fs::remove_file(manifest_path.as_std_path());
+fn remove_cache_entry(paths: EntryPaths<'_>, entry_size: u64, reclaimed_bytes: &mut u64) {
+    let _ = std::fs::remove_file(paths.archive().as_std_path());
+    let _ = std::fs::remove_file(paths.meta().as_std_path());
+    let _ = std::fs::remove_file(paths.manifest().as_std_path());
 
     *reclaimed_bytes += entry_size;
 }
@@ -1830,6 +1783,122 @@ mod test {
             .join_component(&format!("{hash}-manifest.json"));
         assert!(manifest_path.symlink_metadata()?.is_file());
         assert!(crate::cache_archive::RestoreManifest::read(&manifest_path).is_some());
+
+        Ok(())
+    }
+
+    /// Eviction parses archive names once instead of trimming `.tar.zst`
+    /// repeatedly, so a bare `.tar.zst` file or a double-suffixed name cannot
+    /// touch another entry's sidecars.
+    #[test]
+    fn test_evict_ignores_empty_hash_and_keeps_unrelated_sidecars() {
+        let repo_root = tempdir().unwrap();
+        let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path()).unwrap();
+        let cache_dir = repo_root_path.join_component("cache");
+        cache_dir.create_dir_all().unwrap();
+
+        let ten_days_ago = filetime::FileTime::from_system_time(
+            std::time::SystemTime::now() - Duration::from_secs(86400 * 10),
+        );
+
+        let bare_archive = cache_dir.join_component(".tar.zst");
+        bare_archive.create_with_contents("bare").unwrap();
+        filetime::set_file_mtime(bare_archive.as_std_path(), ten_days_ago).unwrap();
+
+        let bare_meta = cache_dir.join_component("-meta.json");
+        bare_meta.create_with_contents("{}").unwrap();
+
+        let fresh_archive = cache_dir.join_component("keep.tar.zst");
+        fresh_archive.create_with_contents("fresh").unwrap();
+        let fresh_meta = cache_dir.join_component("keep-meta.json");
+        fresh_meta
+            .create_with_contents(r#"{"hash":"keep","duration":10}"#)
+            .unwrap();
+
+        let double_suffix = cache_dir.join_component("keep.tar.zst.tar.zst");
+        double_suffix.create_with_contents("stale double").unwrap();
+        filetime::set_file_mtime(double_suffix.as_std_path(), ten_days_ago).unwrap();
+
+        let cache = FSCache::new(
+            Utf8Path::new("cache"),
+            repo_root_path,
+            None,
+            LazyScmState::resolved(None),
+        )
+        .unwrap();
+        let (removed, _) = cache.evict(Some(Duration::from_secs(86400 * 7)), None);
+
+        assert_eq!(removed, 1);
+        assert!(bare_archive.exists());
+        assert!(bare_meta.exists());
+        assert!(!double_suffix.exists());
+        assert!(fresh_archive.exists());
+        assert!(fresh_meta.exists());
+    }
+
+    #[test]
+    fn test_put_and_put_archive_write_expected_files_and_exists_reads_them() -> Result<()> {
+        let repo_root = tempdir()?;
+        let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
+        let output = repo_root_path.join_component("output.txt");
+        output.create_with_contents("hello")?;
+        let files = vec![AnchoredSystemPathBuf::from_raw("output.txt")?];
+
+        let cache = FSCache::new(
+            Utf8Path::new("cache"),
+            repo_root_path,
+            None,
+            LazyScmState::resolved(None),
+        )?;
+
+        assert_eq!(cache.exists("0123456789abcdef")?, None);
+        cache.put(repo_root_path, "0123456789abcdef", &files, 123)?;
+        assert_eq!(
+            cache.exists("0123456789abcdef")?,
+            Some(CacheHitMetadata {
+                source: CacheSource::Local,
+                time_saved: 123,
+                sha: None,
+                dirty_hash: None,
+            })
+        );
+
+        let artifact = crate::artifact_body::Artifact::from_files(repo_root_path, &files)?;
+        cache.put_archive("fedcba9876543210", &artifact, 456)?;
+        assert_eq!(
+            cache.exists("fedcba9876543210")?,
+            Some(CacheHitMetadata {
+                source: CacheSource::Local,
+                time_saved: 456,
+                sha: None,
+                dirty_hash: None,
+            })
+        );
+
+        let cache_dir = cache.cache_directory();
+        for hash in ["0123456789abcdef", "fedcba9876543210"] {
+            assert!(
+                cache_dir
+                    .join_component(&format!("{hash}.tar.zst"))
+                    .exists()
+            );
+            assert!(
+                cache_dir
+                    .join_component(&format!("{hash}-meta.json"))
+                    .exists()
+            );
+            assert!(
+                cache_dir
+                    .join_component(&format!("{hash}-manifest.json"))
+                    .exists()
+            );
+        }
+
+        let left_over_temps: Vec<_> = std::fs::read_dir(cache_dir.as_std_path())?
+            .filter_map(|e| e.ok())
+            .filter(|e| is_temp_file_name(&e.file_name().to_string_lossy()))
+            .collect();
+        assert!(left_over_temps.is_empty(), "{left_over_temps:?}");
 
         Ok(())
     }

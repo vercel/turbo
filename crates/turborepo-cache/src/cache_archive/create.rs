@@ -4,7 +4,6 @@ use std::{
     fs::OpenOptions,
     io::{BufWriter, Read, Write},
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use tar::{EntryType, Header};
@@ -13,6 +12,7 @@ use turbopath::{
 };
 
 use super::{Error, RestoreManifest, zstd_sink::ZstdSink};
+use crate::format::generate_temp_path;
 
 /// Most worker threads zstd uses to compress one cache archive.
 const MAX_ZSTD_WORKERS: usize = 4;
@@ -40,10 +40,6 @@ fn archive_encoder_with_workers<W: Write>(
     encoder.multithread(u32::try_from(workers).unwrap_or(1))?;
     Ok(encoder)
 }
-
-/// Atomic counter to ensure unique temp filenames within a single process.
-/// Combined with PID, this guarantees uniqueness across concurrent tasks.
-static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(unix)]
 struct ArchiveAnchor {
@@ -112,20 +108,6 @@ enum ArchiveSource {
     Other {
         header: Header,
     },
-}
-
-/// Generate a unique temporary filename in the same directory as the target.
-///
-/// Uses process ID and an atomic counter to ensure uniqueness both across
-/// processes and within concurrent tasks in the same process.
-pub(crate) fn generate_temp_path(final_path: &AbsoluteSystemPath) -> AbsoluteSystemPathBuf {
-    let file_name = final_path.file_name().unwrap_or("cache").to_string();
-    let unique_id = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp_name = format!(".{}.{}.{}.tmp", file_name, std::process::id(), unique_id);
-    final_path
-        .parent()
-        .unwrap_or(final_path)
-        .join_component(&temp_name)
 }
 
 /// A writer for creating cache archives with atomic writes.
