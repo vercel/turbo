@@ -1414,11 +1414,10 @@ impl Eval<'_> {
             | Expression::StringLiteral(_) => true,
             Expression::TemplateLiteral(t) => t.expressions.iter().all(|x| self.prim(x)),
             Expression::Identifier(id) => {
-                if matches!(id.name.as_str(), "undefined" | "NaN" | "Infinity") {
-                    return true;
-                }
+                // `undefined`, `NaN` and `Infinity` are primitives as globals; a
+                // binding that shadows one may hold anything.
                 let Some(s) = self.symbol(id) else {
-                    return false;
+                    return matches!(id.name.as_str(), "undefined" | "NaN" | "Infinity");
                 };
                 if self.prims.contains(&s) {
                     return true;
@@ -3486,6 +3485,23 @@ mod tests {
         assert_eq!(ch(base, &head), Changed::default());
     }
 
+    /// A local that shadows `undefined`, `NaN` or `Infinity` can run code when
+    /// it is coerced, so changing it is a load-time change of the module
+    /// even when no export reads it.
+    #[test]
+    fn a_shadowed_primitive_global_is_load_time_code() {
+        let base =
+            "const NaN = { valueOf: () => 1 };\nconst zoomed = -NaN;\nexport const name = 'x';\n";
+        let head = base.replace("() => 1", "() => 2");
+        let c = ch(base, &head);
+        assert!(c.evaluation);
+        assert_eq!(
+            c.load_time.as_deref(),
+            Some("a declaration that load-time code uses changed")
+        );
+        assert!(c.exports.is_empty());
+    }
+
     #[test]
     fn what_counts_as_evaluated() {
         let ev = |src: &str| {
@@ -3504,6 +3520,7 @@ mod tests {
             "const cond = 1, other = null;\nexport const v = cond ? 1 : 2, w = other || null, n = \
              !other, t = typeof other;",
             "export const t = typeof window, u = typeof window === 'undefined' ? 1 : 2;",
+            "export const a = -NaN, b = `t${Infinity}`, c = +undefined;",
             "class Base {}\nfunction Old() {}\nexport class A extends Base {}\nexport class B \
              extends Old {}\nexport class E extends Error {}\nexport class N extends null {}",
             "declare const g: number;\nexport abstract class A {}\nexport interface I {}",
@@ -3525,6 +3542,18 @@ mod tests {
             (
                 "export const a = o + 1;",
                 "an operator on a non-primitive value",
+            ),
+            (
+                "const NaN = { valueOf() { return 1; } };\nexport const a = -NaN;",
+                "an operator on a non-primitive value",
+            ),
+            (
+                "const undefined = { valueOf() { return 1; } };\nexport const a = +undefined;",
+                "an operator on a non-primitive value",
+            ),
+            (
+                "const NaN = { toString() { return 'x'; } };\nexport const a = `${NaN}`;",
+                "a template literal over non-primitive values",
             ),
             ("export class K { static x = f(); }", "a call of f"),
             ("@d class K {}\nexport { K };", "a decorator"),
