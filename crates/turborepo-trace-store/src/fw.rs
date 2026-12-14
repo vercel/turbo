@@ -1759,7 +1759,8 @@ impl<'a> Fw<'a> {
             }
             let projects = self.js_projects_for(dir);
             if !projects.is_empty() {
-                for i in 0..a.edges.len() {
+                let groups = edge_groups(a);
+                for (i, &group) in groups.iter().enumerate() {
                     let e = &a.edges[i].edge;
                     if !matches!(
                         e.kind,
@@ -1777,7 +1778,7 @@ impl<'a> Fw<'a> {
                     // runner's resolver sees on its own. Read exact literals from the
                     // extraction when present so specifiers containing spaces, ` -> `,
                     // or ` | ` are kept verbatim.
-                    let Some((specs, complete)) = edge_specs(a, i) else {
+                    let Some((specs, complete)) = edge_specs(a, i, group) else {
                         continue;
                     };
                     let unresolved = a.edges[i].succ.is_empty();
@@ -2133,11 +2134,38 @@ impl Resolver<'_, '_> {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum EdgeGroup {
+    Ref(u32),
+    FileLevel,
+    Unassigned,
+}
+
+/// Maps each edge index in `a.edges` to its owning reference group in one
+/// linear pass so per-edge specifier lookup stays O(1).
+fn edge_groups(a: &FileAnalysis) -> Vec<EdgeGroup> {
+    let mut map = vec![EdgeGroup::Unassigned; a.edges.len()];
+    for g in a.groups.iter().rev() {
+        let kind = match g.ref_index {
+            Some(ri) => EdgeGroup::Ref(ri),
+            None => EdgeGroup::FileLevel,
+        };
+        let end = g.edges.end.min(map.len());
+        let start = g.edges.start.min(end);
+        map[start..end].fill(kind);
+    }
+    map
+}
+
 /// The individual specifiers of `a.edges[edge]`, as `(text, is_pattern)`, and
 /// whether every alternative was a known specifier (false when an alternative
 /// is `Specifier::Unknown`). Returns `None` for file-level special-case edges
-/// (`ref_index == None`), which are not user import statements.
-fn edge_specs(a: &FileAnalysis, edge: usize) -> Option<(Vec<(String, bool)>, bool)> {
+/// (`EdgeGroup::FileLevel`), which are not user import statements.
+fn edge_specs(
+    a: &FileAnalysis,
+    edge: usize,
+    group: EdgeGroup,
+) -> Option<(Vec<(String, bool)>, bool)> {
     fn collect(
         spec: &turborepo_trace_core::Specifier<'_>,
         out: &mut Vec<(String, bool)>,
@@ -2155,26 +2183,36 @@ fn edge_specs(a: &FileAnalysis, edge: usize) -> Option<(Vec<(String, bool)>, boo
         }
     }
     let text = a.edges[edge].edge.spec.as_ref();
-    if let Some(g) = a.groups.iter().find(|g| g.edges.contains(&edge)) {
-        let ri = g.ref_index?;
-        if let Some(r) = a
-            .extraction
-            .as_ref()
-            .and_then(|ex| ex.refs.get(ri as usize))
-            && r.spec.to_string() == text
-        {
-            let mut out = Vec::new();
-            let mut complete = true;
-            collect(&r.spec, &mut out, &mut complete);
-            return Some((out, complete));
+    match group {
+        EdgeGroup::FileLevel => None,
+        EdgeGroup::Ref(ri) => {
+            if let Some(r) = a
+                .extraction
+                .as_ref()
+                .and_then(|ex| ex.refs.get(ri as usize))
+            {
+                if let turborepo_trace_core::Specifier::Literal(s) = &r.spec
+                    && s.as_ref() == text
+                {
+                    return Some((vec![(text.to_owned(), false)], true));
+                }
+                if r.spec.to_string() == text {
+                    let mut out = Vec::new();
+                    let mut complete = true;
+                    collect(&r.spec, &mut out, &mut complete);
+                    return Some((out, complete));
+                }
+            }
+            Some((vec![(text.to_owned(), false)], true))
         }
-        return Some((vec![(text.to_owned(), false)], true));
+        EdgeGroup::Unassigned => {
+            let specs = text
+                .split(" | ")
+                .map(|s| (s.to_owned(), s.contains('*')))
+                .collect();
+            Some((specs, true))
+        }
     }
-    let specs = text
-        .split(" | ")
-        .map(|s| (s.to_owned(), s.contains('*')))
-        .collect();
-    Some((specs, true))
 }
 
 /// The working directories a test of `project` may run in: the framework's rule
@@ -2458,5 +2496,92 @@ mod tests {
         assert_eq!(package_name("lodash/fp"), "lodash");
         assert_eq!(package_name("@a/b/c"), "@a/b");
         assert_eq!(package_name("x"), "x");
+    }
+
+    #[test]
+    fn edge_specs_maps_many_groups_in_linear_time() {
+        use turborepo_trace_core::{CachedExtraction, LangId, RawRef, RefGroup, Specifier, Tracer};
+
+        let n = 20_000usize;
+        let tmp = tempfile::tempdir().unwrap();
+        let tracer = Tracer::builder().base(tmp.path()).build().unwrap();
+        let file = tracer.intern(&tmp.path().join("a.ts"));
+        let mut refs = Vec::with_capacity(n);
+        let mut edges = Vec::with_capacity(n + 1);
+        let mut groups = Vec::with_capacity(n + 1);
+        for i in 0..n {
+            let spec = if i == n - 1 { "foo -> bar" } else { "./dep" };
+            refs.push(RawRef::new(
+                RefKind::Import,
+                Specifier::literal(spec),
+                Span::new(0, 1),
+            ));
+            edges.push(AnalyzedEdge {
+                edge: Edge {
+                    from: file,
+                    to: Target::Unresolved,
+                    kind: RefKind::Import,
+                    phase: Phase::Runtime,
+                    flags: RefFlags::empty(),
+                    span: Span::new(0, 1),
+                    spec: spec.into(),
+                    request: None,
+                    uncertainty: None,
+                },
+                succ: Vec::new(),
+                links: Vec::new(),
+            });
+            groups.push(RefGroup {
+                ref_index: Some(i as u32),
+                edges: i..i + 1,
+                observations: Observations::default(),
+            });
+        }
+        edges.push(AnalyzedEdge {
+            edge: Edge {
+                from: file,
+                to: Target::Unresolved,
+                kind: RefKind::Require,
+                phase: Phase::Runtime,
+                flags: RefFlags::empty(),
+                span: Span::DUMMY,
+                spec: "prisma: schema.prisma".into(),
+                request: None,
+                uncertainty: None,
+            },
+            succ: Vec::new(),
+            links: Vec::new(),
+        });
+        groups.push(RefGroup {
+            ref_index: None,
+            edges: n..n + 1,
+            observations: Observations::default(),
+        });
+        let a = FileAnalysis {
+            path: tmp.path().join("a.ts"),
+            extraction: Some(CachedExtraction {
+                lang: LangId("js"),
+                refs,
+                ref_lines: vec![1; n],
+                diagnostics: Vec::new(),
+                diagnostic_lines: Vec::new(),
+                facts: Vec::new(),
+            }),
+            hash: None,
+            edges,
+            groups,
+            read_error: None,
+            head: None,
+        };
+
+        let map = edge_groups(&a);
+        assert_eq!(map.len(), n + 1);
+        for (i, &group) in map.iter().enumerate().take(n) {
+            let (specs, complete) = edge_specs(&a, i, group).unwrap();
+            assert!(complete);
+            let expected = if i == n - 1 { "foo -> bar" } else { "./dep" };
+            assert_eq!(specs, [(expected.to_owned(), false)]);
+        }
+        assert!(edge_specs(&a, n, map[n]).is_none());
     }
 }
