@@ -1,5 +1,5 @@
 ---
-source: crates/turborepo/tests/single_package_dry_run_test.rs
+source: crates/turborepo/tests/cli/single_package_dry_run_test.rs
 expression: stdout.to_string()
 ---
    • Running build
@@ -7,7 +7,7 @@ expression: stdout.to_string()
 
 
 Global Hash Inputs
-  Global Files                          = 1
+  Global Files                          = 2
   External Dependencies Hash            = 
   Global Cache Key                      = I can’t see ya, but I know you’re here
   Global Env Vars                       = 
@@ -20,20 +20,20 @@ Global Hash Inputs
 Tasks to Run
 build
   Task                           = build
-  Hash                           = 070118d9dcd50bb4
+  Hash                           = 73f6f1ec03e09249
   Cached (Local)                 = false
   Cached (Remote)                = false
   Command                        = echo building > foo.txt
-  Outputs                        = 
-  Log File                       = 
+  Outputs                        = foo.txt
+  Log File                       = .turbo/turbo-build.log
   Dependencies                   = 
   Dependents                     = 
   With                           = 
-  Inputs Files Considered        = 3
+  Inputs Files Considered        = 4
   Env Vars                       = 
   Env Vars Values                = 
   Inferred Env Vars Values       = 
   Passed Through Env Vars        = 
   Passed Through Env Vars Values = 
-  Resolved Task Definition       = {"outputs":[],"cache":false,"dependsOn":[],"inputs":[],"outputLogs":"full","persistent":false,"interruptible":false,"env":[],"passThroughEnv":null,"interactive":false}
+  Resolved Task Definition       = {"outputs":["foo.txt"],"cache":true,"dependsOn":[],"inputs":[],"outputLogs":"full","persistent":false,"interruptible":false,"env":[],"passThroughEnv":null,"interactive":false}
   Framework                      =

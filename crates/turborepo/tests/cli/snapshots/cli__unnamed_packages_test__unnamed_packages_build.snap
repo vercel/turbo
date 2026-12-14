@@ -1,5 +1,5 @@
 ---
-source: crates/turborepo/tests/unnamed_packages_test.rs
+source: crates/turborepo/tests/cli/unnamed_packages_test.rs
 expression: stdout.to_string()
 ---
    • Packages in scope: my-app, util

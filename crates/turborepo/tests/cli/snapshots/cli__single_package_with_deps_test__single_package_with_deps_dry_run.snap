@@ -1,5 +1,5 @@
 ---
-source: crates/turborepo/tests/single_package_with_deps_test.rs
+source: crates/turborepo/tests/cli/single_package_with_deps_test.rs
 expression: stdout.to_string()
 ---
    • Running test

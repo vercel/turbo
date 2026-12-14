@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{collections::BTreeMap, fs, path::Path};
 
-use common::{combined_output, run_turbo, setup};
+use crate::common::{combined_output, run_turbo, setup};
 
 fn ls_dir(dir: &Path) -> Vec<String> {
     let mut entries: Vec<String> = fs::read_dir(dir)

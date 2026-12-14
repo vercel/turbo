@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{collections::HashSet, fs, path::Path};
 
-use common::{git, run_turbo, setup};
+use crate::common::{git, run_turbo, setup};
 
 /// Writes the shared fixture: `basic_monorepo` plus the scripts and task
 /// definitions used by these tests.
@@ -445,7 +443,7 @@ fn adding_tag_filter_preserves_package_affected_semantics() {
     git(dir, &["commit", "-m", "tag fixture", "--quiet"]);
     fs::write(dir.join("apps/my-app/README.md"), "changed outside inputs").unwrap();
     let run = |filter: &str| {
-        let output = common::run_turbo_with_env(
+        let output = crate::common::run_turbo_with_env(
             dir,
             &["run", "build", "--affected", filter, "--dry=json"],
             &[("TURBO_SCM_BASE", "HEAD")],

@@ -4,11 +4,9 @@
     allow(clippy::expect_used, clippy::unwrap_used, clippy::print_stderr)
 )]
 
-mod common;
-
 use std::{fs, path::Path};
 
-use common::setup;
+use crate::common::setup;
 
 fn uv_available() -> bool {
     let available = which::which("uv").is_ok();
@@ -38,7 +36,7 @@ fn setup_uv_native_tools(dir: &Path) {
 
 fn run_turbo(dir: &Path, args: &[&str]) -> std::process::Output {
     let config_dir = tempfile::tempdir().expect("failed to create config tempdir");
-    let mut command = common::turbo_command(dir);
+    let mut command = crate::common::turbo_command(dir);
     command.env("TURBO_CONFIG_DIR_PATH", config_dir.path());
     command
         .args(args)
@@ -740,7 +738,7 @@ fn test_uv_build_caches_bundled_backend() {
 
     let config_dir = tempfile::tempdir().expect("failed to create config tempdir");
     let run = |args: &[&str]| {
-        let mut command = common::turbo_command(tempdir.path());
+        let mut command = crate::common::turbo_command(tempdir.path());
         command
             .env("TURBO_CONFIG_DIR_PATH", config_dir.path())
             .env("UV_NO_CONFIG", "1")
@@ -800,7 +798,7 @@ fn test_uv_quality_tasks_are_cacheable_with_toolchain_identity() {
     assert_command_success(&lock, "uv lock");
 
     let config_dir = tempfile::tempdir().expect("failed to create config tempdir");
-    let mut command = common::turbo_command(tempdir.path());
+    let mut command = crate::common::turbo_command(tempdir.path());
     let output = command
         .env("TURBO_CONFIG_DIR_PATH", config_dir.path())
         .env("UV_NO_CONFIG", "1")
@@ -834,7 +832,7 @@ fn test_uv_python_selector_is_projected_without_raw_value_hashing() {
     let dry_run = |home: &Path| {
         fs::create_dir_all(home).unwrap();
         let config_dir = tempfile::tempdir().expect("failed to create config tempdir");
-        let output = common::turbo_command(tempdir.path())
+        let output = crate::common::turbo_command(tempdir.path())
             .env("TURBO_CONFIG_DIR_PATH", config_dir.path())
             .env("UV_NO_CONFIG", "1")
             .env("UV_PYTHON", python.trim())
@@ -917,7 +915,7 @@ fn test_uv_prune() {
         fs::write(tempdir.path().join(name), contents).unwrap();
     }
 
-    let output = common::run_turbo_with_env(
+    let output = crate::common::run_turbo_with_env(
         tempdir.path(),
         &["prune", "py-app"],
         &[("UV_NO_CONFIG", "1")],
@@ -967,7 +965,7 @@ fn test_uv_prune_mixed_repo() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_uv_monorepo(tempdir.path());
 
-    let output = common::run_turbo_with_env(
+    let output = crate::common::run_turbo_with_env(
         tempdir.path(),
         &["prune", "py-lib"],
         &[("UV_NO_CONFIG", "1")],
