@@ -253,10 +253,19 @@ impl BoundedWalk {
         if self.enter(path, target.clone()) {
             return true;
         }
-        self.pruned_aliases
-            .entry(target)
-            .or_default()
-            .push(path.to_owned());
+        // A self-contained directory link (pointing at its own enclosing
+        // directory or an ancestor of it) forms a cycle and never supplies an
+        // alternate recovery spelling; still hash its symlink blob entry.
+        let self_contained = path
+            .parent()
+            .and_then(|parent| self.canonical.get(parent))
+            .is_some_and(|parent_phys| parent_phys.starts_with(&target));
+        if !self_contained {
+            self.pruned_aliases
+                .entry(target)
+                .or_default()
+                .push(path.to_owned());
+        }
         self.pruned.push(path.to_owned());
         false
     }
@@ -347,6 +356,14 @@ impl BoundedWalk {
                     && let Some(aliases) = self.pruned_aliases.get(physical)
                 {
                     for alias in aliases {
+                        // Charge every alias iteration—including cycle
+                        // rejections—against the shared probe budget so
+                        // repeated links cannot bypass work bounds.
+                        if *remaining_probes == 0 {
+                            return true;
+                        }
+                        *remaining_probes -= 1;
+
                         // Reject cyclic and self-contained alias chains: do not
                         // substitute an alias whose enclosing directory lies
                         // inside `physical` or any target already expanded on
@@ -357,10 +374,6 @@ impl BoundedWalk {
                         }) {
                             continue;
                         }
-                        if *remaining_probes == 0 {
-                            return true;
-                        }
-                        *remaining_probes -= 1;
 
                         let mut aliased = alias.clone();
                         for name in names.iter().rev() {
@@ -384,28 +397,6 @@ impl BoundedWalk {
                 current = parent;
                 current_phys = current_phys.and_then(Path::parent);
             }
-        }
-        false
-    }
-
-    /// Whether any ancestor directory of `path` has at least one pruned alias,
-    /// checked in O(depth) without iterating over aliases.
-    fn has_pruned_alias(&self, path: &Path, physical_parent: Option<&Path>) -> bool {
-        let mut current = path;
-        let mut current_phys = physical_parent;
-        while let Some(parent) = current.parent() {
-            let physical = self
-                .canonical
-                .get(parent)
-                .map(PathBuf::as_path)
-                .or(current_phys);
-            if let Some(physical) = physical
-                && self.pruned_aliases.contains_key(physical)
-            {
-                return true;
-            }
-            current = parent;
-            current_phys = current_phys.and_then(Path::parent);
         }
         false
     }
@@ -1073,10 +1064,11 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                 physical_dir.join(&file_name)
                             };
                             if visited_physical.contains(&child_phys) {
-                                // A symlink pointing at an already-visited
-                                // directory can still expose an alternate
-                                // spelling if the primary spelling is ignored.
-                                if is_symlink {
+                                // A non-self-contained symlink pointing at an
+                                // already-visited directory can still expose an
+                                // alternate spelling if the primary spelling is
+                                // ignored. Skip self-links back to an ancestor.
+                                if is_symlink && !physical_dir.starts_with(&child_phys) {
                                     walk.canonical.insert(path.clone(), child_phys.clone());
                                     if known_aliases.insert(path.clone()) {
                                         walk.pruned_aliases
@@ -1181,74 +1173,119 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                 }
             }
 
-            // When `.gitattributes` assigns a different `text` mode to a pruned
-            // alias (e.g. `adata/** text` vs `zalias/** -text`), record one
-            // representative alias hash per distinct `TextAttr` mode so CRLF
-            // edits still invalidate the package hashes without N×M copies.
-            if let Some(git_attrs) = attrs {
+            // When `.gitattributes` contains path-scoped rules (containing `/`)
+            // that can assign a different `text` mode to a pruned alias (e.g.
+            // `adata/** text` vs `zalias/** -text`), record one representative
+            // alias hash per distinct `TextAttr` mode so CRLF edits still
+            // invalidate the package hashes without N×M copies. Uniform
+            // basename rules (`* text=auto`, `*.txt text`) evaluate identically
+            // under every alias and require no probing.
+            if let Some(git_attrs) = attrs
+                && git_attrs.has_path_scoped_rules()
+            {
                 let mut outcome = git_attrs.new_outcome();
-                for path in hashed_files {
-                    if !walk.has_pruned_alias(&path, None) {
-                        continue;
-                    }
-                    let Ok(abs) = AbsoluteSystemPath::from_std_path(&path) else {
-                        continue;
-                    };
-                    let Ok(attr_path) = effective_attrs_root.anchor(abs) else {
-                        continue;
-                    };
-                    let walked_attr = git_attrs
-                        .resolve_text_attr_with(attr_path.to_unix().as_str(), &mut outcome);
-                    let mut seen_attrs = 1u8 << (walked_attr as u8);
-                    let mut err: Option<Error> = None;
-                    let exhausted =
-                        walk.for_each_alias(&path, None, &mut remaining_probes, |aliased| {
-                            let Ok(alias_abs) = AbsoluteSystemPath::from_std_path(&aliased) else {
-                                return ControlFlow::Continue(());
-                            };
-                            match is_excluded(alias_abs) {
-                                Ok(true) => return ControlFlow::Continue(()),
-                                Ok(false) => {}
-                                Err(e) => {
-                                    err = Some(e);
-                                    return ControlFlow::Break(());
-                                }
+                let relevant_targets: HashSet<&Path> = walk
+                    .pruned_aliases
+                    .iter()
+                    .filter(|(target, aliases)| {
+                        let walked_relevant = walk
+                            .entered_path
+                            .get(*target)
+                            .and_then(|p| AbsoluteSystemPath::from_std_path(p).ok())
+                            .and_then(|abs| effective_attrs_root.anchor(abs).ok())
+                            .is_some_and(|rel| {
+                                git_attrs.may_match_path_scoped_rule(rel.to_unix().as_str())
+                            });
+                        walked_relevant
+                            || aliases.iter().any(|alias| {
+                                AbsoluteSystemPath::from_std_path(alias)
+                                    .ok()
+                                    .and_then(|abs| effective_attrs_root.anchor(abs).ok())
+                                    .is_some_and(|rel| {
+                                        git_attrs.may_match_path_scoped_rule(rel.to_unix().as_str())
+                                    })
+                            })
+                    })
+                    .map(|(target, _)| target.as_path())
+                    .collect();
+
+                if !relevant_targets.is_empty() {
+                    for path in hashed_files {
+                        let mut has_relevant = false;
+                        let mut cur = path.as_path();
+                        while let Some(parent) = cur.parent() {
+                            if let Some(phys) = walk.canonical.get(parent)
+                                && relevant_targets.contains(phys.as_path())
+                            {
+                                has_relevant = true;
+                                break;
                             }
-                            let Ok(alias_attr_path) = effective_attrs_root.anchor(alias_abs) else {
-                                return ControlFlow::Continue(());
-                            };
-                            let alias_attr = git_attrs.resolve_text_attr_with(
-                                alias_attr_path.to_unix().as_str(),
-                                &mut outcome,
-                            );
-                            let bit = 1u8 << (alias_attr as u8);
-                            if (seen_attrs & bit) != 0 {
-                                return ControlFlow::Continue(());
-                            }
-                            if ignore_checker.is_ignored(alias_abs.as_std_path(), false) {
-                                return ControlFlow::Continue(());
-                            }
-                            match insert_discovered(&mut hashes, alias_abs) {
-                                Ok(true) => {
-                                    seen_attrs |= bit;
-                                    if seen_attrs == 0b1111 {
-                                        ControlFlow::Break(())
-                                    } else {
-                                        ControlFlow::Continue(())
+                            cur = parent;
+                        }
+                        if !has_relevant {
+                            continue;
+                        }
+                        let Ok(abs) = AbsoluteSystemPath::from_std_path(&path) else {
+                            continue;
+                        };
+                        let Ok(attr_path) = effective_attrs_root.anchor(abs) else {
+                            continue;
+                        };
+                        let walked_attr = git_attrs
+                            .resolve_text_attr_with(attr_path.to_unix().as_str(), &mut outcome);
+                        let mut seen_attrs = 1u8 << (walked_attr as u8);
+                        let mut err: Option<Error> = None;
+                        let exhausted =
+                            walk.for_each_alias(&path, None, &mut remaining_probes, |aliased| {
+                                let Ok(alias_abs) = AbsoluteSystemPath::from_std_path(&aliased)
+                                else {
+                                    return ControlFlow::Continue(());
+                                };
+                                match is_excluded(alias_abs) {
+                                    Ok(true) => return ControlFlow::Continue(()),
+                                    Ok(false) => {}
+                                    Err(e) => {
+                                        err = Some(e);
+                                        return ControlFlow::Break(());
                                     }
                                 }
-                                Ok(false) => ControlFlow::Continue(()),
-                                Err(e) => {
-                                    err = Some(e);
-                                    ControlFlow::Break(())
+                                let Ok(alias_attr_path) = effective_attrs_root.anchor(alias_abs)
+                                else {
+                                    return ControlFlow::Continue(());
+                                };
+                                let alias_attr = git_attrs.resolve_text_attr_with(
+                                    alias_attr_path.to_unix().as_str(),
+                                    &mut outcome,
+                                );
+                                let bit = 1u8 << (alias_attr as u8);
+                                if (seen_attrs & bit) != 0 {
+                                    return ControlFlow::Continue(());
                                 }
-                            }
-                        });
-                    if let Some(e) = err {
-                        return Err(e);
-                    }
-                    if exhausted {
-                        return Err(alias_recovery_budget_exceeded(&full_package_path));
+                                if ignore_checker.is_ignored(alias_abs.as_std_path(), false) {
+                                    return ControlFlow::Continue(());
+                                }
+                                match insert_discovered(&mut hashes, alias_abs) {
+                                    Ok(true) => {
+                                        seen_attrs |= bit;
+                                        if seen_attrs == 0b1111 {
+                                            ControlFlow::Break(())
+                                        } else {
+                                            ControlFlow::Continue(())
+                                        }
+                                    }
+                                    Ok(false) => ControlFlow::Continue(()),
+                                    Err(e) => {
+                                        err = Some(e);
+                                        ControlFlow::Break(())
+                                    }
+                                }
+                            });
+                        if let Some(e) = err {
+                            return Err(e);
+                        }
+                        if exhausted {
+                            return Err(alias_recovery_budget_exceeded(&full_package_path));
+                        }
                     }
                 }
             }
@@ -2997,6 +3034,85 @@ mod tests {
             hashed(),
             "CRLF-to-LF edit must change package hashes when an alias is -text"
         );
+    }
+
+    /// Uniform basename-only `.gitattributes` rules (`* text=auto`) apply
+    /// identically to every directory alias and must not consume the recovery
+    /// probe budget or fail on large trees with many pruned links.
+    #[cfg(unix)]
+    #[test]
+    fn test_uniform_gitattributes_does_not_exhaust_alias_probe_budget() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let data = turbo_root.join_component("adata");
+        data.create_dir_all().unwrap();
+        for i in 0..260 {
+            data.join_component(&format!("f_{i:03}.txt"))
+                .create_with_contents("line1\r\n")
+                .unwrap();
+        }
+        for i in 0..260 {
+            std::os::unix::fs::symlink(
+                "adata",
+                turbo_root.join_component(&format!("zalias_{i:03}")),
+            )
+            .unwrap();
+        }
+        turbo_root
+            .join_component(".gitattributes")
+            .create_with_contents("* text=auto\n")
+            .unwrap();
+
+        let hashes = get_package_file_hashes_without_git::<&str>(
+            &turbo_root,
+            &AnchoredSystemPathBuf::from_raw("").unwrap(),
+            &[],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        // 260 real files + 260 pruned symlink blobs + .gitattributes
+        assert_eq!(hashes.len(), 260 + 260 + 1);
+    }
+
+    /// Ignored self-links inside a directory with a visible sibling alias must
+    /// not be registered as recovery aliases or bypass the probe budget.
+    #[cfg(unix)]
+    #[test]
+    fn test_ignored_self_links_do_not_bypass_alias_probe_budget() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let data = package.join_component("adata");
+        data.create_dir_all().unwrap();
+        for i in 0..50 {
+            data.join_component(&format!("ig_{i:02}.log"))
+                .create_with_contents("ignored")
+                .unwrap();
+            std::os::unix::fs::symlink(".", data.join_component(&format!("self_{i:02}"))).unwrap();
+        }
+        data.join_component("keep.txt")
+            .create_with_contents("ok")
+            .unwrap();
+        std::os::unix::fs::symlink("adata", package.join_component("zalias")).unwrap();
+        package
+            .join_component(".gitignore")
+            .create_with_contents("*.log\nself_*\n")
+            .unwrap();
+
+        let hashes = get_package_file_hashes_without_git::<&str>(
+            &turbo_root,
+            &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+            &[],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut keys: Vec<_> = hashes.keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, [".gitignore", "adata/keep.txt", "zalias"]);
     }
 
     /// A nested pruned alias target (`zbuild -> mdata/build`) must still be

@@ -44,6 +44,14 @@ pub(crate) enum TextAttr {
 pub(crate) struct GitAttrs {
     search: Search,
     collection: MetadataCollection,
+    /// True if any `.gitattributes` pattern contains `/` with a glob in its
+    /// first path component (e.g. `**/foo/**`, `a*/**`), meaning any path could
+    /// have a path-scoped attribute rule that differs across directory aliases.
+    any_path_scoped: bool,
+    /// Sorted first path components of literal-prefixed path-scoped
+    /// `.gitattributes` patterns (e.g. `"adata"` for `adata/** text`). Empty
+    /// when all patterns are basename-only (`* text=auto`, `*.png binary`).
+    path_scoped_roots: Box<[String]>,
 }
 
 const BUF_SIZE: usize = 64 * 1024;
@@ -91,7 +99,39 @@ impl GitAttrs {
             return None;
         }
 
-        Some(Self { search, collection })
+        let (any_path_scoped, path_scoped_roots) =
+            scan_path_scoped_roots(gitattributes_path.as_std_path());
+
+        Some(Self {
+            search,
+            collection,
+            any_path_scoped,
+            path_scoped_roots,
+        })
+    }
+
+    /// Whether `.gitattributes` contains any path-scoped pattern (containing
+    /// `/`) that could assign different attributes to two directory aliases of
+    /// the same file. Uniform rules such as `* text=auto` or `*.txt text`
+    /// return `false`.
+    pub(crate) fn has_path_scoped_rules(&self) -> bool {
+        self.any_path_scoped || !self.path_scoped_roots.is_empty()
+    }
+
+    /// Whether `relative_path` (relative to the `.gitattributes` root) could be
+    /// affected by a path-scoped pattern in `.gitattributes`.
+    pub(crate) fn may_match_path_scoped_rule(&self, relative_path: &str) -> bool {
+        if self.any_path_scoped {
+            return true;
+        }
+        let first = relative_path
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or("");
+        self.path_scoped_roots
+            .binary_search_by(|r| r.as_str().cmp(first))
+            .is_ok()
     }
 
     /// Create a reusable `Outcome` for repeated calls to
@@ -155,6 +195,44 @@ impl GitAttrs {
 
         TextAttr::Unspecified
     }
+}
+
+/// Scans a `.gitattributes` file once to identify path-scoped patterns
+/// (patterns containing `/`), which are the only patterns that can evaluate
+/// differently under two directory aliases of the same file.
+fn scan_path_scoped_roots(path: &std::path::Path) -> (bool, Box<[String]>) {
+    let Ok(contents) = std::fs::read_to_string(path) else {
+        return (true, Box::new([]));
+    };
+    let mut any_path_scoped = false;
+    let mut roots = Vec::new();
+    for line in contents.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Quoted patterns can hold escaped characters or arbitrary prefixes;
+        // treat them conservatively as path-scoped.
+        if trimmed.starts_with('"') {
+            any_path_scoped = true;
+            break;
+        }
+        let Some(pattern) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        let normalized = pattern.trim_start_matches('/');
+        let Some((first, _rest)) = normalized.split_once('/') else {
+            continue;
+        };
+        if first.contains(['*', '?', '[', '\\']) {
+            any_path_scoped = true;
+            break;
+        }
+        roots.push(first.to_owned());
+    }
+    roots.sort();
+    roots.dedup();
+    (any_path_scoped, roots.into_boxed_slice())
 }
 
 /// Resolve cached attrs or load them from disk on demand.
