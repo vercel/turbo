@@ -7,8 +7,6 @@
 #![cfg(windows)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{
     fs,
     io::{ErrorKind, Read, Write},
@@ -20,8 +18,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use common::process_launcher::{CapturedProcess, Entrypoint, ProcessLauncher};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+use crate::common::process_launcher::{CapturedProcess, Entrypoint, ProcessLauncher};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const ENABLED: &str = r#"{"futureFlags":{"experimentalSetup":true}}"#;

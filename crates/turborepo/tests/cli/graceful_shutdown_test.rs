@@ -1,7 +1,5 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 #[cfg(unix)]
 mod unix {
     use std::{

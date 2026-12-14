@@ -6,8 +6,6 @@
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-mod common;
-
 use std::{
     fs,
     io::Write,
@@ -16,6 +14,8 @@ use std::{
 };
 
 use turborepo_tool_install::Tool;
+
+use crate::common;
 
 // A duplicate entry proves the hook removes only what it added, and a
 // non-ASCII entry that a console code page cannot corrupt it.

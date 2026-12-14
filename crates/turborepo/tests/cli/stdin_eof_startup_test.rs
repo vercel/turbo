@@ -1,7 +1,5 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{
     io::Read,
     path::Path,
@@ -10,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{combined_output, setup};
+use crate::common::{self, combined_output, setup};
 
 fn setup_stdin_eof_fixture() -> tempfile::TempDir {
     let tempdir = tempfile::tempdir().unwrap();

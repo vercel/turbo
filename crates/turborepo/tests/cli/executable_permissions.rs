@@ -1,12 +1,11 @@
 #![cfg(unix)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
-use common::{git, run_turbo};
 use serde_json::json;
+
+use crate::common::{self, git, run_turbo};
 
 fn fixture(root: &Path, enabled: bool, global: bool, explicit: bool, use_git: bool) {
     fs::write(

@@ -1,9 +1,7 @@
 #![cfg(unix)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::{run_turbo_with_closed_stderr, run_turbo_with_closed_stdout, setup};
+use crate::common::{run_turbo_with_closed_stderr, run_turbo_with_closed_stdout, setup};
 
 fn basic_monorepo() -> tempfile::TempDir {
     let tempdir = tempfile::tempdir().unwrap();
