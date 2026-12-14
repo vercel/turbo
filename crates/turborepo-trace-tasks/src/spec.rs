@@ -1127,6 +1127,7 @@ impl TaskSpec {
         self.uncertainties.extend(other.uncertainties);
         self.runs.extend(other.runs);
         self.definition.extend(other.definition);
+        self.written.extend(other.written);
         self.persistent |= other.persistent;
         self.parts.extend(other.parts);
     }
@@ -1176,6 +1177,7 @@ impl TaskSpec {
         sd(&mut self.uncertainties);
         sd(&mut self.runs);
         sd(&mut self.definition);
+        sd(&mut self.written);
     }
 
     /// Whether nothing at all is recorded.

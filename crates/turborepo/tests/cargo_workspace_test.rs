@@ -2395,7 +2395,6 @@ fn test_root_javascript_dependency_change_does_not_affect_cargo_tasks() {
 
 /// The fixture is outside the checkout, so rustup cannot see the repo's
 /// nightly override. Use the same toolchain that built the tests.
-#[cfg(unix)]
 fn inferred_test_run(dir: &Path, args: &[&str]) -> std::process::Output {
     let toolchain = active_rustup_toolchain().expect("test toolchain is managed by rustup");
     run_turbo_with_env(
@@ -2405,10 +2404,9 @@ fn inferred_test_run(dir: &Path, args: &[&str]) -> std::process::Output {
     )
 }
 
-/// The command of `acme#test` in a dry run, with `HEAD` as the base revision
+/// The `acme#test` task in a dry run, with `HEAD` as the base revision
 /// of the change.
-#[cfg(unix)]
-fn workspace_test_command(dir: &Path) -> String {
+fn workspace_test_task(dir: &Path) -> serde_json::Value {
     let output = inferred_test_run(dir, &["run", "acme#test", "--dry-run=json"]);
     assert!(output.status.success(), "dry run failed: {output:?}");
     let json: serde_json::Value =
@@ -2418,10 +2416,142 @@ fn workspace_test_command(dir: &Path) -> String {
         .iter()
         .find(|task| task["taskId"] == "acme#test")
         .expect("acme#test in graph");
-    task["command"].as_str().expect("a command").to_owned()
+    task.clone()
 }
 
-#[cfg(unix)]
+fn workspace_test_command(dir: &Path) -> String {
+    workspace_test_task(dir)["command"]
+        .as_str()
+        .expect("a command")
+        .to_owned()
+}
+
+#[cfg(windows)]
+#[test]
+fn test_inferred_workspace_test_tracks_drive_qualified_fixtures() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let fixture = dir.join("shared").join("input.txt");
+    fs::create_dir(dir.join("shared")).unwrap();
+    for path in [
+        fixture.display().to_string(),
+        fixture.display().to_string().replace('\\', "/"),
+        r"D:\dev\checkout\shared\input.txt".to_owned(),
+    ] {
+        fs::write(&fixture, "before").unwrap();
+        fs::write(
+            dir.join("crates/app/src/main.rs"),
+            format!(
+                r##"fn main() {{}}
+#[test] fn fixture() {{ std::fs::read_to_string(r#"{path}"#).unwrap(); }}"##
+            ),
+        )
+        .unwrap();
+        commit_changes(dir);
+        fs::write(&fixture, "after").unwrap();
+        assert_eq!(
+            workspace_test_command(dir),
+            "cargo test --workspace --locked --exclude lib-a",
+            "{path}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn test_inferred_workspace_test_keeps_root_listing_changes() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    fs::write(
+        dir.join("crates/app/src/main.rs"),
+        r#"fn main() {}
+#[test] fn root() { std::fs::read_dir("../..").unwrap(); }"#,
+    )
+    .unwrap();
+    commit_changes(dir);
+    fs::write(dir.join("new-fixture.txt"), "added").unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked --exclude lib-a"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn test_inferred_workspace_test_ignores_unrelated_tool_junction() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let tools = cargo_tempdir();
+    let state = dir.join(".turbo");
+    fs::create_dir_all(&state).unwrap();
+    create_directory_link(tools.path(), &state.join("bin"));
+    fs::write(dir.join("crates/app/src/main.rs"), "fn main() {}\n").unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked --exclude lib-a"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn test_inferred_workspace_test_falls_back_for_fixture_junctions() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates").join("app");
+    let actual = app.join("fixtures").join("actual");
+    fs::create_dir_all(&actual).unwrap();
+    fs::write(actual.join("data.txt"), "before").unwrap();
+    fs::write(
+        app.join("src/main.rs"),
+        r#"fn main() {}
+#[test] fn fixture() { std::fs::read_to_string("fixtures/alias/data.txt").unwrap(); }"#,
+    )
+    .unwrap();
+    fs::write(app.join(".gitignore"), "/fixtures/alias/\n").unwrap();
+    commit_changes(dir);
+    // Warm the graph while the alias is missing. The junction itself is
+    // ignored by Git, so the only change is to the file behind it.
+    fs::write(actual.join("data.txt"), "after").unwrap();
+    assert_eq!(workspace_test_command(dir), "<OPT OUT>");
+    create_directory_link(&actual, &app.join("fixtures").join("alias"));
+    for _ in 0..2 {
+        assert_eq!(
+            workspace_test_command(dir),
+            "cargo test --workspace --locked"
+        );
+    }
+}
+
+#[test]
+fn test_inferred_workspace_test_tracks_runtime_fixture_reads() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let app = dir.join("crates/app");
+    fs::create_dir_all(app.join("fixtures")).unwrap();
+    let fixture = app.join("fixtures/example.txt");
+    fs::write(&fixture, "initial").unwrap();
+    fs::write(
+        app.join("src/main.rs"),
+        r#"fn main() {}
+#[test]
+fn reads_fixture() {
+    std::fs::read_to_string("fixtures/example.txt").unwrap();
+}"#,
+    )
+    .unwrap();
+    commit_changes(dir);
+    fs::write(fixture, "changed").unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked --exclude lib-a"
+    );
+}
+
 #[test]
 fn test_inferred_workspace_test_keeps_test_inputs_out_of_normal_builds() {
     let tempdir = cargo_tempdir();
@@ -2443,41 +2573,103 @@ fn test_inferred_workspace_test_keeps_test_inputs_out_of_normal_builds() {
     );
 }
 
-#[cfg(unix)]
+#[test]
+fn test_inferred_workspace_test_runs_only_selected_integration_binaries() {
+    let tempdir = cargo_tempdir();
+    let dir = tempdir.path();
+    setup_cargo_pure_workspace(dir);
+    let tests = dir.join("crates/app/tests");
+    fs::create_dir_all(&tests).unwrap();
+    fs::write(tests.join("selected.rs"), "#[test] fn before() {}").unwrap();
+    fs::write(
+        tests.join("unrelated.rs"),
+        "#[test] fn unrelated() { panic!() }",
+    )
+    .unwrap();
+    commit_changes(dir);
+    fs::write(
+        tests.join("selected.rs"),
+        r#"#[test] fn after() { println!("selected ran"); }"#,
+    )
+    .unwrap();
+    let task = workspace_test_task(dir);
+    assert_eq!(
+        task["command"],
+        "cargo test --workspace --locked --exclude lib-a --test selected"
+    );
+    assert_eq!(
+        task["resolvedTaskDefinition"]["cargoTestBinaries"],
+        serde_json::json!({"app": ["selected"]})
+    );
+    let output = inferred_test_run(dir, &["run", "acme#test", "--", "--nocapture"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("selected ran"),
+        "{output:?}"
+    );
+
+    // A library root also selects its doctests. Cargo drops them under --test.
+    fs::write(
+        dir.join("crates/lib-a/src/lib.rs"),
+        "pub fn greeting() {}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        workspace_test_command(dir),
+        "cargo test --workspace --locked"
+    );
+}
+
 #[test]
 fn test_inferred_workspace_test_uses_cargos_active_targets() {
     let tempdir = cargo_tempdir();
     let dir = tempdir.path();
     setup_cargo_pure_workspace(dir);
-    let app = dir.join("crates/app");
-    let manifest = app.join("Cargo.toml");
+    let lib = dir.join("crates/lib-a");
+    let manifest = lib.join("Cargo.toml");
     let mut text = fs::read_to_string(&manifest).unwrap();
     text.push_str(
         "\n[features]\nextra = []\n[[test]]\nname = 'optional'\npath = \
          'checks/custom.rs'\nrequired-features = ['extra']\n",
     );
     fs::write(&manifest, &text).unwrap();
-    fs::create_dir_all(app.join("checks")).unwrap();
-    let target = app.join("checks/custom.rs");
+    fs::create_dir_all(lib.join("checks")).unwrap();
+    let target = lib.join("checks/custom.rs");
     fs::write(&target, "#[test] fn check() {}\n").unwrap();
     commit_changes(dir);
     fs::write(&target, "#[test] fn changed() {}\n").unwrap();
     assert_eq!(workspace_test_command(dir), "<OPT OUT>");
 
+    // Only app enables this feature. Excluding it before passing --test
+    // would make Cargo reject the target selected by the workspace graph.
+    let app = dir.join("crates/app/Cargo.toml");
+    let text = fs::read_to_string(&app).unwrap();
     fs::write(
-        manifest,
-        text.replace("extra = []", "extra = []\ndefault = ['extra']"),
+        app,
+        text.replace(
+            r#"path = "../lib-a""#,
+            r#"path = "../lib-a", features = ["extra"]"#,
+        ),
     )
     .unwrap();
     commit_changes(dir);
-    fs::write(target, "#[test] fn check() {}\n").unwrap();
+    fs::write(
+        target,
+        r#"#[test] fn check() { println!("optional ran"); }"#,
+    )
+    .unwrap();
     assert_eq!(
         workspace_test_command(dir),
-        "cargo test --workspace --locked --exclude lib-a"
+        "cargo test --workspace --locked"
+    );
+    let output = inferred_test_run(dir, &["run", "acme#test", "--", "--nocapture"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("optional ran"),
+        "{output:?}"
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn test_inferred_workspace_test_distinguishes_fixture_crates_from_member_targets() {
     let tempdir = cargo_tempdir();
@@ -2524,15 +2716,13 @@ fn test_inferred_workspace_test_distinguishes_fixture_crates_from_member_targets
     fs::write(&main, "#[test] fn demo() {}\n").unwrap();
     assert_eq!(
         workspace_test_command(dir),
-        "cargo test --workspace --locked --exclude lib-a"
+        "cargo test --workspace --locked --exclude lib-a --test demo"
     );
 }
 
 /// The inferred task that tests the whole workspace runs the crates whose
 /// tests the change can affect, and does not run when there is none. Without
-/// a change it runs every test. `turbo trace` selects the tests, so this is
-/// Unix only.
-#[cfg(unix)]
+/// a change it runs every test.
 #[test]
 fn test_inferred_workspace_test_runs_the_affected_crates() {
     let tempdir = cargo_tempdir();
@@ -2576,6 +2766,7 @@ fn test_inferred_workspace_test_runs_the_affected_crates() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(output.status.success(), "test failed: {combined}");
+    let combined = combined.replace('\\', "/");
     assert!(
         combined.contains("affected tests: acme#test runs the tests of 2 of 3 crates"),
         "the narrowing is reported: {combined}"

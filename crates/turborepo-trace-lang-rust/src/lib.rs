@@ -80,12 +80,18 @@ pub const APIS: &[ApiEntry] = &[
     ApiEntry::new(&[], "include_bytes", RefKind::Embed)
         .style(CallStyle::Macro)
         .base(BaseRule::FileDir),
+    ApiEntry::new(&["doc_comment"], "doctest", RefKind::Embed)
+        .style(CallStyle::Macro)
+        .base(BaseRule::FileDir),
     // Crate-root relative embeds.
     ApiEntry::new(&["include_dir"], "include_dir", RefKind::Embed)
         .style(CallStyle::Macro)
         .base(BaseRule::PackageRoot),
     ApiEntry::new(&["sqlx"], "migrate", RefKind::Embed)
         .style(CallStyle::Macro)
+        .base(BaseRule::PackageRoot),
+    ApiEntry::new(&["pest_derive"], "grammar", RefKind::Embed)
+        .style(CallStyle::Attribute)
         .base(BaseRule::PackageRoot),
     ApiEntry::new(&["rust_embed"], "folder", RefKind::Embed)
         .style(CallStyle::Attribute)
@@ -120,8 +126,10 @@ pub const APIS: &[ApiEntry] = &[
 /// language's `config_key`: a graph stored by an older model is not reused.
 /// (1: a crate's target directories are recorded for every file of the crate,
 /// also when the workspace's crate graph was the first to read the crate. 2:
-/// the toolchain file is an input of every file of a first-party crate.)
-const MODEL_VERSION: u32 = 2;
+/// the toolchain file is an input of every file of a first-party crate. 3:
+/// canonical parent lookups record ordinary directories as well as links.
+/// 4: module and embed resolution respects host-path confinement.)
+const MODEL_VERSION: u32 = 4;
 
 /// Where third-party crates live: the cargo registry, git checkouts and
 /// `vendor/`.
@@ -137,7 +145,8 @@ pub const ASSET_RULES: AssetRules = AssetRules {
 /// ([`names::names`]) and the test mark of its references
 /// (`RefFlags::TEST`). Part of [`Language::config_key`], so a change to it
 /// extracts every file again.
-const FACTS_VERSION: u32 = 3;
+/// Version 10 adds Pest grammars, doctest embeds, and macro-generated modules.
+const FACTS_VERSION: u32 = 10;
 
 /// Rust-specific options (cargo's flags). Including items and dependencies for
 /// every target is the shared [`TraceOptions::all_targets`] (`--all-targets`).

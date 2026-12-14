@@ -7,6 +7,7 @@
 //! | `mod x;` (with `#[path]`, `#[cfg_attr(…, path = …)]`, inside inline `mod a { … }`) | [`RefKind::Mod`], base [`MOD`] / [`MOD_PATH`] |
 //! | `include!`, `include_str!`, `include_bytes!` | [`RefKind::Embed`], Build, file dir (or crate root via `env!("CARGO_MANIFEST_DIR")`) |
 //! | `include_dir!`, `sqlx::migrate!`, `#[folder]` (rust-embed), `#[template(path)]` (askama) | [`RefKind::Embed`], Build, crate root / `templates/` |
+//! | `#[grammar = "..."]` (Pest) | [`RefKind::Embed`], Build, crate root then `src/` |
 //! | `insta::assert_*_snapshot!` | [`RefKind::FsRead`] of `snapshots/*.snap` next to the file |
 //! | `println!("cargo:rerun-if-changed=…")` | [`RefKind::FsRead`], Build, crate root |
 //! | `std::fs::read*`, `File::open`, `fs::read_dir`, `fs::metadata` (also tokio, async-std, fs-err) | Runtime; cwd-relative unless anchored |
@@ -21,7 +22,7 @@
 //! `Path::new`, `PathBuf::from`, `.join(…)`, `+` and top-level string
 //! `const`s/`static`s. Unknown parts become wildcards.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::HashMap, path::Path};
 
 use turborepo_trace_core::{
     Base, ExtractCx, Part, RawRef, RefFlags, RefKind, RefSink, Span, Specifier, Uncertainty,
@@ -50,6 +51,8 @@ pub const MOD: &str = "rust_mod";
 pub const MOD_PATH: &str = "rust_mod_path";
 /// Base anchor for paths relative to the package root (`CARGO_MANIFEST_DIR`).
 pub const CRATE_ROOT: &str = "crate_root";
+/// Pest looks for grammar files at the package root, then under `src/`.
+pub const PEST_GRAMMAR: &str = "pest_grammar";
 /// Base anchor for askama/rinja templates (`<crate>/templates`, or
 /// `askama.toml` dirs).
 pub const TEMPLATES: &str = "askama_templates";
@@ -76,6 +79,8 @@ const TRIGGERS: &[&[u8]] = &[
     b"migrate",
     b"template",
     b"folder",
+    b"grammar",
+    b"doctest",
     b"snapshot",
     b"read",
     b".file(",
@@ -220,6 +225,9 @@ enum Anchor {
     FileDir,
     /// `env!("CARGO_MANIFEST_DIR")`.
     CrateRoot,
+    /// The end of the canonical prefix, as a literal part and byte offset.
+    /// A later join can extend that literal or add new pattern parts.
+    CanonicalCrateRoot { part: usize, end: usize },
     /// `env!("OUT_DIR")`.
     OutDir,
 }
@@ -269,6 +277,63 @@ impl Ev {
         }
     }
 
+    fn canonicalize(mut self) -> Self {
+        let (part, end) = match &self.val {
+            Value::Str(path) => (0, path.len()),
+            Value::Pattern(parts) => match parts.last() {
+                Some(PatPart::Lit(tail)) => (parts.len() - 1, tail.len()),
+                // A join after a wildcard starts a new literal.
+                _ => (parts.len(), 0),
+            },
+            _ => return Self::unknown("unknown canonical path"),
+        };
+        self.anchor = Anchor::CanonicalCrateRoot { part, end };
+        self
+    }
+
+    fn canonical_parent(mut self, part: usize, end: usize) -> Self {
+        let (index, tail) = match &mut self.val {
+            Value::Str(path) => (0, path),
+            Value::Pattern(parts) => {
+                let index = parts.len().saturating_sub(1);
+                let Some(PatPart::Lit(tail)) = parts.last_mut() else {
+                    return Self::unknown("parent of a computed path");
+                };
+                (index, tail)
+            }
+            _ => return Self::unknown("parent of a computed path"),
+        };
+        // Only a slash starts a new component. Text like `.bak` extends
+        // the last component of the canonical path instead.
+        let offset = if part == index { end } else { 0 };
+        let Some(suffix) = tail.get(offset..) else {
+            return Self::unknown("unknown canonical prefix");
+        };
+        let start = if index == 0 && end == 0 {
+            Some(0)
+        } else {
+            suffix.find('/')
+        };
+        if let Some(start) = start
+            && let Some(parent) = Path::new(&suffix[start..]).parent()
+        {
+            // Rust skips trailing separators and dots before taking a parent.
+            tail.truncate(offset + start + parent.as_os_str().len());
+            tail.truncate(tail.trim_end_matches('/').len().max(offset));
+            if let Value::Pattern(parts) = self.val {
+                self.val = Value::pattern(parts);
+            }
+            return self;
+        }
+        // The climb reaches the canonical prefix. Resolve its links before
+        // climbing, or leave the path uncertain if the prefix is dynamic.
+        if index != 0 {
+            return Self::unknown("parent of a computed canonical path");
+        }
+        tail.truncate(end);
+        self.join(Self::str("..")).canonicalize()
+    }
+
     /// String concatenation (`concat!`, `format!`, `+`): the shared
     /// [`Anchored::concat`] (an anchor is only meaningful at the start).
     fn concat(self, b: Ev) -> Ev {
@@ -292,6 +357,7 @@ enum RelBase {
     FileDir,
     CrateRoot,
     Templates,
+    PestGrammar,
     /// The runtime working directory (crate root in tests and build scripts).
     Cwd,
 }
@@ -820,6 +886,13 @@ impl<'a> Rec<'a> {
                     k += 1;
                 }
             }
+            "grammar" if self.punct(j, b'=') => {
+                if let Some(s) = self.tok(j + 1).and_then(|t| t.text(self.src)) {
+                    let span = self.span(start, end.saturating_sub(1));
+                    self.attr_refs
+                        .push((Ev::str(s), RelBase::PestGrammar, span, Tri::True));
+                }
+            }
             "folder" if self.punct(j, b'=') => {
                 // rust-embed: relative to the crate root; `$CARGO_MANIFEST_DIR` interpolation.
                 if let Some(s) = self.tok(j + 1).and_then(|t| t.text(self.src)) {
@@ -861,6 +934,26 @@ impl<'a> Rec<'a> {
     // ---- items ----
 
     fn module<'s>(&mut self, i: usize, out: &mut RefSink<'s>) -> Option<usize> {
+        // A macro can substitute a module name (`mod $module;`). There is
+        // no literal file to resolve, but dropping the edge would claim that
+        // the module tree is complete.
+        if self.punct(i + 1, b'$') && self.ident(i + 2).is_some() && self.punct(i + 3, b';') {
+            if let Some(flags) = self.flags() {
+                let span = self.span(i, i + 3);
+                out.push(
+                    RawRef::new(RefKind::Mod, Specifier::Unknown, span)
+                        .with_base(Base::Language(MOD))
+                        .with_flags(flags)
+                        .with_uncertainty(Uncertainty::new(
+                            UncertaintyKind::ComputedSpecifier,
+                            span,
+                            "macro-generated module name",
+                        )),
+                );
+            }
+            self.pending = None;
+            return Some(i + 4);
+        }
         let name = self.ident(i + 1)?.to_owned();
         let j = i + 2;
         if self.punct(j, b';') {
@@ -1004,52 +1097,22 @@ impl<'a> Rec<'a> {
         let Some(name) = self.ident(at).map(str::to_owned) else {
             return;
         };
-        let lim = (i + MAX_ARG_TOKENS).min(self.toks.len());
-        let mut depth = 0usize;
-        let mut eq = None;
-        let mut end = None;
-        for j in at + 1..lim {
-            match self.toks[j].kind {
-                TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
-                TokKind::Punct(b')' | b']' | b'}') => {
-                    if depth == 0 {
-                        return;
-                    }
-                    depth -= 1;
-                }
-                TokKind::Punct(b'=') if depth == 0 && eq.is_none() => eq = Some(j),
-                TokKind::Punct(b';') if depth == 0 => {
-                    end = Some(j);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let (Some(eq), Some(end)) = (eq, end) else {
-            return;
-        };
-        // `==`, `=>`, `<=`, ... are not the binding `=`.
-        if self
-            .toks
-            .get(eq + 1)
-            .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'=' | b'>')))
-        {
-            return;
-        }
         // A binding behind a false `#[cfg]` must not shadow the live one.
         let Some(flags) = self.flags() else {
             return;
         };
-        let mut k = eq + 1;
-        let ev = self.expr(&mut k, end, 0);
-        if k != end {
-            return;
-        }
-        if matches!(ev.anchor, Anchor::CrateRoot | Anchor::FileDir) {
+        // The old binding is in scope in the initializer, but never after
+        // the declaration, even if we cannot evaluate its replacement.
+        let value = self.initializer(i, at);
+        self.consts.remove(&name);
+        let Some((ev, span)) = value else { return };
+        if matches!(
+            ev.anchor,
+            Anchor::CrateRoot | Anchor::CanonicalCrateRoot { .. } | Anchor::FileDir
+        ) {
             let n = path::normalize(ev.val.clone(), true);
             let file = (ev.anchor == Anchor::FileDir).then_some(self.file_name.as_str());
             if !anchor::is_trivial(&n, file) && anchor::has_static_prefix(&n) {
-                let span = self.span(eq + 1, end - 1);
                 let phase = if self.build_script {
                     turborepo_trace_core::Phase::Build
                 } else {
@@ -1066,6 +1129,44 @@ impl<'a> Rec<'a> {
         }
     }
 
+    fn initializer(&self, i: usize, at: usize) -> Option<(Ev, Span)> {
+        let lim = (i + MAX_ARG_TOKENS).min(self.toks.len());
+        let mut depth = 0usize;
+        let mut eq = None;
+        let mut end = None;
+        for j in at + 1..lim {
+            match self.toks[j].kind {
+                TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
+                TokKind::Punct(b')' | b']' | b'}') => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                }
+                TokKind::Punct(b'=') if depth == 0 && eq.is_none() => eq = Some(j),
+                TokKind::Punct(b';') if depth == 0 => {
+                    end = Some(j);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let (Some(eq), Some(end)) = (eq, end) else {
+            return None;
+        };
+        // `==`, `=>`, `<=`, ... are not the binding `=`.
+        if self
+            .toks
+            .get(eq + 1)
+            .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'=' | b'>')))
+        {
+            return None;
+        }
+        let mut k = eq + 1;
+        let ev = self.expr(&mut k, end, 0);
+        (k == end && eq + 1 < end).then(|| (ev, self.span(eq + 1, end - 1)))
+    }
+
     // ---- macros and calls ----
 
     fn qualifier(&self, i: usize) -> Option<&'a str> {
@@ -1080,7 +1181,7 @@ impl<'a> Rec<'a> {
         let close = self.matching(open);
         let span = self.span(i, close.min(self.toks.len().saturating_sub(1)));
         match name {
-            "include" | "include_str" | "include_bytes" => {
+            "include" | "include_str" | "include_bytes" | "doctest" => {
                 let Some(flags) = self.flags() else { return };
                 let args = self.args(open, close);
                 let ev = match args.first() {
@@ -1403,7 +1504,9 @@ impl<'a> Rec<'a> {
                         format!("{spec} is generated by the build script"),
                     ));
             }
-            Anchor::CrateRoot => (Base::Language(CRATE_ROOT), strip_root(ev.val)),
+            Anchor::CrateRoot | Anchor::CanonicalCrateRoot { .. } => {
+                (Base::Language(CRATE_ROOT), strip_root(ev.val))
+            }
             Anchor::FileDir => (Base::FileDir, ev.val),
             Anchor::Rel => {
                 if path::starts_absolute(&ev.val) {
@@ -1412,6 +1515,7 @@ impl<'a> Rec<'a> {
                     match rel {
                         RelBase::FileDir => (Base::FileDir, ev.val),
                         RelBase::CrateRoot => (Base::Language(CRATE_ROOT), ev.val),
+                        RelBase::PestGrammar => (Base::Language(PEST_GRAMMAR), ev.val),
                         RelBase::Templates => (Base::Language(TEMPLATES), ev.val),
                         RelBase::Cwd if test_cwd => (Base::Language(CRATE_ROOT), ev.val),
                         RelBase::Cwd => {
@@ -1506,6 +1610,18 @@ impl<'a> Rec<'a> {
             }
             ev = match (m, arg) {
                 ("join", Some(a)) => ev.join(a),
+                ("canonicalize", None)
+                    if self.punct(start + 2, b'(')
+                        && matches!(
+                            ev.anchor,
+                            Anchor::CrateRoot | Anchor::CanonicalCrateRoot { .. }
+                        ) =>
+                {
+                    ev.canonicalize()
+                }
+                ("parent", None) if let Anchor::CanonicalCrateRoot { part, end } = ev.anchor => {
+                    ev.canonical_parent(part, end)
+                }
                 ("parent", None) => match path::dirname(ev.val.clone(), ev.anchor != Anchor::Rel) {
                     Some(v) => Ev { val: v, ..ev },
                     None => Ev::unknown(self.text(start, *i)),

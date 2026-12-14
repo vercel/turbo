@@ -265,6 +265,8 @@ pub enum BoundariesDiagnostic {
         import: String,
         #[label("package imported here")]
         span: SourceSpan,
+        /// The import statement, where an `@boundaries-ignore` comment goes.
+        statement_span: SourceSpan,
         #[source_code]
         text: NamedSource<Arc<str>>,
     },
@@ -274,6 +276,8 @@ pub enum BoundariesDiagnostic {
         name: String,
         #[label("package imported here")]
         span: SourceSpan,
+        /// The import statement, where an `@boundaries-ignore` comment goes.
+        statement_span: SourceSpan,
         #[source_code]
         text: NamedSource<Arc<str>>,
     },
@@ -288,9 +292,17 @@ pub enum BoundariesDiagnostic {
         package_name: PackageName,
         #[label("file imported here")]
         span: SourceSpan,
+        /// The import statement, where an `@boundaries-ignore` comment goes.
+        statement_span: SourceSpan,
         #[source_code]
         text: NamedSource<Arc<str>>,
     },
+    #[error("ambient module matching work limit exceeded in package `{package}`")]
+    #[help(
+        "reduce wildcard declarations or import specifiers; unchecked wildcard matches are \
+         treated as undeclared dependencies"
+    )]
+    AmbientMatchingLimit { package: PackageName },
     #[error("failed to parse file {0}: {1}")]
     ParseError(AbsoluteSystemPathBuf, String),
     #[error("Circular package dependency detected: {cycle_path}")]
@@ -320,9 +332,21 @@ pub enum Error {
 impl BoundariesDiagnostic {
     pub fn path_and_span(&self) -> Option<(&AbsoluteSystemPath, SourceSpan)> {
         match self {
-            Self::ImportLeavesPackage { path, span, .. } => Some((path, *span)),
-            Self::PackageNotFound { path, span, .. } => Some((path, *span)),
-            Self::NotTypeOnlyImport { path, span, .. } => Some((path, *span)),
+            Self::ImportLeavesPackage {
+                path,
+                statement_span,
+                ..
+            } => Some((path, *statement_span)),
+            Self::PackageNotFound {
+                path,
+                statement_span,
+                ..
+            } => Some((path, *statement_span)),
+            Self::NotTypeOnlyImport {
+                path,
+                statement_span,
+                ..
+            } => Some((path, *statement_span)),
             Self::CircularDependency { .. } => None,
             _ => None,
         }
@@ -475,6 +499,13 @@ fn parse_with_comments(
 
 pub struct BoundariesChecker;
 
+/// The offset of the first character of the line that holds `offset`.
+fn line_start(contents: &str, offset: usize) -> usize {
+    contents[..offset.min(contents.len())]
+        .rfind('\n')
+        .map_or(0, |newline| newline + 1)
+}
+
 impl BoundariesChecker {
     /// Returns the underlying reason if an import has been marked as ignored.
     ///
@@ -540,15 +571,18 @@ impl BoundariesChecker {
         file_path: &AbsoluteSystemPath,
         file_patches: Vec<(SourceSpan, String)>,
     ) -> Result<(), Error> {
-        // Deduplicate and sort by offset
-        let file_patches = file_patches
-            .into_iter()
-            .map(|(span, patch)| (span.offset(), patch))
-            .collect::<BTreeMap<usize, String>>();
-
         let contents = file_path
             .read_to_string()
             .map_err(|_| Error::FileNotFound(file_path.to_owned()))?;
+
+        // A diagnostic span can start anywhere on its line (an import's
+        // specifier, the `require` of a call), but a comment can only go on a
+        // line of its own. Insert before the line that holds the span, and
+        // keep every span on that line on the one comment.
+        let file_patches = file_patches
+            .into_iter()
+            .map(|(span, patch)| (line_start(&contents, span.offset()), patch))
+            .collect::<BTreeMap<usize, String>>();
 
         let mut options = OpenOptions::new();
         options.read(true).write(true).truncate(true);
@@ -558,20 +592,10 @@ impl BoundariesChecker {
 
         let mut last_idx = 0;
         for (idx, reason) in file_patches {
-            let contents_before_span = &contents[last_idx..idx];
-
-            // Find the last newline before the span (note this is the index into the slice,
-            // not the full file)
-            let newline_idx = contents_before_span.rfind('\n');
-
-            // If newline exists, we write all the contents before newline
-            if let Some(newline_idx) = newline_idx {
-                file.write_all(&contents.as_bytes()[last_idx..(last_idx + newline_idx)])
-                    .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
-                file.write_all(b"\n")
-                    .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
-            }
-
+            // Everything up to the start of the line, including the newline
+            // that ends the previous one.
+            file.write_all(&contents.as_bytes()[last_idx..idx])
+                .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
             file.write_all(b"// @boundaries-ignore ")
                 .map_err(|_| Error::FileWrite(file_path.to_owned()))?;
             file.write_all(reason.as_bytes())
@@ -874,6 +898,14 @@ impl BoundariesChecker {
             result.warnings.extend(warnings);
         }
 
+        if ambient_modules.matching_limit_exceeded() {
+            result
+                .diagnostics
+                .push(BoundariesDiagnostic::AmbientMatchingLimit {
+                    package: package_name.clone(),
+                });
+        }
+
         for ext in &not_supported_extensions {
             result.warnings.push(format!(
                 "{ext} files are currently not supported, boundaries checks will not apply to them"
@@ -966,6 +998,11 @@ mod tests {
 
         assert_eq!(imports.len(), 1);
         assert_eq!(imports[0].specifier, "./helper.js");
+        assert_eq!(
+            &source[imports[0].span.start as usize..imports[0].span.end as usize],
+            "'./helper.js'",
+            "a diagnostic labels the specifier, whether it arrived by import or by require"
+        );
         assert_eq!(
             BoundariesChecker::get_ignored_comment(&comments, source, imports[0].statement_span)
                 .as_deref(),
@@ -1450,6 +1487,59 @@ mod tests {
     }
 
     #[test]
+    fn ambient_matching_limit_is_one_recoverable_diagnostic_per_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
+        let src = repo_root.join_components(&["packages", "app", "src"]);
+        src.create_dir_all().unwrap();
+        let prefix = "a".repeat(5000);
+        src.join_component("env.d.ts")
+            .create_with_contents(format!(r#"declare module "{prefix}*suffix";"#))
+            .unwrap();
+        for i in 0..2 {
+            src.join_component(&format!("attack{i}.ts"))
+                .create_with_contents(format!("import '{prefix}/missing{i}';"))
+                .unwrap();
+        }
+        src.join_component("valid.ts")
+            .create_with_contents("import './local';")
+            .unwrap();
+        let app = PackageName::from("app");
+        let graph = MockGraph::new(vec![app.clone()]);
+        let result = BoundariesChecker::check_boundaries(
+            &BoundariesContext {
+                repo_root,
+                pkg_dep_graph: &graph,
+                turbo_json_provider: &MockTurboJson,
+                root_boundaries_config: None,
+                filtered_pkgs: &HashSet::from([app.clone()]),
+            },
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(result.files_checked, 4);
+        assert_eq!(result.diagnostics.len(), 3);
+        assert_eq!(
+            result.diagnostics.iter().filter(|diagnostic| matches!(
+                diagnostic, BoundariesDiagnostic::AmbientMatchingLimit { package } if package == &app
+            )).count(),
+            1,
+        );
+        assert_eq!(
+            result
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| matches!(
+                    diagnostic,
+                    BoundariesDiagnostic::PackageNotFound { .. }
+                ))
+                .count(),
+            2,
+        );
+    }
+
+    #[test]
     fn check_boundaries_ignores_gitignored_files() {
         let tmp = tempfile::tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::new(tmp.path().to_str().unwrap()).unwrap();
@@ -1701,5 +1791,84 @@ mod tests {
             }
             _ => panic!("expected CircularDependency variants"),
         }
+    }
+
+    #[test]
+    fn a_diagnostic_patches_at_its_statement_not_its_specifier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let file = path.join_component("a.ts");
+        let d = BoundariesDiagnostic::PackageNotFound {
+            path: file,
+            name: "missing".into(),
+            span: SourceSpan::new(24.into(), 9),
+            statement_span: SourceSpan::new(0.into(), 40),
+            text: NamedSource::new("a.ts", Arc::from("")),
+        };
+        let (_, span) = d.path_and_span().expect("a patchable diagnostic");
+        assert_eq!(span.offset(), 0, "{span:?}");
+        assert_eq!(span.len(), 40, "{span:?}");
+    }
+
+    #[test]
+    fn patch_file_keeps_the_text_before_a_span_on_its_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = AbsoluteSystemPath::new(tmp.path().to_str().unwrap())
+            .unwrap()
+            .join_component("a.js");
+        path.create_with_contents(
+            "const first = 1;\nconst missing = require(\"undeclared-dependency\");\n",
+        )
+        .unwrap();
+
+        // A require() diagnostic points at the specifier, which starts partway
+        // through its line.
+        let specifier = "const first = 1;\nconst missing = require(".len();
+        BoundariesChecker::patch_file(
+            &path,
+            vec![(
+                SourceSpan::new(specifier.into(), "\"undeclared-dependency\"".len()),
+                "reason".to_string(),
+            )],
+        )
+        .unwrap();
+
+        assert_eq!(
+            path.read_to_string().unwrap(),
+            "const first = 1;\n// @boundaries-ignore reason\nconst missing = \
+             require(\"undeclared-dependency\");\n"
+        );
+    }
+
+    #[test]
+    fn patch_file_writes_one_comment_for_several_spans_on_a_line() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = AbsoluteSystemPath::new(tmp.path().to_str().unwrap())
+            .unwrap()
+            .join_component("a.js");
+        let line = "import \"one\"; import \"two\";\n";
+        path.create_with_contents(line).unwrap();
+
+        let first = "import ".len();
+        let second = line.find("import \"two\"").unwrap() + "import ".len();
+        BoundariesChecker::patch_file(
+            &path,
+            vec![
+                (
+                    SourceSpan::new(first.into(), "\"one\"".len()),
+                    "reason".to_string(),
+                ),
+                (
+                    SourceSpan::new(second.into(), "\"two\"".len()),
+                    "reason".to_string(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(
+            path.read_to_string().unwrap(),
+            format!("// @boundaries-ignore reason\n{line}")
+        );
     }
 }

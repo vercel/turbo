@@ -9,6 +9,14 @@ publish = false
 [lib]
 bench = false
 
+# Cargo builds binary targets even for a single `cargo test --test <name>`.
+# Keep CARGO_BIN_EXE_* valid in shell-based rustc wrappers.
+[[bin]]
+name = "trace_test_harness"
+path = "src/bin/trace_test_harness.rs"
+test = false
+bench = false
+
 [features]
 default = ["go", "rust"]
 # Go: the language plugin and the `go test` adapter.
@@ -59,14 +67,13 @@ turborepo-trace-lang-rust = { workspace = true, optional = true }
 turborepo-trace-lockfile = { workspace = true }
 turborepo-trace-store = { workspace = true }
 turborepo-trace-tasks = { workspace = true }
+usage = { package = "usage-rs", version = "=6.5.0" }
 xxhash-rust = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 # The tests set debug switches.
 turborepo-trace-core = { workspace = true, features = ["debug-knobs"] }
-# The test harness (`examples/harness.rs`): a command line over the library, for the tests.
-tempfile = { workspace = true }
-usage = { package = "usage-rs", version = "=6.5.0" }
 # The package-root parity test builds turbo's package graph (async).
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 

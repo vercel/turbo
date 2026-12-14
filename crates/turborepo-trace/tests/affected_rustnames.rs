@@ -173,6 +173,279 @@ fn read(path: &str) { std::fs::read_to_string(path).unwrap(); }"#,
 }
 
 #[test]
+fn a_canonical_fixture_directory_does_not_include_a_sibling_with_the_same_prefix() {
+    let r = repo();
+    r.write(
+        RENDER,
+        r#"#[test]
+fn render() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/render").canonicalize().unwrap();
+    std::fs::read_to_string(dir.join("one.txt")).unwrap();
+}"#,
+    );
+    r.write("fixtures/render/one.txt", "sample");
+    r.write("fixtures/render-other/one.txt", "unrelated");
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(r.affected("fixtures/render/one.txt"), [RENDER]);
+    assert_eq!(r.affected("fixtures/render-other/one.txt"), [""; 0]);
+}
+
+#[cfg(unix)]
+#[test]
+fn canonical_parent_follows_the_link_before_climbing() {
+    let r = repo();
+    r.write(
+        RENDER,
+        r#"#[test]
+fn render() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/alias").canonicalize().unwrap();
+    std::fs::read(dir.parent().unwrap().join("value.txt")).unwrap();
+}"#,
+    );
+    r.write("other/project/input.txt", "sample");
+    r.write("other/value.txt", "parent");
+    std::os::unix::fs::symlink("../other/project", r.root.join("fixtures/alias")).unwrap();
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(r.affected("other/value.txt"), [RENDER]);
+    assert_eq!(r.affected("fixtures/alias"), [RENDER]);
+    assert_eq!(r.affected("docs/notes.md"), [""; 0]);
+}
+
+#[cfg(unix)]
+#[test]
+fn canonical_parent_refreshes_when_a_directory_becomes_a_link() {
+    let r = repo();
+    r.write(
+        LOADER,
+        "pub fn load(_: &std::path::Path) -> String { String::new() }",
+    );
+    r.write(
+        RENDER,
+        r#"#[test]
+fn render() {
+    std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/alias").canonicalize().unwrap()
+        .parent().unwrap().join("value.txt")).unwrap();
+}"#,
+    );
+    let alias = r.root.join("fixtures/alias");
+    std::fs::create_dir(&alias).unwrap();
+    r.write("other/project/input.txt", "sample");
+    r.write("other/value.txt", "new");
+    r.write("fixtures/value.txt", "old");
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(r.affected("fixtures/value.txt"), [RENDER]);
+    assert!(r.affected("other/value.txt").is_empty());
+
+    std::fs::remove_dir(&alias).unwrap();
+    std::os::unix::fs::symlink("../other/project", &alias).unwrap();
+    r.run(&["graph", "build"], &[]);
+    r.write("other/value.txt", "changed");
+    r.write("changes.txt", "M\tother/value.txt\n");
+    let strict = r.run(
+        &[
+            "affected",
+            "--no-refresh",
+            "--strict",
+            "--tests",
+            "cargo-test",
+            "--changed-from",
+            "changes.txt",
+        ],
+        &[],
+    );
+    assert!(strict.lines().any(|path| path == RENDER), "{strict}");
+    assert_eq!(r.affected("other/value.txt"), [RENDER]);
+    assert!(r.affected("fixtures/value.txt").is_empty());
+
+    std::fs::remove_file(&alias).unwrap();
+    std::fs::create_dir(&alias).unwrap();
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(r.affected("fixtures/value.txt"), [RENDER]);
+    assert!(r.affected("other/value.txt").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn canonical_parent_removes_later_joins_lexically() {
+    let r = repo();
+    r.write(
+        RENDER,
+        r#"#[test]
+fn render() {
+    std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures").canonicalize().unwrap().join("alias")
+        .parent().unwrap().join("value.txt")).unwrap();
+}"#,
+    );
+    r.write("other/project/input.txt", "sample");
+    r.write("other/value.txt", "unrelated");
+    r.write("fixtures/value.txt", "actual");
+    std::os::unix::fs::symlink("../other/project", r.root.join("fixtures/alias")).unwrap();
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(r.affected("fixtures/value.txt"), [RENDER]);
+    assert!(r.affected("other/value.txt").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn canonical_parent_preserves_a_dynamic_filename() {
+    let r = repo();
+    // Isolate the pattern from the shared loader's unrelated computed read.
+    r.write(
+        LOADER,
+        "pub fn load(_: &std::path::Path) -> String { String::new() }",
+    );
+    r.write(
+        RENDER,
+        r#"fn render(case: &str) {
+    std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/alias").canonicalize().unwrap()
+        .parent().unwrap().join(format!("{case}.txt"))).unwrap();
+}
+#[test] fn example() { render("value"); }"#,
+    );
+    r.write("other/project/input.txt", "sample");
+    r.write("other/value.txt", "actual");
+    r.write("fixtures/value.txt", "unrelated");
+    std::os::unix::fs::symlink("../other/project", r.root.join("fixtures/alias")).unwrap();
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(r.affected("other/value.txt"), [RENDER]);
+    assert!(r.affected("fixtures/value.txt").is_empty());
+    assert!(r.affected("docs/notes.md").is_empty());
+}
+
+#[test]
+fn strict_selection_keeps_the_fixture_prefix_of_a_canonicalized_pattern() {
+    let r = repo();
+    // Strict mode would otherwise select every caller of the fixture loader.
+    r.write(
+        LOADER,
+        "pub fn load(_: &std::path::Path) -> String { String::new() }",
+    );
+    r.write(
+        RENDER,
+        r#"fn render(case: &str) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures").join(case).canonicalize().unwrap();
+    std::fs::read(dir.join("leaf").parent().unwrap().join("data.json")).unwrap();
+}
+#[test] fn example() { render("one"); }"#,
+    );
+    let input = "crates/report/fixtures/one/data.json";
+    r.write(input, "before");
+    r.run(&["graph", "build"], &[]);
+    r.write(input, "after");
+    let selected = |file: &str| {
+        r.write("changes.txt", &format!("M\t{file}\n"));
+        r.run(
+            &[
+                "affected",
+                "--strict",
+                "--tests",
+                "cargo-test",
+                "--changed-from",
+                "changes.txt",
+            ],
+            &[],
+        )
+        .lines()
+        .any(|path| path == RENDER)
+    };
+    assert!(selected(input));
+    assert!(!selected("docs/notes.md"));
+}
+
+#[test]
+fn a_shadowed_dynamic_directory_still_selects_its_fixture() {
+    let r = repo();
+    r.write(
+        LOADER,
+        "pub fn load(_: &std::path::Path) -> String { String::new() }",
+    );
+    r.write(
+        RENDER,
+        r#"fn render(case: &str) {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = dir.join(case).canonicalize().unwrap();
+    std::fs::read(dir.join("data.json")).unwrap();
+}
+#[test] fn example() { render("fixtures/one"); }"#,
+    );
+    let input = "crates/report/fixtures/one/data.json";
+    r.write(input, "before");
+    r.write("crates/report/data.json", "other");
+    r.run(&["graph", "build"], &[]);
+    r.write(input, "after");
+    r.write("changes.txt", &format!("M\t{input}\n"));
+    for strict in [false, true] {
+        let mut args = vec![
+            "affected",
+            "--tests",
+            "cargo-test",
+            "--changed-from",
+            "changes.txt",
+        ];
+        if strict {
+            args.push("--strict");
+        }
+        let result = r.run(&args, &[]);
+        assert!(
+            result.lines().any(|line| line == RENDER),
+            "strict={strict}: {result}"
+        );
+    }
+}
+
+#[test]
+fn canonical_pattern_parent_selects_edits_to_the_actual_input() {
+    let r = repo();
+    r.write(
+        LOADER,
+        "pub fn load(_: &std::path::Path) -> String { String::new() }",
+    );
+    r.write(
+        RENDER,
+        r#"fn render(case: &str) {
+    std::fs::read(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures").canonicalize().unwrap()
+        .join(format!("{case}/leaf/")).parent().unwrap().join("input.txt")).unwrap();
+}
+#[test] fn example() { render("render"); }"#,
+    );
+    r.write("fixtures/render/input.txt", "before");
+    r.run(&["graph", "build"], &[]);
+    r.write("fixtures/render/input.txt", "after");
+    r.write("changes.txt", "M\tfixtures/render/input.txt\n");
+    let doc: serde_json::Value = serde_json::from_str(&r.run(
+        &[
+            "affected",
+            "--tests",
+            "cargo-test",
+            "--changed-from",
+            "changes.txt",
+            "--format",
+            "selection",
+            "--mode",
+            "enforce",
+        ],
+        &[],
+    ))
+    .unwrap();
+    let selected: Vec<_> = doc["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|pkg| pkg["selected"].as_array().unwrap())
+        .map(|item| item["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(selected, [RENDER]);
+    assert!(r.affected("docs/notes.md").is_empty());
+}
+
+#[test]
 fn the_tests_of_a_crate_run_in_its_directory() {
     let r = repo();
     // The unit test passes `templates`, the integration test a directory below

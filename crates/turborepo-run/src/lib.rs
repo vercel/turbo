@@ -1711,6 +1711,7 @@ fn query_boundary_diagnostic(
             span,
             text: _,
             path,
+            ..
         } => turborepo_query_api::BoundaryDiagnostic {
             message,
             path: Some(path.to_string()),
@@ -1724,6 +1725,7 @@ fn query_boundary_diagnostic(
             span,
             text: _,
             path,
+            ..
         } => turborepo_query_api::BoundaryDiagnostic {
             message,
             path: Some(path.to_string()),
@@ -1816,7 +1818,8 @@ fn query_boundary_diagnostic(
                 reason: None,
             }
         }
-        turborepo_boundaries::BoundariesDiagnostic::CircularDependency { .. } => {
+        turborepo_boundaries::BoundariesDiagnostic::CircularDependency { .. }
+        | turborepo_boundaries::BoundariesDiagnostic::AmbientMatchingLimit { .. } => {
             turborepo_query_api::BoundaryDiagnostic {
                 message,
                 path: None,
