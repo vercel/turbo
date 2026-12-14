@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::fs;
 
-use common::{run_turbo, setup};
+use crate::common::{run_turbo, setup};
 
 #[test]
 fn test_input_directory_glob_causes_cache_miss() {

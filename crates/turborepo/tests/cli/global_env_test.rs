@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::{run_turbo, run_turbo_with_env, setup};
+use crate::common::{run_turbo, run_turbo_with_env, setup};
 
 fn setup_basic(dir: &std::path::Path) {
     setup::setup_integration_test(dir, "basic_monorepo", "npm@10.5.0", false).unwrap();

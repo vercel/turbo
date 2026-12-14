@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::fs;
 
-use common::{
+use crate::common::{
     combined_output, git, git_commit_staged_if_changed, run_turbo, run_turbo_with_env, setup,
 };
 

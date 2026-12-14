@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{fs, path::Path};
 
-use common::{combined_output, replace_turbo_json, run_turbo, run_turbo_with_env, setup};
+use crate::common::{combined_output, replace_turbo_json, run_turbo, run_turbo_with_env, setup};
 
 /// Get all task hashes as a sorted string. When the global hash (including
 /// env mode) changes, all task hashes change.

@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::fs;
 
-use common::{git, run_turbo, run_turbo_with_env, setup};
+use crate::common::{git, run_turbo, run_turbo_with_env, setup};
 
 /// Extract a hash from a log line like "cache miss, executing abc123def"
 fn extract_hash<'a>(output: &'a str, prefix: &str) -> &'a str {
@@ -185,7 +183,7 @@ fn test_excluded_inputs() {
     setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", true).unwrap();
 
     // Copy the special turbo.json with excluded inputs config
-    let src = common::manifest_dir()
+    let src = crate::common::manifest_dir()
         .join("../../turborepo-tests/integration/tests/run-caching/excluded-inputs/turbo.json");
     fs::copy(&src, tempdir.path().join("turbo.json")).unwrap();
     git(

@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{fs, path::Path};
 
-use common::{combined_output, run_turbo, setup};
+use crate::common::{combined_output, run_turbo, setup};
 
 fn build(root: &Path) -> String {
     let output = run_turbo(root, &["run", "build", "--output-logs=hash-only"]);

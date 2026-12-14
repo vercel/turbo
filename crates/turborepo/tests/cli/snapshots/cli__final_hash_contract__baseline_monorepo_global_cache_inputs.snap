@@ -1,5 +1,5 @@
 ---
-source: crates/turborepo/tests/final_hash_contract.rs
+source: crates/turborepo/tests/cli/final_hash_contract.rs
 expression: global_cache_inputs_contract(&json)
 ---
 rootKey=I can’t see ya, but I know you’re here

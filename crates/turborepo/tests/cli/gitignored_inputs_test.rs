@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::fs;
 
-use common::{git, replace_turbo_json, run_turbo, setup};
+use crate::common::{git, replace_turbo_json, run_turbo, setup};
 
 #[test]
 fn test_gitignored_file_in_explicit_inputs() {
