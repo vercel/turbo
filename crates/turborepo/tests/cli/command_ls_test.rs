@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::fs;
 
-use common::{git, run_turbo, run_turbo_with_env, setup};
+use crate::common::{git, run_turbo, run_turbo_with_env, setup};
 
 fn setup_task_input_affected_ls(dir: &std::path::Path, enabled: bool) {
     fs::write(
@@ -442,7 +440,7 @@ fn test_ls_closed_stdout_does_not_panic() {
         &["ls", "my-app", "--output=json"],
         &["query", "ls"],
     ] {
-        let (status, stderr) = common::run_turbo_with_closed_stdout(tempdir.path(), args);
+        let (status, stderr) = crate::common::run_turbo_with_closed_stdout(tempdir.path(), args);
         assert!(
             !stderr.contains("Turbo has crashed") && !stderr.contains("Broken pipe"),
             "turbo {args:?} reported a broken pipe: {stderr}"

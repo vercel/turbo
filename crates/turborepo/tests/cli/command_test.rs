@@ -1,13 +1,11 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::fs;
 
-use common::{run_turbo, setup, turbo_output_filters};
+use crate::common::{run_turbo, setup, turbo_output_filters};
 
 fn version_txt() -> String {
-    let path = common::manifest_dir().join("../../version.txt");
+    let path = crate::common::manifest_dir().join("../../version.txt");
     let contents = fs::read_to_string(&path).expect("failed to read version.txt");
     contents
         .lines()
@@ -51,7 +49,7 @@ fn test_parser_exits_before_starting_worker_pools() {
         (vec!["run", "--help"], 0, "Usage:".to_string()),
         (vec!["--bad-flag"], 1, "--bad-flag".to_string()),
     ] {
-        let output = common::run_turbo_with_env(
+        let output = crate::common::run_turbo_with_env(
             tempdir.path(),
             &args,
             &[
@@ -59,7 +57,7 @@ fn test_parser_exits_before_starting_worker_pools() {
                 ("TURBO_LOG_VERBOSITY", "info"),
             ],
         );
-        let combined = common::combined_output(&output);
+        let combined = crate::common::combined_output(&output);
         assert_eq!(output.status.code(), Some(code), "{args:?}: {combined}");
         assert!(combined.contains(&expected), "{args:?}: {combined}");
         assert!(
@@ -85,7 +83,7 @@ fn test_leading_run_flags_execute_task() {
             "--log-order=stream",
         ],
     );
-    let combined = common::combined_output(&output);
+    let combined = crate::common::combined_output(&output);
     assert_eq!(output.status.code(), Some(0), "{combined}");
     assert!(combined.contains("1 successful, 1 total"), "{combined}");
 }
@@ -106,7 +104,7 @@ fn test_leading_run_flags_help() {
             output.status.code(),
             Some(0),
             "{args:?}: {}",
-            common::combined_output(&output)
+            crate::common::combined_output(&output)
         );
         assert_eq!(output.stdout, explicit.stdout, "{args:?}");
     }
@@ -177,9 +175,9 @@ fn self_hosted_sso_login(remote_cache: &str) -> String {
     .unwrap();
     fs::write(repo.path().join("package.json"), "{}").unwrap();
     let config_dir = tempfile::tempdir().unwrap();
-    common::mock_turbo_config(config_dir.path());
+    crate::common::mock_turbo_config(config_dir.path());
 
-    let output = common::turbo_command(repo.path())
+    let output = crate::common::turbo_command(repo.path())
         .env("TURBO_CONFIG_DIR_PATH", config_dir.path())
         .args(["login", "--sso-team", "my-team"])
         .output()

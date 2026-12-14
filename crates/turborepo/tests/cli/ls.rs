@@ -1,4 +1,4 @@
-mod common;
+use crate::check_json_output;
 
 #[test]
 fn test_query() -> Result<(), anyhow::Error> {

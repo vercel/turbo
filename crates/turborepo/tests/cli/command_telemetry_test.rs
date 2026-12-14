@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::{mock_telemetry_config, turbo_command};
+use crate::common::{mock_telemetry_config, turbo_command};
 
 fn run_telemetry(config_dir: &std::path::Path, args: &[&str]) -> std::process::Output {
     let tempdir = tempfile::tempdir().unwrap();
