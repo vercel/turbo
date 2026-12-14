@@ -35,19 +35,6 @@ pub(super) fn is_inactive_token_error(error: &Error) -> bool {
     )
 }
 
-pub(super) fn is_auth_rejection_error(error: &Error) -> bool {
-    match error {
-        Error::APIError(turborepo_api_client::Error::InvalidToken { .. })
-        | Error::APIError(turborepo_api_client::Error::ForbiddenToken { .. }) => true,
-        Error::APIError(turborepo_api_client::Error::UnknownStatus { code, .. }) => {
-            code == "forbidden"
-        }
-        Error::APIError(turborepo_api_client::Error::ReqwestError(err))
-        | Error::ReqwestError(err) => err.status() == Some(reqwest::StatusCode::FORBIDDEN),
-        _ => false,
-    }
-}
-
 pub(super) fn valid_token_callback(
     message: &str,
     color_config: &ColorConfig,
@@ -138,7 +125,7 @@ where
     {
         Ok(Some(token)) => return Ok(Some(token)),
         Ok(None) => {}
-        Err(err) if is_auth_rejection_error(&err) => {}
+        Err(err) if err.is_auth_rejection() => {}
         Err(err) => return Err(err),
     }
 
@@ -162,7 +149,7 @@ where
     .await
     {
         Ok(result) => Ok(result),
-        Err(err) if is_auth_rejection_error(&err) => Ok(None),
+        Err(err) if err.is_auth_rejection() => Ok(None),
         Err(err) => Err(err),
     }
 }
@@ -581,6 +568,14 @@ mod tests {
         AbsoluteSystemPathBuf::try_from(tmp_dir.keep()).expect("Failed to create path")
     }
 
+    /// A response status the client saw without a body to parse, which arrives
+    /// as a transport error rather than an error code.
+    fn transport_error(status: reqwest::StatusCode) -> reqwest::Error {
+        reqwest::Response::from(http::Response::builder().status(status).body("").unwrap())
+            .error_for_status()
+            .unwrap_err()
+    }
+
     #[derive(Debug, thiserror::Error)]
     enum MockApiError {
         #[error("Empty token")]
@@ -703,6 +698,18 @@ mod tests {
                     url: "https://vercel.com/api/v5/user/tokens/current".to_string(),
                     message: "Not authorized".to_string(),
                 });
+            }
+
+            if token.expose() == "rejected-response-token" {
+                return Err(turborepo_api_client::Error::ReqwestError(transport_error(
+                    reqwest::StatusCode::FORBIDDEN,
+                )));
+            }
+
+            if token.expose() == "unavailable-token" {
+                return Err(turborepo_api_client::Error::ReqwestError(transport_error(
+                    reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                )));
             }
 
             Ok(turborepo_vercel_api::token::ResponseTokenMetadata {
@@ -1032,6 +1039,43 @@ mod tests {
             env::remove_var("TURBO_CONFIG_DIR_PATH");
             env::remove_var("VERCEL_CONFIG_DIR_PATH");
         }
+    }
+
+    #[tokio::test]
+    async fn test_reuse_existing_token_discards_token_rejected_by_a_bare_403() {
+        let api_client = MockApiClient::new();
+        let color_config = turborepo_ui::ColorConfig::new(false);
+
+        let reused = reuse_existing_token_with_recovery(
+            Token::existing("rejected-response-token".to_string()),
+            &api_client,
+            None,
+            None,
+            "Using existing Vercel login.",
+            &color_config,
+        )
+        .await
+        .unwrap();
+
+        assert!(reused.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_reuse_existing_token_propagates_an_unavailable_response() {
+        let api_client = MockApiClient::new();
+        let color_config = turborepo_ui::ColorConfig::new(false);
+
+        let result = reuse_existing_token_with_recovery(
+            Token::existing("unavailable-token".to_string()),
+            &api_client,
+            None,
+            None,
+            "Using existing Vercel login.",
+            &color_config,
+        )
+        .await;
+
+        assert!(result.is_err(), "{result:?}");
     }
 
     #[test]

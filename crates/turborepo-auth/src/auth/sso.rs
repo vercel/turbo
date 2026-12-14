@@ -10,10 +10,7 @@ use turborepo_types::Credential;
 use turborepo_ui::{ColorConfig, start_spinner};
 use url::Url;
 
-use super::login::{
-    is_auth_rejection_error, is_inactive_token_error, login_vercel_device_flow,
-    valid_token_callback,
-};
+use super::login::{is_inactive_token_error, login_vercel_device_flow, valid_token_callback};
 use crate::{
     Error, LoginOptions, Token,
     auth::{
@@ -113,11 +110,11 @@ async fn classify_existing_sso_token_with_recovery<T: Client + TokenClient>(
             .await
             {
                 Ok(result) => Ok(result),
-                Err(err) if is_auth_rejection_error(&err) => Ok(ExistingSSOTokenAction::Discard),
+                Err(err) if err.is_auth_rejection() => Ok(ExistingSSOTokenAction::Discard),
                 Err(err) => Err(err),
             }
         }
-        Err(err) if is_auth_rejection_error(&err) => {
+        Err(err) if err.is_auth_rejection() => {
             let Some(recovered_token) =
                 crate::auth::recover_token_after_forbidden(token.into_inner()).await?
             else {
@@ -137,7 +134,7 @@ async fn classify_existing_sso_token_with_recovery<T: Client + TokenClient>(
             .await
             {
                 Ok(result) => Ok(result),
-                Err(err) if is_auth_rejection_error(&err) => Ok(ExistingSSOTokenAction::Discard),
+                Err(err) if err.is_auth_rejection() => Ok(ExistingSSOTokenAction::Discard),
                 Err(err) => Err(err),
             }
         }

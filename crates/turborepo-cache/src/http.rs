@@ -380,7 +380,7 @@ impl HTTPCache {
         let rejected_token = api_auth.token.clone();
         match operation(api_auth).await {
             Ok(result) => Ok(result),
-            Err(turborepo_api_client::Error::UnknownStatus { code, .. }) if code == "forbidden" => {
+            Err(err) if err.is_auth_rejection() => {
                 if self
                     .try_refresh_token(access, &rejected_token, recover)
                     .await
@@ -391,9 +391,7 @@ impl HTTPCache {
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .clone();
                     match operation(refreshed_auth).await {
-                        Err(turborepo_api_client::Error::UnknownStatus { code, .. })
-                            if code == "forbidden" =>
-                        {
+                        Err(err) if err.is_auth_rejection() => {
                             self.disable_after_forbidden_for(access);
                             Err(CacheError::ForbiddenRemoteCacheWrite)
                         }
@@ -873,9 +871,7 @@ impl HTTPCache {
             turborepo_api_client::Error::ReqwestError(e) if e.is_connect() => {
                 CacheError::ConnectError
             }
-            turborepo_api_client::Error::UnknownStatus { code, .. } if code == "forbidden" => {
-                CacheError::ForbiddenRemoteCacheWrite
-            }
+            err if err.is_auth_rejection() => CacheError::ForbiddenRemoteCacheWrite,
             e => e.into(),
         }
     }
@@ -896,7 +892,7 @@ mod test {
     use turborepo_vercel_api_mock::start_test_server;
 
     use crate::{
-        CacheOpts, CacheSource, LazyScmState,
+        CacheError, CacheOpts, CacheSource, LazyScmState,
         http::{APIAuth, HTTPCache},
         test_cases::{TestCase, get_test_cases, validate_analytics},
     };
@@ -1531,6 +1527,119 @@ mod test {
             message: "expired".into(),
             backtrace: Backtrace::capture(),
         }
+    }
+
+    /// A 403 that reaches the caller as a transport error instead of a decoded
+    /// error code, which is how `login`, `link`, and the caching-status request
+    /// see one. Artifact requests decode their 403 in `handle_403`, so a
+    /// rejection from the cache service arrives here as
+    /// `UnknownStatus { code: "forbidden" }`, or as `InvalidJson` when the body
+    /// is not the API's error JSON.
+    fn transport_forbidden() -> turborepo_api_client::Error {
+        let response = reqwest::Response::from(
+            http::Response::builder()
+                .status(reqwest::StatusCode::FORBIDDEN)
+                .body("")
+                .unwrap(),
+        );
+        turborepo_api_client::Error::ReqwestError(response.error_for_status().unwrap_err())
+    }
+
+    fn unavailable() -> turborepo_api_client::Error {
+        let response = reqwest::Response::from(
+            http::Response::builder()
+                .status(reqwest::StatusCode::SERVICE_UNAVAILABLE)
+                .body("")
+                .unwrap(),
+        );
+        turborepo_api_client::Error::ReqwestError(response.error_for_status().unwrap_err())
+    }
+
+    #[test]
+    fn test_transport_forbidden_is_a_forbidden_write() {
+        let err = HTTPCache::convert_api_error("hash", transport_forbidden());
+        assert!(
+            matches!(err, CacheError::ForbiddenRemoteCacheWrite),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn test_unavailable_response_is_not_a_forbidden_write() {
+        let err = HTTPCache::convert_api_error("hash", unavailable());
+        assert!(
+            !matches!(err, CacheError::ForbiddenRemoteCacheWrite),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_transport_forbidden_recovers_and_retries() {
+        let cache = cache_with_token("expired-token");
+        let attempted_tokens = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let operation_tokens = attempted_tokens.clone();
+
+        let result = cache
+            .execute_with_token_refresh_and_recovery(
+                "hash",
+                move |auth| {
+                    let operation_tokens = operation_tokens.clone();
+                    async move {
+                        operation_tokens
+                            .lock()
+                            .unwrap()
+                            .push(auth.token.expose().to_string());
+                        if auth.token.expose() == "expired-token" {
+                            Err(transport_forbidden())
+                        } else {
+                            Ok("retried")
+                        }
+                    }
+                },
+                |current_token| async move {
+                    assert_eq!(current_token.expose(), "expired-token");
+                    Ok::<_, ()>(Some(Credential::from("refreshed-token".to_string())))
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result, "retried");
+        assert!(!cache.is_disabled());
+        assert_eq!(
+            *attempted_tokens.lock().unwrap(),
+            ["expired-token", "refreshed-token"]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unavailable_response_does_not_recover_the_token() {
+        let cache = cache_with_token("expired-token");
+        let recoveries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let recovery_count = recoveries.clone();
+
+        let error = cache
+            .execute_with_token_refresh_and_recovery(
+                "hash",
+                |_| async { Err::<(), _>(unavailable()) },
+                move |_| {
+                    recovery_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { Ok::<_, ()>(Some(Credential::from("refreshed-token".to_string()))) }
+                },
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(recoveries.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!cache.is_disabled());
+        assert_eq!(
+            cache.api_auth.lock().unwrap().token.expose(),
+            "expired-token"
+        );
+        assert!(
+            !matches!(error, CacheError::ForbiddenRemoteCacheWrite),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
