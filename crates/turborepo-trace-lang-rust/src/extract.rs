@@ -177,7 +177,7 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
 struct Scope {
     close: u8,
     /// Restore bindings shadowed by this block when its delimiter closes.
-    shadowed: HashMap<String, Option<(u64, Ev)>>,
+    shadowed: HashMap<String, Option<(u64, Option<usize>, Ev)>>,
     /// Index in `Rec::scopes` of the nearest enclosing lexical
     /// (non-transparent) scope, or `None` when inside only transparent
     /// `cfg_if!` token groups at file top level. Maintained in O(1) on push
@@ -416,7 +416,7 @@ struct Rec<'a> {
     file_test: bool,
     /// `#![cfg(test)]`: only a test build has the file.
     file_only_test: bool,
-    consts: HashMap<String, (u64, Ev)>,
+    consts: HashMap<String, (u64, Option<usize>, Ev)>,
     /// Monotonic generation stamped on constant insertions and glob imports so
     /// `use ...::*;` hides outer constants in O(1) without draining `consts`.
     const_gen: u64,
@@ -458,8 +458,22 @@ impl<'a> Rec<'a> {
         let floor = self.current_const_floor();
         self.consts
             .get(name)
-            .filter(|(const_gen, _)| *const_gen >= floor)
-            .map(|(_, ev)| ev)
+            .filter(|(const_gen, _, _)| *const_gen >= floor)
+            .map(|(_, _, ev)| ev)
+    }
+
+    /// Scope index of the parent module for a `super::` import from the current
+    /// position (`None` when the parent module is the file root, or `Err(())`
+    /// when not inside any inline module).
+    fn super_module_owner(&self) -> Result<Option<usize>, ()> {
+        let current_mod = self
+            .scopes
+            .iter()
+            .rposition(|s| s.mod_seg.is_some())
+            .ok_or(())?;
+        Ok(self.scopes[..current_mod]
+            .iter()
+            .rposition(|s| s.mod_seg.is_some()))
     }
 
     fn tok(&self, i: usize) -> Option<&'a Tok> {
@@ -1171,7 +1185,17 @@ impl<'a> Rec<'a> {
                     }
                 }
                 TokKind::Punct(b'*') => {
-                    if self.flags().is_some() && path.as_slice() != ["super"] {
+                    // Only `use super::*;` directly at the top of an inline
+                    // module before any local constant shadowing is guaranteed
+                    // to re-import the exact parent-module bindings already in
+                    // `self.consts`. Any other glob import advances the scope
+                    // generation floor in O(1).
+                    let preserves_parent = path.as_slice() == ["super"]
+                        && self
+                            .scopes
+                            .last()
+                            .is_some_and(|s| s.mod_seg.is_some() && s.shadowed.is_empty());
+                    if self.flags().is_some() && !preserves_parent {
                         self.const_gen += 1;
                         if let Some(owner) = self.scopes.last().and_then(|s| s.owner_scope) {
                             self.scopes[owner].min_const_gen = self.const_gen;
@@ -1217,9 +1241,18 @@ impl<'a> Rec<'a> {
         let Some(name) = path.last().cloned() else {
             return;
         };
-        let from_super = path.len() == 2 && path[0] == "super" && alias.is_none();
+        let unaliased = alias.is_none();
         let local = alias.unwrap_or_else(|| name.clone());
-        if self.flags().is_some() && !from_super {
+        let preserves_super = path.len() == 2
+            && path[0] == "super"
+            && unaliased
+            && self.super_module_owner().ok().is_some_and(|parent_mod| {
+                let floor = self.current_const_floor();
+                self.consts
+                    .get(&local)
+                    .is_some_and(|(g, owner, _)| *g >= floor && *owner == parent_mod)
+            });
+        if self.flags().is_some() && !preserves_super {
             self.temporary.remove(&local);
             if let Some(previous) = self.consts.remove(&local)
                 && let Some(owner) = self.scopes.last().and_then(|s| s.owner_scope)
@@ -1315,8 +1348,9 @@ impl<'a> Rec<'a> {
             }
         }
         if ev.val.as_str().is_some() || ev.anchor != Anchor::Rel {
+            let owner = self.scopes.last().and_then(|s| s.owner_scope);
             self.const_gen += 1;
-            self.consts.insert(name, (self.const_gen, ev));
+            self.consts.insert(name, (self.const_gen, owner, ev));
         }
     }
 

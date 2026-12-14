@@ -600,6 +600,39 @@ mod tests_named {
             "fs_read crate_root fixtures/data.txt [conditional] runtime",
         ]
     );
+
+    // When a child module defines its own same-named constant, a function-local
+    // `use super::FIXTURE;` or `use super::*;` imports the parent's constant
+    // rather than the child's decoy, so extraction must drop the decoy literal
+    // and retain computed-path uncertainty.
+    let shadowed_super = r#"
+const FIXTURE: &str = "fixtures/real.txt";
+mod child {
+    const FIXTURE: &str = "fixtures/decoy.txt";
+    #[test]
+    fn reads_parent_named() {
+        use super::FIXTURE;
+        std::fs::read(FIXTURE);
+    }
+    #[test]
+    fn reads_parent_glob() {
+        use super::*;
+        std::fs::read(FIXTURE);
+    }
+    #[test]
+    fn reads_child() {
+        std::fs::read(FIXTURE);
+    }
+}
+"#;
+    assert_eq!(
+        refs(shadowed_super),
+        [
+            "fs_read crate_root <unknown> [] runtime !computed_specifier",
+            "fs_read crate_root <unknown> [] runtime !computed_specifier",
+            "fs_read crate_root fixtures/decoy.txt [] runtime",
+        ]
+    );
 }
 
 #[test]
