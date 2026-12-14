@@ -47,8 +47,7 @@ enum Backend {
     Production,
     /// No Git at all.
     Manual,
-    /// Git, with a Git binary that cannot run, so every Git path fails and
-    /// hashing moves to the walk mid-run.
+    /// Git, forced to fail so every Git path moves to the walk mid-run.
     Fallback,
 }
 
@@ -151,9 +150,9 @@ struct Entry {
     tracked: bool,
     /// `body` is a link target rather than file contents.
     link: bool,
-    /// Written again after the commit, so a tracked entry starts dirty and an
-    /// untracked one exists at all.
-    after_commit: bool,
+    /// Replacement contents written after the commit so a tracked entry starts
+    /// dirty in the working tree.
+    dirty_body: Option<&'static str>,
     /// Listed in `.gitignore`.
     ignored: bool,
 }
@@ -164,7 +163,7 @@ const ENTRIES: &[Entry] = &[
         body: "target v1",
         tracked: true,
         link: false,
-        after_commit: false,
+        dirty_body: None,
         ignored: false,
     },
     Entry {
@@ -172,7 +171,7 @@ const ENTRIES: &[Entry] = &[
         body: "{}",
         tracked: true,
         link: false,
-        after_commit: false,
+        dirty_body: None,
         ignored: false,
     },
     Entry {
@@ -180,7 +179,7 @@ const ENTRIES: &[Entry] = &[
         body: "tracked v1",
         tracked: true,
         link: false,
-        after_commit: false,
+        dirty_body: None,
         ignored: false,
     },
     Entry {
@@ -188,7 +187,7 @@ const ENTRIES: &[Entry] = &[
         body: "dirty v1",
         tracked: true,
         link: false,
-        after_commit: false,
+        dirty_body: Some("dirty v2"),
         ignored: false,
     },
     Entry {
@@ -196,7 +195,7 @@ const ENTRIES: &[Entry] = &[
         body: "tracked and ignored v1",
         tracked: true,
         link: false,
-        after_commit: false,
+        dirty_body: None,
         ignored: true,
     },
     Entry {
@@ -204,7 +203,7 @@ const ENTRIES: &[Entry] = &[
         body: "../../shared/target.txt",
         tracked: true,
         link: true,
-        after_commit: false,
+        dirty_body: None,
         ignored: false,
     },
     Entry {
@@ -212,7 +211,7 @@ const ENTRIES: &[Entry] = &[
         body: "ignored v1",
         tracked: false,
         link: false,
-        after_commit: true,
+        dirty_body: None,
         ignored: true,
     },
     Entry {
@@ -220,7 +219,7 @@ const ENTRIES: &[Entry] = &[
         body: "untracked v1",
         tracked: false,
         link: false,
-        after_commit: true,
+        dirty_body: None,
         ignored: false,
     },
     Entry {
@@ -228,7 +227,7 @@ const ENTRIES: &[Entry] = &[
         body: "tracked.ts",
         tracked: false,
         link: true,
-        after_commit: true,
+        dirty_body: None,
         ignored: false,
     },
 ];
@@ -251,8 +250,8 @@ impl Fixture {
         root.join_component(".gitignore")
             .create_with_contents(ignored)
             .unwrap();
-        for entry in ENTRIES.iter().filter(|entry| !entry.after_commit) {
-            write(&root, entry);
+        for entry in ENTRIES.iter().filter(|entry| entry.tracked) {
+            write(&root, entry, entry.body);
         }
         for package in 1..packages {
             let dir = root.join_unix_path(
@@ -273,9 +272,28 @@ impl Fixture {
             test_utils::require_git_cmd(&root, &["add", "-f", entry.path]);
         }
         test_utils::commit_all(&root);
-        for entry in ENTRIES.iter().filter(|entry| entry.after_commit) {
-            write(&root, entry);
+        for entry in ENTRIES {
+            if !entry.tracked {
+                write(&root, entry, entry.body);
+            } else if let Some(dirty_body) = entry.dirty_body {
+                write(&root, entry, dirty_body);
+            }
         }
+        let dirty_output = std::process::Command::new("git")
+            .args(["diff", "--name-only"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(dirty_output.status.success());
+        let dirty_paths: Vec<&str> = std::str::from_utf8(&dirty_output.stdout)
+            .unwrap()
+            .lines()
+            .collect();
+        assert_eq!(
+            dirty_paths,
+            vec!["packages/a/src/dirty.ts"],
+            "fixture must start with a dirty tracked file"
+        );
         Self {
             _tmp: tmp,
             root,
@@ -283,7 +301,7 @@ impl Fixture {
         }
     }
 
-    fn scm(&self, backend: Backend) -> SCM {
+    fn scm(&self, backend: Backend, selection: Selection) -> SCM {
         let mut scm = match backend {
             Backend::Manual => SCM::Manual(FileHashMode::ContentOnly),
             _ => SCM::new(&self.root),
@@ -292,7 +310,16 @@ impl Fixture {
             let SCM::Git(git) = &mut scm else {
                 panic!("expected a git backend for the fallback")
             };
+            let _ = git.git_attrs();
             git.bin = self.root.join_component("missing-git");
+            if !selection.selects_default_files() {
+                // Explicit-only selections hash matched files in-process
+                // without spawning `git.bin`. Moving `git.root` outside the
+                // package forces `get_package_file_hashes_from_inputs` to fail
+                // on `self.root.anchor(&full_pkg_path)` and fall back to manual
+                // hashing mid-run.
+                git.root = self.root.join_component("not-a-parent");
+            }
         }
         scm
     }
@@ -306,7 +333,7 @@ impl Fixture {
     }
 
     fn hashes(&self, backend: Backend, selection: Selection) -> GitHashes {
-        let scm = self.scm(backend);
+        let scm = self.scm(backend, selection);
         let index = self.index(&scm, backend);
         let package = AnchoredSystemPathBuf::from_raw(PACKAGE).unwrap();
         if selection == Selection::Exact {
@@ -356,18 +383,18 @@ impl Fixture {
             .find(|entry| entry.path == path)
             .unwrap_or_else(|| panic!("{path} is not a fixture entry"));
         let _ = std::fs::remove_file(self.at(key).as_std_path());
-        write(&self.root, entry);
+        write(&self.root, entry, entry.dirty_body.unwrap_or(entry.body));
     }
 }
 
-fn write(root: &AbsoluteSystemPath, entry: &Entry) {
+fn write(root: &AbsoluteSystemPath, entry: &Entry, body: &str) {
     let path = root.join_unix_path(RelativeUnixPathBuf::new(entry.path).unwrap());
     path.ensure_dir().unwrap();
     if entry.link {
         let _ = std::fs::remove_file(path.as_std_path());
-        std::os::unix::fs::symlink(entry.body, path.as_std_path()).unwrap();
+        std::os::unix::fs::symlink(body, path.as_std_path()).unwrap();
     } else {
-        path.create_with_contents(entry.body).unwrap();
+        path.create_with_contents(body).unwrap();
     }
 }
 
@@ -535,13 +562,13 @@ fn package_count_picks_the_repo_index_without_changing_the_selection() {
     let at_threshold = Fixture::new(REPO_INDEX_THRESHOLD);
     assert!(
         small
-            .scm(Backend::PerPackageGit)
+            .scm(Backend::PerPackageGit, Selection::Default)
             .build_repo_index(small.packages)
             .is_none()
     );
     assert!(
         at_threshold
-            .scm(Backend::PerPackageGit)
+            .scm(Backend::PerPackageGit, Selection::Default)
             .build_repo_index(at_threshold.packages)
             .is_some()
     );
