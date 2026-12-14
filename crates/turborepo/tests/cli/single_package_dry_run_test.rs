@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::fs;
 
-use common::{git, run_turbo, setup, turbo_output_filters};
+use crate::common::{git, run_turbo, setup, turbo_output_filters};
 
 #[test]
 fn test_single_package_dry_run() {

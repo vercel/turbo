@@ -8,11 +8,9 @@
 //! built with one.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{fs, path::Path};
 
-use common::setup;
+use crate::common::setup;
 
 const AMBIENT_CARGO_LAYOUT_ENV: &[&str] = &[
     "CARGO_HOME",
@@ -132,7 +130,7 @@ fn run_turbo_with_env(
 ) -> std::process::Output {
     let (home, cargo_home) = isolated_cargo_environment(dir);
     let config_dir = tempfile::tempdir().expect("failed to create config tempdir");
-    let mut command = common::turbo_command(dir);
+    let mut command = crate::common::turbo_command(dir);
     for name in ambient_cargo_layout_env_keys() {
         command.env_remove(name);
     }
@@ -154,7 +152,7 @@ fn run_turbo_with_env(
 }
 
 fn shared_cargo_build_dir() -> std::path::PathBuf {
-    let build_dir = common::integration_toolchain_cache_dir("cargo").join("build");
+    let build_dir = crate::common::integration_toolchain_cache_dir("cargo").join("build");
     fs::create_dir_all(&build_dir).unwrap();
     build_dir
 }
@@ -194,8 +192,8 @@ fn commit_changes(dir: &Path) {
         )
         .unwrap();
     }
-    common::git(dir, &["add", "."]);
-    common::git(dir, &["commit", "-m", "Test changes", "--quiet"]);
+    crate::common::git(dir, &["add", "."]);
+    crate::common::git(dir, &["commit", "-m", "Test changes", "--quiet"]);
 }
 
 fn setup_cargo_pure_workspace(dir: &Path) {
@@ -1646,7 +1644,7 @@ fn test_pure_cargo_workspace_rejects_malformed_package_json() {
     fs::write(tempdir.path().join("package.json"), "{").unwrap();
 
     let output = run_turbo(tempdir.path(), &["build", "--dry-run=json"]);
-    let combined = common::combined_output(&output);
+    let combined = crate::common::combined_output(&output);
     assert!(
         !output.status.success(),
         "malformed package.json must not be treated as absent: {combined}"
@@ -2779,7 +2777,7 @@ fn test_inferred_workspace_test_runs_the_affected_crates() {
         !combined.contains("deps/other-"),
         "an unaffected crate is not tested: {combined}"
     );
-    common::git(dir, &["checkout", "--", "crates/lib-a/src/lib.rs"]);
+    crate::common::git(dir, &["checkout", "--", "crates/lib-a/src/lib.rs"]);
 
     // A change of `app` can affect its tests only.
     fs::write(
@@ -2791,7 +2789,7 @@ fn test_inferred_workspace_test_runs_the_affected_crates() {
         workspace_test_command(dir),
         "cargo test --workspace --locked --exclude lib-a --exclude other"
     );
-    common::git(dir, &["checkout", "--", "crates/app/src/main.rs"]);
+    crate::common::git(dir, &["checkout", "--", "crates/app/src/main.rs"]);
 
     // A change that can affect no test: the task has no command.
     fs::write(dir.join("NOTES.md"), "Notes.\n").unwrap();

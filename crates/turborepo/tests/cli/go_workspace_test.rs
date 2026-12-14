@@ -4,8 +4,6 @@
     allow(clippy::expect_used, clippy::unwrap_used, clippy::print_stderr)
 )]
 
-mod common;
-
 use std::{fs, path::Path, sync::OnceLock};
 #[cfg(unix)]
 use std::{
@@ -13,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use common::setup;
+use crate::common::setup;
 
 const AMBIENT_GO_ENV: &[&str] = &[
     "AR",
@@ -81,7 +79,7 @@ fn setup_go_e2e_workspace(dir: &Path) {
 fn shared_go_caches() -> &'static Path {
     static CACHES: OnceLock<std::path::PathBuf> = OnceLock::new();
     CACHES
-        .get_or_init(|| common::integration_toolchain_cache_dir("go"))
+        .get_or_init(|| crate::common::integration_toolchain_cache_dir("go"))
         .as_path()
 }
 
@@ -106,7 +104,7 @@ fn run_turbo_with_env_and_go_caches(
     caches: &Path,
 ) -> std::process::Output {
     let config_dir = tempfile::tempdir().expect("failed to create config tempdir");
-    let mut command = common::turbo_command(dir);
+    let mut command = crate::common::turbo_command(dir);
     for name in AMBIENT_GO_ENV {
         command.env_remove(name);
     }
@@ -233,7 +231,7 @@ impl GoWatchGuard {
         for name in AMBIENT_GO_ENV {
             command.env_remove(name);
         }
-        for name in common::ambient_turbo_env_keys() {
+        for name in crate::common::ambient_turbo_env_keys() {
             command.env_remove(name);
         }
         command
@@ -758,7 +756,7 @@ fn test_go_package_names_preserve_major_versions_without_aliases() {
     assert!(
         !alias.status.success(),
         "{module_path} must not select {name}: {}",
-        common::combined_output(&alias)
+        crate::common::combined_output(&alias)
     );
 
     let output = run_go(&root.join("apps/api"), &["list", "-json", "."]);
@@ -1158,8 +1156,8 @@ fn test_affected_colocated_packages_include_both_dependency_chains() {
         }"#,
     )
     .unwrap();
-    common::git(dir, &["add", "."]);
-    common::git(
+    crate::common::git(dir, &["add", "."]);
+    crate::common::git(
         dir,
         &[
             "commit",
@@ -1224,8 +1222,8 @@ fn test_affected_go_tasks_do_not_cross_independent_modules() {
 }"#,
     )
     .unwrap();
-    common::git(tempdir.path(), &["add", "."]);
-    common::git(
+    crate::common::git(tempdir.path(), &["add", "."]);
+    crate::common::git(
         tempdir.path(),
         &["commit", "-m", "add independent module", "--quiet"],
     );
@@ -1307,7 +1305,7 @@ fn test_go_watch_rediscovers_workspace_members_with_repository_local_caches() {
         &tempdir.path().join("go.work"),
         b"go 1.22\n\nuse (\n\t./apps/api\n\t./apps/worker\n\t./packages/lib\n)\n",
     );
-    common::git(
+    crate::common::git(
         tempdir.path(),
         &[
             "add",
@@ -1316,7 +1314,7 @@ fn test_go_watch_rediscovers_workspace_members_with_repository_local_caches() {
             "apps/worker/main.go",
         ],
     );
-    common::git(
+    crate::common::git(
         tempdir.path(),
         &["commit", "-m", "add worker module", "--quiet"],
     );
@@ -1537,7 +1535,7 @@ fn test_go_versioned_default_binaries_match_go_and_do_not_hash_into_dependents()
         }
         let output = run_turbo(root, &["run", "build", "--log-order=grouped"]);
         assert_command_success(&output, &format!("{stage} versioned Go build"));
-        let combined = common::combined_output(&output);
+        let combined = crate::common::combined_output(&output);
         for (task, _, _, _) in cases {
             let expected = format!("{}:build: {status}", task.strip_suffix("#build").unwrap());
             assert!(

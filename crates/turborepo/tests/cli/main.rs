@@ -13,7 +13,13 @@ mod harness;
 
 use harness::common;
 
+mod cargo_workspace_test;
 mod command_query_test;
+mod go_workspace_test;
+mod invalid_package_json_test;
+mod lockfile_new_package_test;
+mod package_manager_test;
+mod prune_test;
 mod query;
 mod query_experimental_ci_test;
 mod query_plan_test;
@@ -29,3 +35,10 @@ mod setup_lock_affected_test;
 mod setup_run_ecosystems;
 mod setup_run_journey;
 mod setup_windows_cancellation_test;
+mod single_package_dry_run_test;
+mod single_package_graph_test;
+mod single_package_run_test;
+mod single_package_with_deps_test;
+mod task_filter_package_scope_test;
+mod unnamed_packages_test;
+mod uv_workspace_test;

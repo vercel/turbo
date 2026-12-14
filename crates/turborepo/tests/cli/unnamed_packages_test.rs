@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::{run_turbo, setup, turbo_output_filters};
+use crate::common::{run_turbo, setup, turbo_output_filters};
 
 #[test]
 fn test_unnamed_packages_are_filtered() {
