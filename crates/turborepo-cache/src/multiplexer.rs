@@ -33,6 +33,7 @@ pub struct CacheMultiplexer {
     stores: Vec<StoreTier>,
     local: Option<(Arc<FSCache>, CacheActions)>,
     remote: Option<(Arc<HTTPCache>, CacheActions)>,
+    scm_state: LazyScmState,
 }
 
 impl CacheMultiplexer {
@@ -118,6 +119,7 @@ impl CacheMultiplexer {
             stores,
             local: fs_cache.map(|fs| (fs, opts.cache.local)),
             remote: http_cache.map(|http| (http, opts.cache.remote)),
+            scm_state,
         })
     }
 
@@ -127,6 +129,7 @@ impl CacheMultiplexer {
             stores,
             local: None,
             remote: None,
+            scm_state: LazyScmState::resolved(None),
         }
     }
 
@@ -153,6 +156,11 @@ impl CacheMultiplexer {
         files: &[AnchoredSystemPathBuf],
         duration: u64,
     ) -> Result<(), CacheError> {
+        // Explicit writes wait for SCM provenance; fetch backfill calls
+        // ArtifactStore::put directly because startup fetches (such as
+        // task-access config restore) can run before SCM resolution starts.
+        self.scm_state.get_resolved().await;
+
         let targets: Vec<&StoreTier> = self
             .stores
             .iter()
@@ -1535,6 +1543,87 @@ mod tests {
                 "local-slow",
             ),
             1
+        );
+
+        handle.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn remote_fetch_backfill_does_not_wait_for_unresolved_scm_state() -> Result<()> {
+        let (port, handle) = start_mock().await;
+
+        let repo_root = tempdir()?;
+        let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
+        let file = AnchoredSystemPathBuf::from_raw("out/config.json")?;
+        std::fs::create_dir_all(root.resolve(&file).parent().unwrap())?;
+        std::fs::write(root.resolve(&file), r#"{"tasks":{}}"#)?;
+
+        let hash = "unresolved-scm-backfill";
+        let seeder = test_multiplexer(&both_write_opts(), &root, port);
+        seeder
+            .put(&root, hash, std::slice::from_ref(&file), 15)
+            .await?;
+
+        std::fs::remove_file(root.join_components(&[
+            ".turbo",
+            "cache",
+            &format!("{hash}.tar.zst"),
+        ]))?;
+        std::fs::remove_file(root.resolve(&file))?;
+
+        let unresolved_scm = LazyScmState::new();
+        let startup_cache = CacheMultiplexer::new(
+            &both_write_opts(),
+            &root,
+            Some(APIClient::new(
+                format!("http://localhost:{port}"),
+                Some(Duration::from_secs(200)),
+                None,
+                "2.0.0",
+                true,
+            )?),
+            Some(APIAuth {
+                team_id: Some("my-team".to_string()),
+                token: Credential::from("my-token".to_string()),
+                team_slug: None,
+            }),
+            None,
+            unresolved_scm.clone(),
+        )?;
+
+        let (metadata, files) =
+            tokio::time::timeout(Duration::from_secs(2), startup_cache.fetch(&root, hash))
+                .await
+                .expect("remote fetch backfill must not deadlock waiting on unresolved SCM state")?
+                .expect("remote hit expected");
+        assert_eq!(metadata.source, CacheSource::Remote);
+        assert_eq!(files, vec![file.clone()]);
+        assert_eq!(std::fs::read(root.resolve(&file))?, br#"{"tasks":{}}"#);
+        assert_eq!(
+            startup_cache.exists(hash).await?.unwrap().source,
+            CacheSource::Local
+        );
+
+        let resolver = unresolved_scm.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            resolver.resolve(Some(crate::CacheScmState {
+                sha: Some("abc123".to_string()),
+                dirty_hash: None,
+            }));
+        });
+        startup_cache
+            .put(&root, "put-waits-for-scm", std::slice::from_ref(&file), 5)
+            .await?;
+        assert_eq!(
+            startup_cache
+                .exists("put-waits-for-scm")
+                .await?
+                .unwrap()
+                .sha
+                .as_deref(),
+            Some("abc123")
         );
 
         handle.abort();

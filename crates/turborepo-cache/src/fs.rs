@@ -458,7 +458,6 @@ impl ArtifactStore for FSCache {
         let key = key.to_owned();
         let artifact = Arc::clone(artifact);
         Box::pin(async move {
-            fs.scm_state.get_resolved().await;
             tokio::task::spawn_blocking(move || fs.put_archive(&key, &artifact, duration))
                 .await??;
             Ok(())
@@ -477,7 +476,6 @@ impl ArtifactStore for FSCache {
         let key = key.to_owned();
         let files = files.to_vec();
         Box::pin(async move {
-            fs.scm_state.get_resolved().await;
             tokio::task::spawn_blocking(move || fs.put(&anchor, &key, &files, duration)).await??;
             Ok(())
         })
