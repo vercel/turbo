@@ -9,7 +9,6 @@ mod zstd_sink;
 use std::backtrace::Backtrace;
 
 pub use create::CacheWriter;
-pub(crate) use create::generate_temp_path;
 pub use restore::CacheReader;
 pub use restore_manifest::{ManifestTooLarge, RestoreManifest};
 use thiserror::Error;

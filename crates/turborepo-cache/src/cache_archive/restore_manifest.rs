@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf, IntoUnix, RelativeUnixPath};
 
 use super::Error;
-use crate::cache_archive::generate_temp_path;
+use crate::format::generate_temp_path;
 
 /// Version of what a manifest records. Only a manifest of this version
 /// records symlinks and directories as well as regular files (version 0
