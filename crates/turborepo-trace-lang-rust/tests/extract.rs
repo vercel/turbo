@@ -352,6 +352,86 @@ fn canonical_parents_distinguish_joined_leaves_from_filename_suffixes() {
 }
 
 #[test]
+fn paths_follow_block_scope_and_do_not_leak_into_other_functions() {
+    let src = r#"
+fn one() {
+    let path = "outer.txt";
+    { let path = "inner.txt"; std::fs::read(path); }
+    std::fs::read(path);
+}
+fn two(path: &str) { std::fs::read(path); }
+"#;
+    assert_eq!(
+        refs(src),
+        [
+            "fs_read cwd inner.txt [] runtime !cwd_dependent",
+            "fs_read cwd outer.txt [] runtime !cwd_dependent",
+            "fs_read cwd <unknown> [] runtime !computed_specifier",
+        ]
+    );
+}
+
+#[test]
+fn fresh_temporary_paths_do_not_hide_repository_reads() {
+    let src = r#"
+#[test] fn example() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("out/result.txt");
+    std::fs::read(&file);
+    std::fs::read_dir(tmp.path());
+    let file = "fixtures/result.txt";
+    std::fs::read(file);
+    std::fs::read(tmp.path().join(env!("CARGO_MANIFEST_DIR")).join("real.txt"));
+}
+"#;
+    assert_eq!(
+        refs(src),
+        [
+            "fs_read crate_root fixtures/result.txt [] runtime",
+            "fs_read crate_root real.txt [] runtime",
+        ]
+    );
+}
+
+#[test]
+fn uncertain_bindings_never_turn_a_repository_read_into_a_temporary_read() {
+    for code in [
+        "let mut file = tmp.path().join(\"out\"); file = other; std::fs::read(file);",
+        r#"let mut part = "child"; part = "../escape"; std::fs::read(tmp.path().join(part));"#,
+        r#"std::os::unix::fs::symlink("fixture", &file); std::fs::read(file);"#,
+        "for file in paths { std::fs::read(file); }",
+        "let (file, _) = paths; std::fs::read(file);",
+        "paths.map(|file| std::fs::read(file));",
+        "let file = std::env::temp_dir().join(\"input\"); std::fs::read(file);",
+    ] {
+        let src = format!(
+            r#"fn f() {{
+            let tmp = tempfile::TempDir::new().unwrap();
+            let file = tmp.path().join("out");
+            {code}
+        }}"#
+        );
+        assert_eq!(refs(&src).len(), 1, "{code}");
+    }
+}
+
+#[test]
+fn possible_escapes_from_temporary_directories_are_not_discarded() {
+    for path in [
+        "tmp.path().join(name)",
+        "tmp.path().join(\"../outside\")",
+        "tmp.path().parent().unwrap()",
+        "tmp.path().join(\"C:/outside\")",
+        "tmp.path().join(\"..\\\\outside\")",
+        "tmp.path().canonicalize().unwrap()",
+    ] {
+        let src =
+            format!("fn f() {{ let tmp = tempfile::tempdir().unwrap(); std::fs::read({path}); }}");
+        assert_eq!(refs(&src).len(), 1, "{path}");
+    }
+}
+
+#[test]
 fn runtime_reads() {
     let src = r#"
 use std::fs::read_to_string as rts;

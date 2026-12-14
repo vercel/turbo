@@ -22,7 +22,11 @@
 //! `Path::new`, `PathBuf::from`, `.join(…)`, `+` and top-level string
 //! `const`s/`static`s. Unknown parts become wildcards.
 
-use std::{cell::RefCell, collections::HashMap, path::Path};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use turborepo_trace_core::{
     Base, ExtractCx, Part, RawRef, RefFlags, RefKind, RefSink, Span, Specifier, Uncertainty,
@@ -143,6 +147,7 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
                 file_test: false,
                 file_only_test: false,
                 consts: HashMap::new(),
+                temporary: HashSet::new(),
                 fs_alias: HashMap::new(),
                 qual_alias: HashMap::new(),
                 insta: None,
@@ -168,6 +173,8 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
 #[derive(Clone, Debug)]
 struct Scope {
     close: u8,
+    /// Restore bindings shadowed by this block when its delimiter closes.
+    shadowed: HashMap<String, Option<Ev>>,
     cfg: Tri,
     test: bool,
     /// Only a test build has what is inside ([`AttrInfo::only_test`]).
@@ -221,6 +228,9 @@ struct Ev {
 enum Anchor {
     /// No anchor: interpreted by the API (file dir, crate root or cwd).
     Rel,
+    /// A fresh `tempfile` directory. Never infer this for the shared OS temp
+    /// directory.
+    Temporary,
     /// The directory of the current file (`file!()`).
     FileDir,
     /// `env!("CARGO_MANIFEST_DIR")`.
@@ -337,6 +347,9 @@ impl Ev {
     /// String concatenation (`concat!`, `format!`, `+`): the shared
     /// [`Anchored::concat`] (an anchor is only meaningful at the start).
     fn concat(self, b: Ev) -> Ev {
+        if self.anchor == Anchor::Temporary || b.anchor == Anchor::Temporary {
+            return Self::unknown("formatted temporary path");
+        }
         let (a, ea) = self.into_shared();
         let (b, eb) = b.into_shared();
         Ev::from_shared(a.concat(b), ea.or(eb))
@@ -345,6 +358,18 @@ impl Ev {
     /// `Path::join`: the shared [`Anchored::join`] with [`JoinStyle::Reset`]
     /// (an absolute or anchored argument replaces the base).
     fn join(self, b: Ev) -> Ev {
+        if self.anchor == Anchor::Temporary && b.anchor == Anchor::Rel {
+            // Path::join can replace its base. Keep only literal children on
+            // both Unix and Windows, regardless of the host doing the trace.
+            if b.val.as_str().is_some_and(|s| {
+                !s.contains([':', '\\'])
+                    && !s.starts_with('/')
+                    && !s.split('/').any(|part| part == "..")
+            }) {
+                return self;
+            }
+            return Self::unknown("possible escape from temporary directory");
+        }
         let (a, ea) = self.into_shared();
         let (b, eb) = b.into_shared();
         Ev::from_shared(a.join(b, JoinStyle::Reset), ea.or(eb))
@@ -376,6 +401,8 @@ struct Rec<'a> {
     /// `#![cfg(test)]`: only a test build has the file.
     file_only_test: bool,
     consts: HashMap<String, Ev>,
+    /// Temporary paths are only trusted within straight-line code.
+    temporary: HashSet<String>,
     /// `use std::fs::read_to_string as rts;` → `rts` = (`fs`,
     /// `read_to_string`).
     fs_alias: HashMap<String, (String, String)>,
@@ -557,6 +584,19 @@ impl<'a> Rec<'a> {
         let mut i = 0usize;
         while i < n {
             let t = self.toks[i];
+            // Blocks, closure parameters and patterns can introduce bindings
+            // that the simple `let name = ...` evaluator cannot see.
+            if !self.temporary.is_empty()
+                && (matches!(t.kind, TokKind::Punct(b'{' | b'}' | b'|' | b'#'))
+                    || (self.keyword(i, "let")
+                        && (self.ident(i + 1).is_none() || !self.punct(i + 2, b'=')))
+                    || matches!(
+                        self.ident(i),
+                        Some("symlink" | "symlink_file" | "symlink_dir" | "hard_link")
+                    ))
+            {
+                self.temporary.clear();
+            }
             match t.kind {
                 TokKind::Punct(b'#') => {
                     if self.punct(i + 1, b'[') {
@@ -586,7 +626,15 @@ impl<'a> Rec<'a> {
                     if let Some(k) = self.scopes.iter().rev().take(4).position(|s| s.close == c) {
                         let keep = self.scopes.len() - 1 - k;
                         let chain = self.scopes.get(keep).and_then(|s| s.chain);
-                        self.scopes.truncate(keep);
+                        for scope in self.scopes.drain(keep..).rev() {
+                            for (name, previous) in scope.shadowed {
+                                if let Some(value) = previous {
+                                    self.consts.insert(name, value);
+                                } else {
+                                    self.consts.remove(&name);
+                                }
+                            }
+                        }
                         if c == b'}' {
                             self.last_closed = Some((i, chain));
                         }
@@ -661,6 +709,7 @@ impl<'a> Rec<'a> {
         }
         self.scopes.push(Scope {
             close,
+            shadowed: HashMap::new(),
             cfg,
             test,
             only_test,
@@ -1104,8 +1153,25 @@ impl<'a> Rec<'a> {
         // The old binding is in scope in the initializer, but never after
         // the declaration, even if we cannot evaluate its replacement.
         let value = self.initializer(i, at);
-        self.consts.remove(&name);
+        self.temporary.remove(&name);
+        let previous = self.consts.remove(&name);
+        if (previous.is_some() || value.is_some())
+            && let Some(scope) = self.scopes.last_mut()
+        {
+            scope.shadowed.entry(name.clone()).or_insert(previous);
+        }
         let Some((ev, span)) = value else { return };
+        if ev.anchor == Anchor::Temporary {
+            if self.keyword(i, "let")
+                && at == i + 1
+                && self.punct(at + 1, b'=')
+                && self.pending_active().is_none_or(|p| p.cfg.is_none())
+                && ev.val.as_str().is_some()
+            {
+                self.temporary.insert(name);
+            }
+            return;
+        }
         if matches!(
             ev.anchor,
             Anchor::CrateRoot | Anchor::CanonicalCrateRoot { .. } | Anchor::FileDir
@@ -1449,6 +1515,13 @@ impl<'a> Rec<'a> {
             return;
         };
         let ev = self.eval_range(a, b);
+        if ev.anchor == Anchor::Temporary
+            && ev.val.as_str().is_some()
+            && matches!(e.kind, RefKind::FsRead | RefKind::FsReadDir)
+            && !self.build_script
+        {
+            return;
+        }
         let base = match e.base {
             api::BaseRule::PackageRoot => RelBase::CrateRoot,
             api::BaseRule::FileDir => RelBase::FileDir,
@@ -1489,6 +1562,7 @@ impl<'a> Rec<'a> {
         let test_cwd = self.build_script || self.state().1;
         let mut uncertainty = None;
         let (base, val) = match ev.anchor {
+            Anchor::Temporary => (Base::Cwd, Value::unknown("temporary path")),
             Anchor::OutDir => {
                 let rest = match &ev.val {
                     Value::Str(s) => s.clone(),
@@ -1609,7 +1683,23 @@ impl<'a> Rec<'a> {
                 *i = close + 1;
             }
             ev = match (m, arg) {
+                ("join", Some(a))
+                    if ev.anchor == Anchor::Temporary
+                        && a.anchor == Anchor::Rel
+                        && !(*i == start + 5
+                            && self
+                                .tok(start + 3)
+                                .is_some_and(|t| matches!(t.kind, TokKind::Str(_)))) =>
+                {
+                    Ev::unknown("dynamic temporary path")
+                }
                 ("join", Some(a)) => ev.join(a),
+                ("path" | "unwrap" | "expect" | "as_path" | "to_path_buf", _)
+                    if ev.anchor == Anchor::Temporary && self.punct(start + 2, b'(') =>
+                {
+                    ev
+                }
+                _ if ev.anchor == Anchor::Temporary => Ev::unknown("transformed temporary path"),
                 ("canonicalize", None)
                     if self.punct(start + 2, b'(')
                         && matches!(
@@ -1719,6 +1809,14 @@ impl<'a> Rec<'a> {
                         .len()
                         .checked_sub(2)
                         .map_or(("", last), |k| (segs[k], last));
+                    if close == open + 1
+                        && matches!(
+                            segs.as_slice(),
+                            ["tempfile", "tempdir"] | ["tempfile", "TempDir", "new"]
+                        )
+                    {
+                        return Ev::anchored(Anchor::Temporary);
+                    }
                     return match callee {
                         ("Path" | "PathBuf" | "String" | "OsStr" | "OsString", _)
                         | (_, "Path" | "PathBuf") => match self.args(open, close).first() {
@@ -1727,6 +1825,9 @@ impl<'a> Rec<'a> {
                         },
                         _ => Ev::unknown(self.text(start, (*i).min(end))),
                     };
+                }
+                if segs.len() == 1 && self.temporary.contains(last) {
+                    return Ev::anchored(Anchor::Temporary);
                 }
                 if segs.len() == 1
                     && let Some(c) = self.consts.get(last)

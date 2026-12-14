@@ -154,6 +154,30 @@ fn what_the_tests_of_a_crate_name_selects_only_them() {
 }
 
 #[test]
+fn reading_a_fresh_temporary_file_does_not_select_sibling_tests() {
+    let r = repo();
+    r.write(LOADER, "pub fn load() {}");
+    r.write(REPORT, "pub fn report() {}");
+    r.write(
+        RENDER,
+        r#"#[test] fn render() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.txt");
+        std::fs::read_to_string(path).unwrap();
+        std::fs::read_to_string("fixtures/data.txt").unwrap();
+    }"#,
+    );
+    r.write("crates/report/tests/sibling.rs", "#[test] fn sibling() {}");
+    r.write("crates/report/fixtures/data.txt", "input");
+    r.run(&["graph", "build"], &[]);
+    assert_eq!(
+        r.affected("crates/report/tests/sibling.rs"),
+        ["crates/report/tests/sibling.rs"]
+    );
+    assert_eq!(r.affected("crates/report/fixtures/data.txt"), [RENDER]);
+}
+
+#[test]
 fn a_formatted_fixture_path_does_not_select_sibling_directories() {
     let r = repo();
     r.write(

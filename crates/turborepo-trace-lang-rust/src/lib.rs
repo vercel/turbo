@@ -146,7 +146,8 @@ pub const ASSET_RULES: AssetRules = AssetRules {
 /// (`RefFlags::TEST`). Part of [`Language::config_key`], so a change to it
 /// extracts every file again.
 /// Version 10 adds Pest grammars, doctest embeds, and macro-generated modules.
-const FACTS_VERSION: u32 = 10;
+/// Version 11 scopes path bindings and recognizes fresh temporary directories.
+const FACTS_VERSION: u32 = 11;
 
 /// Rust-specific options (cargo's flags). Including items and dependencies for
 /// every target is the shared [`TraceOptions::all_targets`] (`--all-targets`).
