@@ -1,5 +1,5 @@
 ---
-source: crates/turborepo/tests/prune_test.rs
+source: crates/turborepo/tests/cli/prune_test.rs
 expression: "inventory_tree(&out.join(\"full\"))"
 ---
 .npmrc	file	196da013f9ded0fa	rw

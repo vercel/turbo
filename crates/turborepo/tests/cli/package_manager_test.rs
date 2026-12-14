@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::fs;
 
-use common::{combined_output, run_turbo_with_env, setup};
+use crate::common::{combined_output, run_turbo_with_env, setup};
 
 fn get_package_manager(dir: &std::path::Path) -> String {
     let output = run_turbo_with_env(dir, &["config"], &[("TURBO_LOG_VERBOSITY", "off")]);
@@ -256,11 +254,11 @@ fn test_vlt_transitive_workspace_link_selects_consumer_in_affected() {
     );
     write("packages/base/index.js", "export const b = 1;\n".into());
 
-    common::git(dir, &["init", "-b", "main"]);
-    common::git(dir, &["config", "user.email", "test@example.com"]);
-    common::git(dir, &["config", "user.name", "Test"]);
-    common::git(dir, &["add", "."]);
-    common::git(dir, &["commit", "-m", "initial"]);
+    crate::common::git(dir, &["init", "-b", "main"]);
+    crate::common::git(dir, &["config", "user.email", "test@example.com"]);
+    crate::common::git(dir, &["config", "user.name", "Test"]);
+    crate::common::git(dir, &["add", "."]);
+    crate::common::git(dir, &["commit", "-m", "initial"]);
 
     // Modify only `packages/is-number/index.js`: `app` must be selected by
     // `--affected`.

@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::fs;
 
-use common::{setup_lockfile_test, turbo_command};
+use crate::common::{setup_lockfile_test, turbo_command};
 
 #[test]
 fn test_new_package_in_lockfile_filter() {

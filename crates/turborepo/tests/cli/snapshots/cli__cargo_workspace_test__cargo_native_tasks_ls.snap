@@ -1,5 +1,5 @@
 ---
-source: crates/turborepo/tests/cargo_workspace_test.rs
+source: crates/turborepo/tests/cli/cargo_workspace_test.rs
 expression: "json[\"packages\"][0][\"tasks\"]"
 ---
 {
