@@ -181,15 +181,14 @@ impl HTTPCache {
             remote_cache_opts.is_some_and(|o| o.enforce_signature_key_length());
 
         let signer_verifier = if wants_signature {
-            let authenticator = ArtifactSignatureAuthenticator {
-                team_id: api_auth
+            let authenticator = ArtifactSignatureAuthenticator::from_env(
+                api_auth
                     .team_id
                     .as_deref()
                     .unwrap_or_default()
                     .as_bytes()
                     .to_vec(),
-                secret_key_override: None,
-            };
+            );
 
             if let Err(e) = authenticator.validate_key_length()
                 && matches!(e, SignatureError::SignatureKeyTooShort { .. })
@@ -957,6 +956,7 @@ mod test {
     use crate::{
         CacheOpts, CacheSource, LazyScmState,
         http::{APIAuth, HTTPCache},
+        signature_authentication::{ArtifactSignatureAuthenticator, SignatureError},
         test_cases::{TestCase, get_test_cases, validate_analytics},
     };
 
@@ -2429,24 +2429,31 @@ mod test {
             let lock = SIGNATURE_KEY_ENV_LOCK
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // SAFETY: serialized by SIGNATURE_KEY_ENV_LOCK across all tests that
-            // touch TURBO_REMOTE_CACHE_SIGNATURE_KEY.
+            Self::write(value);
+            Self { _lock: lock }
+        }
+
+        /// Replaces the key while the lock is held, to model a key that is
+        /// edited after the store that signs with it has been built.
+        fn replace(&self, value: Option<&str>) {
+            Self::write(value);
+        }
+
+        // SAFETY: every caller holds SIGNATURE_KEY_ENV_LOCK, which serializes
+        // writes across all tests that touch the signing key.
+        fn write(value: Option<&str>) {
             unsafe {
                 match value {
                     Some(v) => std::env::set_var("TURBO_REMOTE_CACHE_SIGNATURE_KEY", v),
                     None => std::env::remove_var("TURBO_REMOTE_CACHE_SIGNATURE_KEY"),
                 }
             }
-            Self { _lock: lock }
         }
     }
 
     impl Drop for SignatureKeyEnvGuard {
         fn drop(&mut self) {
-            // SAFETY: lock is still held until Self is dropped.
-            unsafe {
-                std::env::remove_var("TURBO_REMOTE_CACHE_SIGNATURE_KEY");
-            }
+            Self::write(None);
         }
     }
 
@@ -2624,5 +2631,151 @@ mod test {
         // The flag should not force an error when no key exists at all.
         // It only enforces minimum length on keys that ARE set.
         assert!(result.is_ok());
+    }
+
+    const BUILD_TIME_KEY: &str = "build-time-signing-key-of-32-bytes!";
+    const LATER_KEY: &str = "later-signing-key-also-32-bytes-ok!";
+
+    /// A remote cache that signs and verifies artifacts, built against `url`.
+    fn signed_cache(url: &str) -> HTTPCache {
+        HTTPCache::new(
+            APIClient::new(url, None, None, "2.0.0", false).unwrap(),
+            &CacheOpts {
+                cache_dir: ".turbo/cache".into(),
+                cache: Default::default(),
+                workers: 0,
+                remote_cache_opts: Some(crate::RemoteCacheOpts::new(None, true, true)),
+                cache_max_age: None,
+                cache_max_size: None,
+            },
+            APIAuth {
+                team_id: Some("my-team".to_string()),
+                token: Credential::from("my-token".to_string()),
+                team_slug: None,
+            },
+            None,
+            LazyScmState::resolved(None),
+        )
+        .unwrap()
+    }
+
+    /// The tag a cache whose signing key is `key` sends for `hash` and `body`.
+    fn tag_for(key: &str, hash: &str, body: &[u8]) -> String {
+        ArtifactSignatureAuthenticator::new(b"my-team".to_vec(), Some(key.as_bytes().to_vec()))
+            .generate_tag(hash.as_bytes(), body)
+            .unwrap()
+    }
+
+    fn spooled_artifact_body(
+        bytes: &[u8],
+    ) -> Result<std::sync::Arc<crate::artifact_body::ArtifactBody>> {
+        use std::io::{Seek, Write};
+        let mut spool = tempfile::spooled_tempfile(crate::artifact_body::ARTIFACT_MEMORY_THRESHOLD);
+        spool.write_all(bytes)?;
+        spool.rewind()?;
+        Ok(std::sync::Arc::new(
+            crate::artifact_body::ArtifactBody::from_spool(spool)?,
+        ))
+    }
+
+    #[tokio::test]
+    async fn upload_signs_with_the_key_read_when_the_store_was_built() -> Result<()> {
+        let server = httpmock::MockServer::start_async().await;
+        let env = SignatureKeyEnvGuard::set(Some(BUILD_TIME_KEY));
+        let cache = signed_cache(&server.base_url());
+        env.replace(Some(LATER_KEY));
+
+        let hash = "signed-upload";
+        let artifact = archive_bytes("out.txt", "signed")?;
+        let build_time_tag = tag_for(BUILD_TIME_KEY, hash, &artifact);
+        let later_tag = tag_for(LATER_KEY, hash, &artifact);
+        assert_ne!(build_time_tag, later_tag);
+
+        let signed_at_build = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/signed-upload")
+                    .header("x-artifact-tag", build_time_tag.as_str());
+                then.status(202);
+            })
+            .await;
+        let signed_later = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::PUT)
+                    .path("/v8/artifacts/signed-upload")
+                    .header("x-artifact-tag", later_tag.as_str());
+                then.status(202);
+            })
+            .await;
+
+        cache
+            .put_body(hash, spooled_artifact_body(&artifact)?, 7)
+            .await?;
+
+        signed_at_build.assert_calls_async(1).await;
+        signed_later.assert_calls_async(0).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_verifies_with_the_key_read_when_the_store_was_built() -> Result<()> {
+        let server = httpmock::MockServer::start_async().await;
+        let artifact = archive_bytes("out.txt", "signed")?;
+        let repo_root = tempdir()?;
+        let repo_root_path = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
+
+        let env = SignatureKeyEnvGuard::set(Some(BUILD_TIME_KEY));
+        let cache = signed_cache(&server.base_url());
+        env.replace(Some(LATER_KEY));
+
+        let build_time_tag = tag_for(BUILD_TIME_KEY, "signed-at-build", &artifact);
+        let later_tag = tag_for(LATER_KEY, "signed-later", &artifact);
+        assert_ne!(build_time_tag, later_tag);
+
+        for (hash, tag) in [
+            ("signed-at-build", &build_time_tag),
+            ("signed-later", &later_tag),
+        ] {
+            server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::GET)
+                        .path(format!("/v8/artifacts/{hash}"));
+                    then.status(200)
+                        .header("x-artifact-tag", tag.as_str())
+                        .header("x-artifact-duration", "3")
+                        .body(artifact.clone());
+                })
+                .await;
+        }
+
+        let (metadata, files) = cache
+            .fetch(&repo_root_path, "signed-at-build")
+            .await?
+            .expect("remote hit");
+        assert_eq!(metadata.time_saved, 3);
+        assert_eq!(files, vec![AnchoredSystemPathBuf::from_raw("out.txt")?]);
+        assert!(matches!(
+            cache.fetch(&repo_root_path, "signed-later").await,
+            Err(crate::http::Error::InvalidTag(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_signing_key_set_after_the_store_is_built_is_not_used() -> Result<()> {
+        let env = SignatureKeyEnvGuard::set(None);
+        let cache = signed_cache("http://localhost:8000");
+        env.replace(Some("short"));
+
+        let artifact = archive_bytes("out.txt", "unsigned")?;
+        let error = cache
+            .put_body("unsigned", spooled_artifact_body(&artifact)?, 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::http::Error::SignatureError(SignatureError::NoSignatureSecretKey, _)
+        ));
+        Ok(())
     }
 }
