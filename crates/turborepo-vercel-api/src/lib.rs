@@ -45,6 +45,24 @@ pub struct ArtifactResponse {
     pub body: Vec<u8>,
 }
 
+/// The `x-artifact-*` header names of the remote cache artifact protocol.
+///
+/// The API client writes these and the cache reads them, so both take the names
+/// from here.
+pub struct ArtifactHeaders;
+
+impl ArtifactHeaders {
+    pub const DURATION_MS: &'static str = "x-artifact-duration";
+    pub const TAG: &'static str = "x-artifact-tag";
+    pub const SHA: &'static str = "x-artifact-sha";
+    pub const DIRTY_HASH: &'static str = "x-artifact-dirty-hash";
+    pub const CLIENT_CI: &'static str = "x-artifact-client-ci";
+
+    /// The metadata headers an upload sends and a download returns.
+    pub const METADATA: [&'static str; 4] =
+        [Self::DURATION_MS, Self::TAG, Self::SHA, Self::DIRTY_HASH];
+}
+
 /// Membership is the relationship between the logged-in user and a particular
 /// team
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,9 +176,27 @@ mod tests {
     use turborepo_types::SecretString;
 
     use crate::{
-        AnalyticsEvent, CacheEvent, CacheSource, CachingStatus, CachingStatusResponse,
-        VerificationResponse, VerifiedSsoUser,
+        AnalyticsEvent, ArtifactHeaders, CacheEvent, CacheSource, CachingStatus,
+        CachingStatusResponse, VerificationResponse, VerifiedSsoUser,
     };
+
+    #[test]
+    fn artifact_header_names_are_the_wire_protocol() {
+        assert_eq!(ArtifactHeaders::DURATION_MS, "x-artifact-duration");
+        assert_eq!(ArtifactHeaders::TAG, "x-artifact-tag");
+        assert_eq!(ArtifactHeaders::SHA, "x-artifact-sha");
+        assert_eq!(ArtifactHeaders::DIRTY_HASH, "x-artifact-dirty-hash");
+        assert_eq!(ArtifactHeaders::CLIENT_CI, "x-artifact-client-ci");
+        assert_eq!(
+            ArtifactHeaders::METADATA,
+            [
+                ArtifactHeaders::DURATION_MS,
+                ArtifactHeaders::TAG,
+                ArtifactHeaders::SHA,
+                ArtifactHeaders::DIRTY_HASH
+            ]
+        );
+    }
 
     #[test_case(r#"{"status":"enabled"}"#, false ; "older server without readOnly")]
     #[test_case(r#"{"status":"enabled","readOnly":false}"#, false ; "writable")]
