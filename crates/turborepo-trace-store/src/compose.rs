@@ -1883,12 +1883,22 @@ impl Graph {
 
     /// Exact literal module requests extracted from `n`, including every
     /// individual branch of a `Specifier::Alternatives` reference without
-    /// splitting literals that happen to contain `" | "` or `" -> "`.
+    /// splitting literals that happen to contain `" | "` or `" -> "`. Only
+    /// references that resolution kept (`f.refs`) are read, so build-time
+    /// filters such as `--no-types` and `--phase` are honored.
     pub fn extracted_requests(&self, n: NodeId) -> impl Iterator<Item = &str> + '_ {
         self.file(n)
-            .and_then(|f| f.extraction.as_ref())
+            .and_then(|f| f.extraction.as_ref().map(|ex| (f, ex)))
             .into_iter()
-            .flat_map(|ex| ex.refs.iter())
+            .flat_map(|(f, ex)| {
+                f.refs.iter().filter_map(|rr| {
+                    let idx = rr.index.to_native();
+                    if rr.edges.is_empty() || idx >= shard::FRAMEWORK_LEVEL {
+                        return None;
+                    }
+                    ex.refs.get(idx as usize)
+                })
+            })
             .filter(|r| {
                 matches!(
                     turborepo_trace_core::RefKind::ALL.get(r.kind as usize),

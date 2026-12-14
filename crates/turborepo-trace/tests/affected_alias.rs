@@ -520,3 +520,62 @@ fn removing_an_alias_for_one_branch_of_a_conditional_import_selects_its_tests() 
     write(r, "packages/a/vitest.config.ts", &with_aliases("", "node"));
     assert_eq!(since(r, &[]), [alt_test]);
 }
+
+#[test]
+fn extracted_requests_honor_no_types() {
+    let d = repo();
+    let r = d.path();
+    let typed_test = "packages/a/test/typed.test.ts";
+    write(
+        r,
+        "packages/a/test/stubs/types-one.ts",
+        "export type T = number;\n",
+    );
+    write(
+        r,
+        "packages/a/test/stubs/types-two.ts",
+        "export type T = string;\n",
+    );
+    write(
+        r,
+        "packages/a/src/typed.ts",
+        "import type { T } from 'types-only';\n\nexport const value = 1 as unknown as T;\n",
+    );
+    write(
+        r,
+        typed_test,
+        "import { expect, test } from 'vitest';\nimport { value } from \
+         '../src/typed';\n\ntest('typed', () => expect(value).toBe(1));\n",
+    );
+    let alias_entry = |target: &str| {
+        format!(
+            "      'types-only': fileURLToPath(\n        new URL('{target}', import.meta.url),\n  \
+             ),\n"
+        )
+    };
+    write(
+        r,
+        "packages/a/vitest.config.ts",
+        &with_aliases(&alias_entry("./test/stubs/types-one.ts"), "node"),
+    );
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "add type-only alias"]);
+
+    // Build the graph with --no-types, then change only the type-only alias.
+    let build = Command::new(support::harness())
+        .args(["graph", "build", "--no-types"])
+        .current_dir(r)
+        .output()
+        .expect("run graph build --no-types");
+    assert!(
+        build.status.success(),
+        "graph build --no-types failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    write(
+        r,
+        "packages/a/vitest.config.ts",
+        &with_aliases(&alias_entry("./test/stubs/types-two.ts"), "node"),
+    );
+    assert_eq!(since(r, &[]), Vec::<String>::new());
+}
