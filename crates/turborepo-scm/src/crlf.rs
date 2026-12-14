@@ -474,6 +474,16 @@ pub(crate) fn hash_bytes_as_blob(bytes: &[u8]) -> Result<OidHash, std::io::Error
     hasher.finalize()
 }
 
+/// Hash a directory symlink target with a domain-separated `dirlink <len>\0`
+/// header so it can never collide with any regular file's `blob <len>\0` hash,
+/// regardless of the regular file's contents.
+pub(crate) fn hash_dir_symlink_target(bytes: &[u8]) -> Result<OidHash, std::io::Error> {
+    let mut hasher = BlobHasher::new();
+    hasher.update(format!("dirlink {}\0", bytes.len()).as_bytes());
+    hasher.update(bytes);
+    hasher.finalize()
+}
+
 fn validate_file_type(
     path: &AbsoluteSystemPath,
     metadata: &std::fs::Metadata,

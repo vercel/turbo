@@ -927,9 +927,10 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
     // Files an exclusion dropped at their own path, in case a link the walk
     // pruned reads the same content under a name the exclusion doesn't match.
     let mut dropped: Vec<PathBuf> = Vec::new();
-    // Regular files hashed by the walk (tracked only when `.gitattributes` is
-    // active so aliases with a different `text` attribute keep their own hash).
-    let mut hashed_files: Vec<PathBuf> = Vec::new();
+    // Regular files hashed by the walk or recovery (with an optional physical
+    // parent for recovered aliases), tracked only when `.gitattributes` is
+    // active so aliases with a different `text` attribute keep their own hash.
+    let mut hashed_files: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
 
     // Check whether an input exclusion drops `path`, without hashing it.
     let is_excluded = |path: &AbsoluteSystemPath| -> Result<bool, Error> {
@@ -969,6 +970,31 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
             }
             Ok(true)
         };
+
+    // Hash a pruned or recovered directory symlink using a domain-separated
+    // `dirlink` header so replacing the link with a regular file containing the
+    // link-target bytes can never collide with its hash.
+    let insert_dir_link = |hashes: &mut GitHashes,
+                           path: &AbsoluteSystemPath|
+     -> Result<bool, Error> {
+        if is_excluded(path)? {
+            return Ok(false);
+        }
+        let relative_path = full_package_path.anchor(path)?.to_unix();
+        if hashes.contains_key(&relative_path) {
+            return Ok(true);
+        }
+        match std::fs::read_link(path.as_std_path()) {
+            Ok(target) => {
+                let hash =
+                    crate::crlf::hash_dir_symlink_target(target.as_os_str().as_encoded_bytes())?;
+                hashes.insert(relative_path, hash);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => return Err(Error::from(err)),
+        }
+        Ok(true)
+    };
 
     // Default files are the package's files that `.gitignore` doesn't hide, so
     // this walk honors ignore files even when the task has inputs of its own:
@@ -1016,17 +1042,18 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         if !insert_discovered(&mut hashes, discovered)? {
             dropped.push(dirent.path().to_path_buf());
         } else if attrs.is_some() {
-            hashed_files.push(dirent.path().to_path_buf());
+            hashed_files.push((dirent.path().to_path_buf(), None));
         }
     }
 
     let mut walk = bounded.into_walk();
 
-    // A directory link whose target the walk had already entered is still an
-    // input: hash the link's own entry, the way the git hasher hashes a symlink,
-    // so pointing the link at another tree changes the package's hashes.
+    // A directory link whose target the walk had already entered (or whose
+    // descendant was pruned) is still an input: hash the link with a
+    // domain-separated `dirlink` header so retargeting it or replacing it with
+    // a regular file always changes the package's hashes.
     for link in std::mem::take(&mut walk.pruned) {
-        insert_discovered(&mut hashes, AbsoluteSystemPath::from_std_path(&link)?)?;
+        insert_dir_link(&mut hashes, AbsoluteSystemPath::from_std_path(&link)?)?;
     }
 
     // A file dropped by an input exclusion or hidden by `.gitignore` at its
@@ -1298,10 +1325,18 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                         if ignore_checker.is_ignored(abs.as_std_path(), is_dir) {
                             return ControlFlow::Continue(());
                         }
-                        match insert_discovered(&mut hashes, abs) {
+                        let inserted = if is_dir {
+                            insert_dir_link(&mut hashes, abs)
+                        } else {
+                            insert_discovered(&mut hashes, abs)
+                        };
+                        match inserted {
                             Ok(true) => {
                                 if !is_dir && attrs.is_some() {
-                                    hashed_files.push(aliased);
+                                    let phys_parent = physical_parent.clone().or_else(|| {
+                                        path.parent().and_then(|p| walk.canonical.get(p).cloned())
+                                    });
+                                    hashed_files.push((aliased, phys_parent));
                                 }
                                 ControlFlow::Break(())
                             }
@@ -1395,17 +1430,24 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                 }
 
                 if !relevant_targets.is_empty() {
-                    for path in hashed_files {
+                    for (path, physical_parent) in hashed_files {
                         let mut has_relevant = false;
                         let mut cur = path.as_path();
+                        let mut cur_phys = physical_parent.as_deref();
                         while let Some(parent) = cur.parent() {
-                            if let Some(phys) = walk.canonical.get(parent)
-                                && relevant_targets.contains(phys.as_path())
+                            let phys = walk
+                                .canonical
+                                .get(parent)
+                                .map(PathBuf::as_path)
+                                .or(cur_phys);
+                            if let Some(phys) = phys
+                                && relevant_targets.contains(phys)
                             {
                                 has_relevant = true;
                                 break;
                             }
                             cur = parent;
+                            cur_phys = cur_phys.and_then(Path::parent);
                         }
                         if !has_relevant {
                             continue;
@@ -1420,8 +1462,11 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                             .resolve_text_attr_with(attr_path.to_unix().as_str(), &mut outcome);
                         let mut seen_attrs = 1u8 << (walked_attr as u8);
                         let mut err: Option<Error> = None;
-                        let exhausted =
-                            walk.for_each_alias(&path, None, &mut remaining_probes, |aliased| {
+                        let exhausted = walk.for_each_alias(
+                            &path,
+                            physical_parent.as_deref(),
+                            &mut remaining_probes,
+                            |aliased| {
                                 let Ok(alias_abs) = AbsoluteSystemPath::from_std_path(&aliased)
                                 else {
                                     return ControlFlow::Continue(());
@@ -1464,7 +1509,8 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                         ControlFlow::Break(())
                                     }
                                 }
-                            });
+                            },
+                        );
                         if let Some(e) = err {
                             return Err(e);
                         }
@@ -3667,6 +3713,69 @@ mod tests {
             before,
             hashed(),
             "retargeting b from zdata/p to zdata/r must change package hashes"
+        );
+
+        // Replacing the directory symlink with a regular file containing the
+        // exact link-target bytes must also change the package hashes (domain
+        // separation between `dirlink` and regular-file `blob`).
+        let as_link = hashed();
+        std::fs::remove_file(b.as_std_path()).unwrap();
+        b.create_with_contents("zdata/r").unwrap();
+        assert_ne!(
+            as_link,
+            hashed(),
+            "replacing directory symlink b with a regular file containing its target bytes must \
+             change package hashes"
+        );
+    }
+
+    /// When a file is ignored at its real path (`/adata/f.txt`) and recovered
+    /// through a text-normalized pruned alias (`b/f.txt`), a second pruned
+    /// alias with `-text` (`c/f.txt`) must still be hashed raw so CRLF-to-LF
+    /// edits invalidate the package hashes.
+    #[cfg(unix)]
+    #[test]
+    fn test_ignored_primary_file_with_conflicting_alias_gitattributes_stays_sensitive_to_crlf() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let adata = turbo_root.join_component("adata");
+        adata.create_dir_all().unwrap();
+        let file = adata.join_component("f.txt");
+        file.create_with_contents("line1\r\nline2\r\n").unwrap();
+        std::os::unix::fs::symlink("adata", turbo_root.join_component("b")).unwrap();
+        std::os::unix::fs::symlink("adata", turbo_root.join_component("c")).unwrap();
+        turbo_root
+            .join_component(".gitignore")
+            .create_with_contents("/adata/f.txt\n")
+            .unwrap();
+        turbo_root
+            .join_component(".gitattributes")
+            .create_with_contents("* text\nc/** -text\n")
+            .unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git::<&str>(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("").unwrap(),
+                &[],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        assert!(
+            before.contains_key(&RelativeUnixPathBuf::new("c/f.txt").unwrap()),
+            "raw -text alias c/f.txt must be hashed alongside recovered b/f.txt: {:?}",
+            before.keys().collect::<Vec<_>>()
+        );
+
+        file.create_with_contents("line1\nline2\n").unwrap();
+        assert_ne!(
+            before,
+            hashed(),
+            "CRLF-to-LF edit must invalidate package hashes via -text alias c/f.txt"
         );
     }
 
