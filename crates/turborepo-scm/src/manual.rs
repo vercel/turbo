@@ -168,9 +168,18 @@ fn canonical_or_self(path: &Path) -> PathBuf {
 ///
 /// Maximum `(file, alias)` ignore checks performed during alias recovery so an
 /// adversarial archive with N symlinks over M excluded/ignored files cannot
-/// force Θ(N × M) CPU work. Once exhausted, any remaining unrecovered file
-/// falls back conservatively to its first non-excluded alias.
+/// force Θ(N × M) CPU work. Exceeding the budget returns an explicit error
+/// rather than a partial or over-inclusive hash map.
 const MAX_ALIAS_RECOVERY_PROBES: usize = 65_536;
+
+fn alias_recovery_budget_exceeded(package: &AbsoluteSystemPath) -> Error {
+    Error::Io(
+        std::io::Error::other(format!(
+            "alias recovery in {package} exceeded the limit of {MAX_ALIAS_RECOVERY_PROBES} probes"
+        )),
+        std::backtrace::Backtrace::capture(),
+    )
+}
 
 /// `skipped_dir` is pruned along with its contents.
 struct BoundedWalk {
@@ -306,13 +315,15 @@ impl BoundedWalk {
     /// `physical_parent`, when provided, gives the canonical path of
     /// `path.parent()` even when that directory was skipped by `.gitignore`
     /// during the primary walk (and therefore absent from `self.canonical`).
+    /// Returns `true` if `remaining_probes` was exhausted while another
+    /// candidate alias remained to be probed.
     fn for_each_alias(
         &self,
         path: &Path,
         physical_parent: Option<&Path>,
         remaining_probes: &mut usize,
         mut visit: impl FnMut(PathBuf) -> ControlFlow<()>,
-    ) {
+    ) -> bool {
         let mut seen: HashSet<PathBuf> = HashSet::from([path.to_owned()]);
         let mut queue: std::collections::VecDeque<(PathBuf, Option<PathBuf>, Vec<PathBuf>)> =
             std::collections::VecDeque::from([(
@@ -321,9 +332,6 @@ impl BoundedWalk {
                 Vec::new(),
             )]);
         while let Some((seed, seed_phys, used_targets)) = queue.pop_front() {
-            if *remaining_probes == 0 {
-                return;
-            }
             let mut current = seed.as_path();
             let mut current_phys = seed_phys.as_deref();
             let mut names = Vec::new();
@@ -350,7 +358,7 @@ impl BoundedWalk {
                             continue;
                         }
                         if *remaining_probes == 0 {
-                            return;
+                            return true;
                         }
                         *remaining_probes -= 1;
 
@@ -366,19 +374,18 @@ impl BoundedWalk {
                             .and_then(|p| self.canonical.get(p).cloned())
                             .or_else(|| seed_phys.clone());
                         if visit(aliased.clone()).is_break() {
-                            return;
+                            return false;
                         }
-                        if *remaining_probes > 0 {
-                            let mut next_used = used_targets.clone();
-                            next_used.push(physical.to_owned());
-                            queue.push_back((aliased, next_phys, next_used));
-                        }
+                        let mut next_used = used_targets.clone();
+                        next_used.push(physical.to_owned());
+                        queue.push_back((aliased, next_phys, next_used));
                     }
                 }
                 current = parent;
                 current_phys = current_phys.and_then(Path::parent);
             }
         }
+        false
     }
 
     /// Whether any ancestor directory of `path` has at least one pruned alias,
@@ -881,6 +888,9 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
     // Files an exclusion dropped at their own path, in case a link the walk
     // pruned reads the same content under a name the exclusion doesn't match.
     let mut dropped: Vec<PathBuf> = Vec::new();
+    // Regular files hashed by the walk (tracked only when `.gitattributes` is
+    // active so aliases with a different `text` attribute keep their own hash).
+    let mut hashed_files: Vec<PathBuf> = Vec::new();
 
     // Check whether an input exclusion drops `path`, without hashing it.
     let is_excluded = |path: &AbsoluteSystemPath| -> Result<bool, Error> {
@@ -966,6 +976,8 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         let discovered = AbsoluteSystemPath::from_std_path(dirent.path())?;
         if !insert_discovered(&mut hashes, discovered)? {
             dropped.push(dirent.path().to_path_buf());
+        } else if attrs.is_some() {
+            hashed_files.push(dirent.path().to_path_buf());
         }
     }
 
@@ -1009,6 +1021,8 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
             let mut targets: Vec<PathBuf> = walk.pruned_aliases.keys().cloned().collect();
             targets.sort();
             let mut visited_physical: HashSet<PathBuf> = HashSet::new();
+            let mut known_aliases: HashSet<PathBuf> =
+                walk.pruned_aliases.values().flatten().cloned().collect();
             for target in targets {
                 let Some(walked_root) = walk.entered_path.get(&target).cloned() else {
                     continue;
@@ -1021,18 +1035,23 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                     let Ok(read_dir) = std::fs::read_dir(&logical_dir) else {
                         continue;
                     };
-                    let mut entries: Vec<_> = read_dir.flatten().collect();
-                    entries.sort_by_key(|e| e.file_name());
+                    let mut entries: Vec<(bool, std::ffi::OsString, std::fs::DirEntry)> = read_dir
+                        .flatten()
+                        .filter_map(|e| {
+                            let is_symlink = e.file_type().ok()?.is_symlink();
+                            Some((is_symlink, e.file_name(), e))
+                        })
+                        .collect();
+                    // Process ordinary directories before sibling symlinks so a
+                    // symlink route (e.g. `adata/a -> sub`) never masks the
+                    // ordinary directory (`adata/sub`).
+                    entries.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
                     let mut subdirs = Vec::new();
-                    for entry in entries {
+                    for (is_symlink, file_name, entry) in entries {
                         let path = entry.path();
                         if walk.skipped_dir.as_deref() == Some(path.as_path()) {
                             continue;
                         }
-                        let Ok(file_type) = entry.file_type() else {
-                            continue;
-                        };
-                        let is_symlink = file_type.is_symlink();
                         let meta = if is_symlink {
                             match std::fs::metadata(&path) {
                                 Ok(m) => m,
@@ -1051,18 +1070,30 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                 };
                                 t
                             } else {
-                                physical_dir.join(entry.file_name())
+                                physical_dir.join(&file_name)
                             };
                             if visited_physical.contains(&child_phys) {
+                                // A symlink pointing at an already-visited
+                                // directory can still expose an alternate
+                                // spelling if the primary spelling is ignored.
+                                if is_symlink {
+                                    walk.canonical.insert(path.clone(), child_phys.clone());
+                                    if known_aliases.insert(path.clone()) {
+                                        walk.pruned_aliases
+                                            .entry(child_phys)
+                                            .or_default()
+                                            .push(path);
+                                    }
+                                }
                                 continue;
                             }
-                            if ignore_checker.is_ignored(&path, true) && remaining_probes > 0 {
+                            if ignore_checker.is_ignored(&path, true) {
                                 // A directory that has its own pruned alias is
                                 // already known visible through that alias.
                                 let mut any_alias_visible =
                                     walk.pruned_aliases.contains_key(&child_phys);
                                 if !any_alias_visible {
-                                    walk.for_each_alias(
+                                    let exhausted = walk.for_each_alias(
                                         &path,
                                         Some(&physical_dir),
                                         &mut remaining_probes,
@@ -1074,9 +1105,11 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                             ControlFlow::Continue(())
                                         },
                                     );
-                                }
-                                if remaining_probes == 0 {
-                                    any_alias_visible = true;
+                                    if exhausted {
+                                        return Err(alias_recovery_budget_exceeded(
+                                            &full_package_path,
+                                        ));
+                                    }
                                 }
                                 if !any_alias_visible {
                                     continue;
@@ -1105,10 +1138,8 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
             }
 
             for (path, physical_parent) in dropped_with_phys {
-                let mut recovered = false;
-                let mut fallback_alias: Option<AbsoluteSystemPathBuf> = None;
                 let mut err: Option<Error> = None;
-                walk.for_each_alias(
+                let exhausted = walk.for_each_alias(
                     &path,
                     physical_parent.as_deref(),
                     &mut remaining_probes,
@@ -1124,15 +1155,14 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                 return ControlFlow::Break(());
                             }
                         }
-                        if fallback_alias.is_none() {
-                            fallback_alias = Some(abs.to_owned());
-                        }
                         if ignore_checker.is_ignored(abs.as_std_path(), false) {
                             return ControlFlow::Continue(());
                         }
                         match insert_discovered(&mut hashes, abs) {
                             Ok(true) => {
-                                recovered = true;
+                                if attrs.is_some() {
+                                    hashed_files.push(aliased);
+                                }
                                 ControlFlow::Break(())
                             }
                             Ok(false) => ControlFlow::Continue(()),
@@ -1146,28 +1176,79 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                 if let Some(e) = err {
                     return Err(e);
                 }
-                if !recovered
-                    && remaining_probes == 0
-                    && walk.has_pruned_alias(&path, physical_parent.as_deref())
-                {
-                    // Budget exhausted: conservatively include the file's bytes
-                    // once (via its first non-excluded alias if one was found,
-                    // or directly at its walked path) so editing a file visible
-                    // through a pruned alias can never reuse a stale cache key.
-                    let target = match fallback_alias.as_deref() {
-                        Some(alias) => alias,
-                        None => AbsoluteSystemPath::from_std_path(&path)?,
+                if exhausted {
+                    return Err(alias_recovery_budget_exceeded(&full_package_path));
+                }
+            }
+
+            // When `.gitattributes` assigns a different `text` mode to a pruned
+            // alias (e.g. `adata/** text` vs `zalias/** -text`), record one
+            // representative alias hash per distinct `TextAttr` mode so CRLF
+            // edits still invalidate the package hashes without N×M copies.
+            if let Some(git_attrs) = attrs {
+                let mut outcome = git_attrs.new_outcome();
+                for path in hashed_files {
+                    if !walk.has_pruned_alias(&path, None) {
+                        continue;
+                    }
+                    let Ok(abs) = AbsoluteSystemPath::from_std_path(&path) else {
+                        continue;
                     };
-                    let relative_path = full_package_path.anchor(target)?.to_unix();
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        hashes.entry(relative_path)
-                    {
-                        let attr_path = effective_attrs_root.anchor(target)?.to_unix();
-                        if let Some(hash) =
-                            hash_discovered_file(turbo_root, target, attr_path.as_str(), attrs)?
-                        {
-                            entry.insert(hash);
-                        }
+                    let Ok(attr_path) = effective_attrs_root.anchor(abs) else {
+                        continue;
+                    };
+                    let walked_attr = git_attrs
+                        .resolve_text_attr_with(attr_path.to_unix().as_str(), &mut outcome);
+                    let mut seen_attrs = 1u8 << (walked_attr as u8);
+                    let mut err: Option<Error> = None;
+                    let exhausted =
+                        walk.for_each_alias(&path, None, &mut remaining_probes, |aliased| {
+                            let Ok(alias_abs) = AbsoluteSystemPath::from_std_path(&aliased) else {
+                                return ControlFlow::Continue(());
+                            };
+                            match is_excluded(alias_abs) {
+                                Ok(true) => return ControlFlow::Continue(()),
+                                Ok(false) => {}
+                                Err(e) => {
+                                    err = Some(e);
+                                    return ControlFlow::Break(());
+                                }
+                            }
+                            let Ok(alias_attr_path) = effective_attrs_root.anchor(alias_abs) else {
+                                return ControlFlow::Continue(());
+                            };
+                            let alias_attr = git_attrs.resolve_text_attr_with(
+                                alias_attr_path.to_unix().as_str(),
+                                &mut outcome,
+                            );
+                            let bit = 1u8 << (alias_attr as u8);
+                            if (seen_attrs & bit) != 0 {
+                                return ControlFlow::Continue(());
+                            }
+                            if ignore_checker.is_ignored(alias_abs.as_std_path(), false) {
+                                return ControlFlow::Continue(());
+                            }
+                            match insert_discovered(&mut hashes, alias_abs) {
+                                Ok(true) => {
+                                    seen_attrs |= bit;
+                                    if seen_attrs == 0b1111 {
+                                        ControlFlow::Break(())
+                                    } else {
+                                        ControlFlow::Continue(())
+                                    }
+                                }
+                                Ok(false) => ControlFlow::Continue(()),
+                                Err(e) => {
+                                    err = Some(e);
+                                    ControlFlow::Break(())
+                                }
+                            }
+                        });
+                    if let Some(e) = err {
+                        return Err(e);
+                    }
+                    if exhausted {
+                        return Err(alias_recovery_budget_exceeded(&full_package_path));
                     }
                 }
             }
@@ -2785,11 +2866,11 @@ mod tests {
     }
 
     /// Exhausting the shared alias-recovery probe budget with excluded padding
-    /// must not silently omit a later file reachable through a pruned alias:
-    /// editing that file must still change the package hashes.
+    /// must return an explicit error rather than silently returning a partial
+    /// or over-inclusive hash map.
     #[cfg(unix)]
     #[test]
-    fn test_budget_exhaustion_still_hashes_later_aliased_inputs_conservatively() {
+    fn test_budget_exhaustion_returns_explicit_error() {
         let (_tmp, turbo_root) = tmp_dir();
         let package = turbo_root.join_components(&["packages", "a"]);
         let data = package.join_component("adata");
@@ -2801,18 +2882,98 @@ mod tests {
                 .create_with_contents("p")
                 .unwrap();
         }
-        let target = data.join_component("z_target.txt");
-        target.create_with_contents("v1").unwrap();
+        data.join_component("z_target.txt")
+            .create_with_contents("v1")
+            .unwrap();
         for i in 0..260 {
             std::os::unix::fs::symlink("adata", package.join_component(&format!("zalias_{i:03}")))
                 .unwrap();
         }
 
+        let result = get_package_file_hashes_without_git(
+            &turbo_root,
+            &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+            &["!**/*.tmp", "!adata/z_target.txt"],
+            true,
+            None,
+            None,
+        );
+        assert!(
+            result.is_err(),
+            "exhausting the recovery probe budget must return an explicit error"
+        );
+    }
+
+    /// An accepted symlink route (`adata/a -> sub`) whose file is ignored under
+    /// `zalias/a/file.txt` must not mask the visible ordinary directory
+    /// `zalias/sub/file.txt`, and vice versa.
+    #[cfg(unix)]
+    #[test]
+    fn test_accepted_symlink_route_does_not_hide_visible_ordinary_sibling() {
+        for (ignored_file, expected_key) in [
+            ("/zalias/a/file.txt", "zalias/sub/file.txt"),
+            ("/zalias/sub/file.txt", "zalias/a/file.txt"),
+        ] {
+            let (_tmp, turbo_root) = tmp_dir();
+            let package = turbo_root.join_components(&["packages", "a"]);
+            let data = package.join_component("adata");
+            let sub = data.join_component("sub");
+            sub.create_dir_all().unwrap();
+            let file = sub.join_component("file.txt");
+            file.create_with_contents("v1").unwrap();
+            std::os::unix::fs::symlink("sub", data.join_component("a")).unwrap();
+            std::os::unix::fs::symlink("adata", package.join_component("zalias")).unwrap();
+            package
+                .join_component(".gitignore")
+                .create_with_contents(format!("/adata/a/\n/adata/sub/\n{ignored_file}\n"))
+                .unwrap();
+
+            let hashed = || {
+                get_package_file_hashes_without_git::<&str>(
+                    &turbo_root,
+                    &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                    &[],
+                    true,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+
+            let before = hashed();
+            assert!(
+                before.contains_key(&RelativeUnixPathBuf::new(expected_key).unwrap()),
+                "expected {expected_key} when ignoring {ignored_file}, got {:?}",
+                before.keys().collect::<Vec<_>>()
+            );
+
+            file.create_with_contents("v2").unwrap();
+            assert_ne!(before, hashed());
+        }
+    }
+
+    /// When `.gitattributes` gives a pruned alias a different `text` mode than
+    /// the walked path (`adata/** text` vs `zalias/** -text`), a CRLF-to-LF
+    /// edit must still change the package hashes.
+    #[cfg(unix)]
+    #[test]
+    fn test_pruned_alias_with_different_gitattributes_text_mode_stays_sensitive_to_crlf() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let data = turbo_root.join_component("adata");
+        data.create_dir_all().unwrap();
+        let file = data.join_component("file.txt");
+        file.create_with_contents("line1\r\nline2\r\n").unwrap();
+        std::os::unix::fs::symlink("adata", turbo_root.join_component("zalias")).unwrap();
+        turbo_root
+            .join_component(".gitattributes")
+            .create_with_contents("adata/** text\nzalias/** -text\n")
+            .unwrap();
+
         let hashed = || {
-            get_package_file_hashes_without_git(
+            get_package_file_hashes_without_git::<&str>(
                 &turbo_root,
-                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
-                &["!**/*.tmp", "!adata/z_target.txt"],
+                &AnchoredSystemPathBuf::from_raw("").unwrap(),
+                &[],
                 true,
                 None,
                 None,
@@ -2822,15 +2983,19 @@ mod tests {
 
         let before = hashed();
         assert!(
-            before.keys().any(|k| k.as_str().ends_with("z_target.txt")),
-            "later aliased input must still contribute to hashes after budget exhaustion"
+            before.contains_key(&RelativeUnixPathBuf::new("adata/file.txt").unwrap()),
+            "walked spelling must be hashed"
+        );
+        assert!(
+            before.contains_key(&RelativeUnixPathBuf::new("zalias/file.txt").unwrap()),
+            "pruned alias with differing text mode must retain its raw-bytes hash"
         );
 
-        target.create_with_contents("v2").unwrap();
+        file.create_with_contents("line1\nline2\n").unwrap();
         assert_ne!(
             before,
             hashed(),
-            "editing the later aliased input must invalidate the package hashes"
+            "CRLF-to-LF edit must change package hashes when an alias is -text"
         );
     }
 
