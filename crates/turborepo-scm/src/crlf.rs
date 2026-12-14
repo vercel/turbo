@@ -76,6 +76,7 @@ impl GitAttrs {
             }
         };
 
+        buf.clear();
         let gitattributes_path = root.join_component(".gitattributes");
         let added = match search.add_patterns_file(
             gitattributes_path.as_std_path().into(),
@@ -99,8 +100,7 @@ impl GitAttrs {
             return None;
         }
 
-        let (any_path_scoped, path_scoped_roots) =
-            scan_path_scoped_roots(gitattributes_path.as_std_path());
+        let (any_path_scoped, path_scoped_roots) = scan_path_scoped_roots(&buf);
 
         Some(Self {
             search,
@@ -197,38 +197,63 @@ impl GitAttrs {
     }
 }
 
-/// Scans a `.gitattributes` file once to identify path-scoped patterns
-/// (patterns containing `/`), which are the only patterns that can evaluate
-/// differently under two directory aliases of the same file.
-fn scan_path_scoped_roots(path: &std::path::Path) -> (bool, Box<[String]>) {
-    let Ok(contents) = std::fs::read_to_string(path) else {
-        return (true, Box::new([]));
-    };
+/// Scans `.gitattributes` bytes using `gix_attributes`'s own parser to identify
+/// path-scoped patterns that can evaluate differently under two directory
+/// aliases of the same file.
+///
+/// Uniform basename rules (`* text=auto`, `*.txt text`, `"*.txt" text=auto`,
+/// `**/*.txt text=auto`, `/**/*.txt text=auto`, `**/* text=auto`) match solely
+/// on the filename at any depth and evaluate identically under every alias.
+fn scan_path_scoped_roots(bytes: &[u8]) -> (bool, Box<[String]>) {
     let mut any_path_scoped = false;
     let mut roots = Vec::new();
-    for line in contents.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    for entry in gix_attributes::parse::Lines::new(bytes) {
+        let Ok((kind, _attrs, _line_no)) = entry else {
+            return (true, Box::new([]));
+        };
+        let gix_attributes::parse::Kind::Pattern(pattern) = kind else {
+            continue;
+        };
+        let mode = pattern.mode;
+        if mode.contains(gix_attributes::glob::pattern::Mode::MUST_BE_DIR) {
             continue;
         }
-        // Quoted patterns can hold escaped characters or arbitrary prefixes;
-        // treat them conservatively as path-scoped.
-        if trimmed.starts_with('"') {
+        // Basename-only pattern with no `/` and no leading `/` anchor (e.g.
+        // `*`, `*.txt`, `"*.txt"`, `"file with spaces.txt"`).
+        if mode.contains(gix_attributes::glob::pattern::Mode::NO_SUB_DIR)
+            && !mode.contains(gix_attributes::glob::pattern::Mode::ABSOLUTE)
+        {
+            continue;
+        }
+        // Strip leading `**/` segments: `**/*.txt`, `/**/*.txt`, and `**/*`
+        // match the remaining basename pattern at every depth identically
+        // across directory aliases.
+        let mut rest: &[u8] = pattern.text.as_ref();
+        let mut stripped_double_star = false;
+        while let Some(next) = rest.strip_prefix(b"**/") {
+            rest = next;
+            stripped_double_star = true;
+        }
+        if !rest.contains(&b'/') && (stripped_double_star || rest == b"**") {
+            continue;
+        }
+        if stripped_double_star {
             any_path_scoped = true;
             break;
         }
-        let Some(pattern) = trimmed.split_whitespace().next() else {
-            continue;
+        let first = match rest.iter().position(|&b| b == b'/') {
+            Some(pos) => &rest[..pos],
+            None => rest,
         };
-        let normalized = pattern.trim_start_matches('/');
-        let Some((first, _rest)) = normalized.split_once('/') else {
-            continue;
+        let Ok(first_str) = std::str::from_utf8(first) else {
+            any_path_scoped = true;
+            break;
         };
-        if first.contains(['*', '?', '[', '\\']) {
+        if first_str.contains(['*', '?', '[', '\\']) {
             any_path_scoped = true;
             break;
         }
-        roots.push(first.to_owned());
+        roots.push(first_str.to_owned());
     }
     roots.sort();
     roots.dedup();
@@ -1388,5 +1413,64 @@ mod tests {
             &*actual, expected,
             "chunk-boundary CRLF normalization must match git hash-object"
         );
+    }
+
+    #[test]
+    fn test_scan_path_scoped_roots_handles_uniform_and_quoted_rules() {
+        for uniform in [
+            "* text=auto\n",
+            "*.txt text=auto\n",
+            "\"*.txt\" text=auto\n",
+            "\"my file.txt\" text=auto\n",
+            "**/*.txt text=auto\n",
+            "/**/*.txt text=auto\n",
+            "\"**/*.txt\" text=auto\n",
+            "**/* text=auto\n",
+            "** text=auto\n",
+            "[attr]custom text=auto\n*.txt custom\n",
+        ] {
+            let (any, roots) = scan_path_scoped_roots(uniform.as_bytes());
+            assert!(
+                !any && roots.is_empty(),
+                "expected uniform rule {uniform:?} to have no path-scoped roots, got ({any}, \
+                 {roots:?})"
+            );
+        }
+
+        let (any, roots) = scan_path_scoped_roots(b"adata/** text\n\"bdata/*.txt\" -text\n");
+        assert!(!any);
+        assert_eq!(&*roots, &["adata".to_string(), "bdata".to_string()]);
+
+        let (any, roots) = scan_path_scoped_roots(b"/root_only.txt text\n");
+        assert!(!any);
+        assert_eq!(&*roots, &["root_only.txt".to_string()]);
+
+        for global_scoped in [
+            "**/sub/*.txt text=auto\n",
+            "a*/** text\n",
+            "\"**/sub/*.txt\" text\n",
+        ] {
+            let (any, _) = scan_path_scoped_roots(global_scoped.as_bytes());
+            assert!(
+                any,
+                "expected {global_scoped:?} to be marked globally path-scoped"
+            );
+        }
+
+        // Verify gix_attributes itself evaluates `**/*.txt` and `/**/*.txt`
+        // identically at root and nested depths.
+        for rule in ["**/*.txt text=auto\n", "/**/*.txt text=auto\n"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+            std::fs::write(root.as_std_path().join(".gitattributes"), rule).unwrap();
+            let attrs = GitAttrs::load(&root).unwrap();
+            assert!(!attrs.has_path_scoped_rules(), "rule: {rule:?}");
+            assert_eq!(attrs.resolve_text_attr("file.txt"), TextAttr::Auto);
+            assert_eq!(attrs.resolve_text_attr("adata/file.txt"), TextAttr::Auto);
+            assert_eq!(
+                attrs.resolve_text_attr("zalias/sub/file.txt"),
+                TextAttr::Auto
+            );
+        }
     }
 }
