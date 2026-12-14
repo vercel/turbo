@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::{combined_output, run_turbo, setup};
+use crate::common::{combined_output, run_turbo, setup};
 
 fn setup_cargo_workspace(root: &std::path::Path) {
     std::fs::create_dir_all(root.join("crates/app/src")).unwrap();
@@ -179,7 +177,7 @@ fn config_does_not_offer_api_overrides_as_credential_authorization() {
         ] {
             // Use the normal entrypoint so shim inference runs before the
             // command applies --api, just as it does for users.
-            let mut cmd = common::turbo_command(repo.path());
+            let mut cmd = crate::common::turbo_command(repo.path());
             cmd.env("TURBO_CONFIG_DIR_PATH", config_dir.path());
             if let Some(api) = cli_api {
                 cmd.args(["--api", api]);

@@ -1,5 +1,5 @@
 ---
-source: crates/turborepo/tests/edit_turbo_json.rs
+source: crates/turborepo/tests/cli/edit_turbo_json.rs
 expression: task_hash_snapshot(tempdir.path())
 ---
 another#build=e9a99dd97d223d88

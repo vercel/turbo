@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::{replace_turbo_json, run_turbo, setup};
+use crate::common::{replace_turbo_json, run_turbo, setup};
 
 // Validation rules are covered in process by turborepo-turbo-json (parser,
 // validator, structured inputs, env prefixes, single-package loading) and

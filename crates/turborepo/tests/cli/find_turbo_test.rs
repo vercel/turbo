@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::path::Path;
 
-use common::{
+use crate::common::{
     combined_output, set_find_turbo_link, set_find_turbo_version, setup_find_turbo, turbo_command,
 };
 

@@ -1,13 +1,11 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::turbo_command;
+use crate::common::turbo_command;
 
 #[test]
 fn test_bin_matches_running_binary() {
     let tempdir = tempfile::tempdir().unwrap();
-    let repo_root = common::manifest_dir().join("../../");
+    let repo_root = crate::common::manifest_dir().join("../../");
 
     let output = turbo_command(tempdir.path())
         .args(["--cwd", repo_root.to_str().unwrap(), "bin"])
