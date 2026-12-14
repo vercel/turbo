@@ -553,16 +553,22 @@ impl IgnoreChecker {
         let mut ancestor_gitignore = Vec::new();
         let mut exclude_roots: Vec<PathBuf> = Vec::new();
 
+        let mut stop_git = root.join(".git").exists();
         let mut parent = root.parent();
         while let Some(dir) = parent {
             if let Some(matcher) = compile_single_ignore(dir, dir, ".ignore") {
                 ancestor_dotignore.push(matcher);
             }
-            if let Some(matcher) = compile_single_ignore(dir, dir, ".gitignore") {
-                ancestor_gitignore.push(matcher);
-            }
-            if dir.join(".git").join("info").join("exclude").is_file() {
-                exclude_roots.push(dir.to_owned());
+            if !stop_git {
+                if let Some(matcher) = compile_single_ignore(dir, dir, ".gitignore") {
+                    ancestor_gitignore.push(matcher);
+                }
+                if dir.join(".git").join("info").join("exclude").is_file() {
+                    exclude_roots.push(dir.to_owned());
+                }
+                if dir.join(".git").exists() {
+                    stop_git = true;
+                }
             }
             parent = dir.parent();
         }
@@ -980,8 +986,10 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         };
 
     // Hash a pruned or recovered directory symlink using a domain-separated
-    // `dirlink` header so replacing the link with a regular file containing the
-    // link-target bytes can never collide with its hash.
+    // `dirlink` header over both the raw `read_link` target and its resolved
+    // repo-relative canonical target so neither replacing the link with a
+    // regular file nor retargeting an intermediate symlink can collide.
+    let canonical_repo_root = canonical_or_self(turbo_root.as_std_path());
     let insert_dir_link = |hashes: &mut GitHashes,
                            path: &AbsoluteSystemPath|
      -> Result<bool, Error> {
@@ -994,8 +1002,18 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         }
         match std::fs::read_link(path.as_std_path()) {
             Ok(target) => {
-                let hash =
-                    crate::crlf::hash_dir_symlink_target(target.as_os_str().as_encoded_bytes())?;
+                let resolved = std::fs::canonicalize(path.as_std_path()).ok();
+                let resolved_rel = resolved
+                    .as_deref()
+                    .and_then(|c| c.strip_prefix(&canonical_repo_root).ok())
+                    .unwrap_or_else(|| Path::new(""));
+                let target_bytes = target.as_os_str().as_encoded_bytes();
+                let resolved_bytes = resolved_rel.as_os_str().as_encoded_bytes();
+                let mut payload = Vec::with_capacity(target_bytes.len() + 1 + resolved_bytes.len());
+                payload.extend_from_slice(target_bytes);
+                payload.push(0);
+                payload.extend_from_slice(resolved_bytes);
+                let hash = crate::crlf::hash_dir_symlink_target(&payload)?;
                 hashes.insert(relative_path, hash);
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -3846,6 +3864,100 @@ mod tests {
             before,
             hashed(),
             "retargeting c from adata/ztarget to bdata/ztarget must change package hashes"
+        );
+    }
+
+    /// Retargeting an intermediate symlink (`shared/ptr`) reached by a pruned
+    /// directory symlink (`packages/a/zalias -> ../../shared/ptr`) must change
+    /// the package's hashes even though `read_link(zalias)` is unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn test_retargeting_intermediate_symlink_under_pruned_link_invalidates_hashes() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let first = package.join_component("first");
+        let second = package.join_component("second");
+        let shared = turbo_root.join_component("shared");
+        first.create_dir_all().unwrap();
+        second.create_dir_all().unwrap();
+        shared.create_dir_all().unwrap();
+        first
+            .join_component("file.txt")
+            .create_with_contents("one")
+            .unwrap();
+        second
+            .join_component("file.txt")
+            .create_with_contents("two")
+            .unwrap();
+        let ptr = shared.join_component("ptr");
+        std::os::unix::fs::symlink("../packages/a/first", &ptr).unwrap();
+        std::os::unix::fs::symlink("../../shared/ptr", package.join_component("zalias")).unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git::<&str>(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &[],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        std::fs::remove_file(ptr.as_std_path()).unwrap();
+        std::os::unix::fs::symlink("../packages/a/second", &ptr).unwrap();
+        assert_ne!(
+            before,
+            hashed(),
+            "retargeting intermediate symlink shared/ptr must change package hashes"
+        );
+    }
+
+    /// Inherited `.gitignore` rules must stop at the nearest `.git` repository
+    /// boundary (matching `WalkBuilder`), so an outer `.gitignore` above a
+    /// nested checkout does not suppress recovered aliases inside `inner`.
+    #[cfg(unix)]
+    #[test]
+    fn test_alias_recovery_stops_inherited_gitignore_at_git_boundary() {
+        let (_tmp, outer) = tmp_dir();
+        outer
+            .join_component(".gitignore")
+            .create_with_contents("/inner/zalias/file.txt\n")
+            .unwrap();
+        let inner = outer.join_component("inner");
+        inner.join_component(".git").create_dir_all().unwrap();
+        let adata = inner.join_component("adata");
+        adata.create_dir_all().unwrap();
+        let file = adata.join_component("file.txt");
+        file.create_with_contents("v1").unwrap();
+        std::os::unix::fs::symlink("adata", inner.join_component("zalias")).unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git(
+                &inner,
+                &AnchoredSystemPathBuf::from_raw("").unwrap(),
+                &["!adata/file.txt"],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        assert!(
+            before.contains_key(&RelativeUnixPathBuf::new("zalias/file.txt").unwrap()),
+            "outer .gitignore above inner/.git must not hide zalias/file.txt: {:?}",
+            before.keys().collect::<Vec<_>>()
+        );
+
+        file.create_with_contents("v2").unwrap();
+        assert_ne!(
+            before,
+            hashed(),
+            "editing adata/file.txt must invalidate hashes via zalias/file.txt"
         );
     }
 
