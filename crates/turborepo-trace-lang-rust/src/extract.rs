@@ -22,7 +22,11 @@
 //! `Path::new`, `PathBuf::from`, `.join(…)`, `+` and top-level string
 //! `const`s/`static`s. Unknown parts become wildcards.
 
-use std::{cell::RefCell, collections::HashMap, path::Path};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use turborepo_trace_core::{
     Base, ExtractCx, Part, RawRef, RefFlags, RefKind, RefSink, Span, Specifier, Uncertainty,
@@ -143,11 +147,15 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
                 file_test: false,
                 file_only_test: false,
                 consts: HashMap::new(),
+                const_gen: 0,
+                root_min_const_gen: 0,
+                temporary: HashSet::new(),
                 fs_alias: HashMap::new(),
                 qual_alias: HashMap::new(),
                 insta: None,
                 attr_refs: Vec::new(),
                 last_closed: None,
+                transparent_open: None,
             };
             rec.run(out);
         }
@@ -168,12 +176,34 @@ pub fn extract<'s>(src: &'s [u8], cx: &ExtractCx<'_>, out: &mut RefSink<'s>) {
 #[derive(Clone, Debug)]
 struct Scope {
     close: u8,
+    /// Restore bindings shadowed by this block when its delimiter closes.
+    shadowed: HashMap<String, Option<(u64, Option<usize>, Ev)>>,
+    /// Index in `Rec::scopes` of the nearest enclosing lexical
+    /// (non-transparent) scope, or `None` when inside only transparent
+    /// `cfg_if!` token groups at file top level. Maintained in O(1) on push
+    /// so binding declarations never scan the scope stack.
+    owner_scope: Option<usize>,
+    /// Minimum `const_gen` required for a constant in `Rec::consts` to be
+    /// visible in this scope. Bumped in O(1) by `use ...::*;` glob imports so
+    /// sibling glob blocks never drain or restore all outer constants.
+    min_const_gen: u64,
+    /// True for an unknown `cfg_if!` branch (`cfg == Tri::Unknown`): closing it
+    /// must invalidate any binding it declared in the enclosing scope instead
+    /// of restoring a shadowed outer literal.
+    invalidates_outer: bool,
     cfg: Tri,
     test: bool,
     /// Only a test build has what is inside ([`AttrInfo::only_test`]).
     only_test: bool,
     /// For an inline module body: its directory segment.
     mod_seg: Option<String>,
+    /// Index in `Rec::scopes` of the nearest enclosing inline module
+    /// (`mod_seg.is_some()`), maintained in O(1) on push.
+    current_mod: Option<usize>,
+    /// Index in `Rec::scopes` of the parent inline module of `current_mod`
+    /// (`None` when `current_mod` is a top-level inline module), maintained in
+    /// O(1) on push.
+    parent_mod: Option<usize>,
     /// For a branch of a `cfg_if!`-style chain (`if #[cfg(a)] { … } else …`):
     /// the condition an `else` after it gets, `¬a ∧ ¬(earlier branches)`.
     chain: Option<Tri>,
@@ -221,6 +251,9 @@ struct Ev {
 enum Anchor {
     /// No anchor: interpreted by the API (file dir, crate root or cwd).
     Rel,
+    /// A fresh `tempfile` directory. Never infer this for the shared OS temp
+    /// directory.
+    Temporary,
     /// The directory of the current file (`file!()`).
     FileDir,
     /// `env!("CARGO_MANIFEST_DIR")`.
@@ -337,6 +370,9 @@ impl Ev {
     /// String concatenation (`concat!`, `format!`, `+`): the shared
     /// [`Anchored::concat`] (an anchor is only meaningful at the start).
     fn concat(self, b: Ev) -> Ev {
+        if self.anchor == Anchor::Temporary || b.anchor == Anchor::Temporary {
+            return Self::unknown("formatted temporary path");
+        }
         let (a, ea) = self.into_shared();
         let (b, eb) = b.into_shared();
         Ev::from_shared(a.concat(b), ea.or(eb))
@@ -345,6 +381,18 @@ impl Ev {
     /// `Path::join`: the shared [`Anchored::join`] with [`JoinStyle::Reset`]
     /// (an absolute or anchored argument replaces the base).
     fn join(self, b: Ev) -> Ev {
+        if self.anchor == Anchor::Temporary && b.anchor == Anchor::Rel {
+            // Path::join can replace its base. Keep only literal children on
+            // both Unix and Windows, regardless of the host doing the trace.
+            if b.val.as_str().is_some_and(|s| {
+                !s.contains([':', '\\'])
+                    && !s.starts_with('/')
+                    && !s.split('/').any(|part| part == "..")
+            }) {
+                return self;
+            }
+            return Self::unknown("possible escape from temporary directory");
+        }
         let (a, ea) = self.into_shared();
         let (b, eb) = b.into_shared();
         Ev::from_shared(a.join(b, JoinStyle::Reset), ea.or(eb))
@@ -375,7 +423,14 @@ struct Rec<'a> {
     file_test: bool,
     /// `#![cfg(test)]`: only a test build has the file.
     file_only_test: bool,
-    consts: HashMap<String, Ev>,
+    consts: HashMap<String, (u64, Option<usize>, Ev)>,
+    /// Monotonic generation stamped on constant insertions and glob imports so
+    /// `use ...::*;` hides outer constants in O(1) without draining `consts`.
+    const_gen: u64,
+    /// Minimum `const_gen` visible at file top level.
+    root_min_const_gen: u64,
+    /// Temporary paths are only trusted within straight-line code.
+    temporary: HashSet<String>,
     /// `use std::fs::read_to_string as rts;` → `rts` = (`fs`,
     /// `read_to_string`).
     fs_alias: HashMap<String, (String, String)>,
@@ -391,9 +446,38 @@ struct Rec<'a> {
     /// The last closed `}`: its token index and the chain condition of its
     /// scope.
     last_closed: Option<(usize, Option<Tri>)>,
+    /// Opening delimiter token index of a `cfg_if!` macro invocation whose
+    /// token group does not introduce a lexical scope.
+    transparent_open: Option<usize>,
 }
 
 impl<'a> Rec<'a> {
+    fn current_const_floor(&self) -> u64 {
+        self.scopes
+            .last()
+            .and_then(|s| s.owner_scope)
+            .map_or(self.root_min_const_gen, |owner| {
+                self.scopes[owner].min_const_gen
+            })
+    }
+
+    fn lookup_const(&self, name: &str) -> Option<&Ev> {
+        let floor = self.current_const_floor();
+        self.consts
+            .get(name)
+            .filter(|(const_gen, _, _)| *const_gen >= floor)
+            .map(|(_, _, ev)| ev)
+    }
+
+    /// Scope index of the parent module for a `super::` import from the current
+    /// position (`None` when the parent module is the file root, or `Err(())`
+    /// when not inside any inline module), in O(1).
+    fn super_module_owner(&self) -> Result<Option<usize>, ()> {
+        let scope = self.scopes.last().ok_or(())?;
+        scope.current_mod.ok_or(())?;
+        Ok(scope.parent_mod)
+    }
+
     fn tok(&self, i: usize) -> Option<&'a Tok> {
         self.toks.get(i)
     }
@@ -557,6 +641,23 @@ impl<'a> Rec<'a> {
         let mut i = 0usize;
         while i < n {
             let t = self.toks[i];
+            // Blocks, closure parameters, patterns, and operations that can
+            // populate a temporary directory from repository files invalidate
+            // temporary provenance.
+            if !self.temporary.is_empty()
+                && (matches!(t.kind, TokKind::Punct(b'{' | b'}' | b'|' | b'#'))
+                    || (self.keyword(i, "let")
+                        && (self.ident(i + 1).is_none() || !self.punct(i + 2, b'=')))
+                    || self.ident(i).is_some_and(|id| {
+                        id.starts_with("copy")
+                            || matches!(
+                                id,
+                                "symlink" | "symlink_file" | "symlink_dir" | "hard_link" | "rename"
+                            )
+                    }))
+            {
+                self.temporary.clear();
+            }
             match t.kind {
                 TokKind::Punct(b'#') => {
                     if self.punct(i + 1, b'[') {
@@ -578,7 +679,8 @@ impl<'a> Rec<'a> {
                     }
                 }
                 TokKind::Punct(c @ (b'{' | b'(' | b'[')) => {
-                    self.open(c, None);
+                    let transparent = self.transparent_open.take_if(|o| *o == i).is_some();
+                    self.open(c, None, transparent);
                 }
                 TokKind::Punct(c @ (b'}' | b')' | b']')) => {
                     // Pop to the matching opener within a few levels; a stray closer is
@@ -586,7 +688,33 @@ impl<'a> Rec<'a> {
                     if let Some(k) = self.scopes.iter().rev().take(4).position(|s| s.close == c) {
                         let keep = self.scopes.len() - 1 - k;
                         let chain = self.scopes.get(keep).and_then(|s| s.chain);
-                        self.scopes.truncate(keep);
+                        let drained: Vec<_> = self.scopes.drain(keep..).collect();
+                        let enclosing_owner = self.scopes.last().and_then(|s| s.owner_scope);
+                        for scope in drained.into_iter().rev() {
+                            if scope.invalidates_outer {
+                                if scope.min_const_gen > self.current_const_floor() {
+                                    if let Some(owner) = enclosing_owner {
+                                        self.scopes[owner].min_const_gen = scope.min_const_gen;
+                                    } else {
+                                        self.root_min_const_gen = scope.min_const_gen;
+                                    }
+                                }
+                                for (name, previous) in scope.shadowed {
+                                    self.consts.remove(&name);
+                                    if let Some(owner) = enclosing_owner {
+                                        self.scopes[owner].shadowed.entry(name).or_insert(previous);
+                                    }
+                                }
+                            } else {
+                                for (name, previous) in scope.shadowed {
+                                    if let Some(value) = previous {
+                                        self.consts.insert(name, value);
+                                    } else {
+                                        self.consts.remove(&name);
+                                    }
+                                }
+                            }
+                        }
                         if c == b'}' {
                             self.last_closed = Some((i, chain));
                         }
@@ -636,7 +764,7 @@ impl<'a> Rec<'a> {
         }
     }
 
-    fn open(&mut self, c: u8, mod_seg: Option<String>) {
+    fn open(&mut self, c: u8, mod_seg: Option<String>, transparent_macro: bool) {
         let close = match c {
             b'{' => b'}',
             b'(' => b')',
@@ -659,12 +787,40 @@ impl<'a> Rec<'a> {
             test |= p.test;
             only_test |= p.only_test;
         }
+        // Only a definitely-selected `cfg_if!` branch (`cfg == Tri::True`) or
+        // the `cfg_if!` outer token group is transparent to the enclosing scope;
+        // an unknown branch (`Tri::Unknown`, e.g. feature predicates or
+        // `--all-targets`) scopes its bindings so a later read stays conservative
+        // rather than collapsing to the last branch's literal.
+        let transparent = transparent_macro || (chain.is_some() && cfg == Tri::True);
+        let invalidates_outer = chain.is_some() && cfg == Tri::Unknown;
+        let owner_scope = if transparent {
+            self.scopes.last().and_then(|s| s.owner_scope)
+        } else {
+            Some(self.scopes.len())
+        };
+        let min_const_gen = self.current_const_floor();
+        let (prev_mod, prev_parent_mod) = self
+            .scopes
+            .last()
+            .map_or((None, None), |s| (s.current_mod, s.parent_mod));
+        let (current_mod, parent_mod) = if mod_seg.is_some() {
+            (Some(self.scopes.len()), prev_mod)
+        } else {
+            (prev_mod, prev_parent_mod)
+        };
         self.scopes.push(Scope {
             close,
+            shadowed: HashMap::new(),
+            owner_scope,
+            min_const_gen,
+            invalidates_outer,
             cfg,
             test,
             only_test,
             mod_seg,
+            current_mod,
+            parent_mod,
             chain,
         });
     }
@@ -680,9 +836,12 @@ impl<'a> Rec<'a> {
                 if let Some((k, Some(c))) = self.last_closed
                     && k + 1 == i
                 {
-                    self.open(b'{', None);
+                    let parent_cfg = self.scopes.last().map_or(Tri::True, |s| s.cfg);
+                    let else_cfg = parent_cfg.and(c);
+                    self.open(b'{', None, else_cfg == Tri::True);
                     if let Some(s) = self.scopes.last_mut() {
-                        s.cfg = s.cfg.and(c);
+                        s.cfg = else_cfg;
+                        s.invalidates_outer = else_cfg == Tri::Unknown;
                     }
                     return Some(i + 2);
                 }
@@ -705,6 +864,9 @@ impl<'a> Rec<'a> {
                 self.tok(o)
                     .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'(' | b'[' | b'{')))
             }) {
+                if name == "cfg_if" {
+                    self.transparent_open = Some(open);
+                }
                 self.macro_call(i, name, open, out);
             }
             return None;
@@ -967,7 +1129,7 @@ impl<'a> Rec<'a> {
                 .and_then(|p| p.paths.iter().find(|(_, c)| *c == Tri::True))
                 .map(|(p, _)| p.clone())
                 .unwrap_or(name);
-            self.open(b'{', Some(seg));
+            self.open(b'{', Some(seg), false);
             return Some(j + 1);
         }
         None
@@ -1035,6 +1197,27 @@ impl<'a> Rec<'a> {
                         leaf = true;
                     }
                 }
+                TokKind::Punct(b'*') => {
+                    // Only `use super::*;` directly at the top of an inline
+                    // module before any local constant shadowing is guaranteed
+                    // to re-import the exact parent-module bindings already in
+                    // `self.consts`. Any other glob import advances the scope
+                    // generation floor in O(1).
+                    let preserves_parent = path.as_slice() == ["super"]
+                        && self
+                            .scopes
+                            .last()
+                            .is_some_and(|s| s.mod_seg.is_some() && s.shadowed.is_empty());
+                    if self.flags().is_some() && !preserves_parent {
+                        self.const_gen += 1;
+                        if let Some(owner) = self.scopes.last().and_then(|s| s.owner_scope) {
+                            self.scopes[owner].min_const_gen = self.const_gen;
+                        } else {
+                            self.root_min_const_gen = self.const_gen;
+                        }
+                    }
+                    leaf = false;
+                }
                 TokKind::Punct(b'{') => marks.push(path.len()),
                 TokKind::Punct(b',') => {
                     if leaf {
@@ -1052,7 +1235,6 @@ impl<'a> Rec<'a> {
                     alias = None;
                     path.truncate(marks.pop().unwrap_or(0));
                 }
-                TokKind::Punct(b'*') => leaf = false,
                 _ => {}
             }
             j += 1;
@@ -1072,7 +1254,28 @@ impl<'a> Rec<'a> {
         let Some(name) = path.last().cloned() else {
             return;
         };
+        let unaliased = alias.is_none();
         let local = alias.unwrap_or_else(|| name.clone());
+        let preserves_super = path.len() == 2
+            && path[0] == "super"
+            && unaliased
+            && self.super_module_owner().ok().is_some_and(|parent_mod| {
+                let floor = self.current_const_floor();
+                self.consts
+                    .get(&local)
+                    .is_some_and(|(g, owner, _)| *g >= floor && *owner == parent_mod)
+            });
+        if self.flags().is_some() && !preserves_super {
+            self.temporary.remove(&local);
+            if let Some(previous) = self.consts.remove(&local)
+                && let Some(owner) = self.scopes.last().and_then(|s| s.owner_scope)
+            {
+                self.scopes[owner]
+                    .shadowed
+                    .entry(local.clone())
+                    .or_insert(Some(previous));
+            }
+        }
         let parent = path.len().checked_sub(2).map(|k| path[k].as_str());
         if matches!(parent, Some("fs" | "fs_err"))
             && api::lookup(APIS, Some("fs"), &name, CallStyle::Call).is_some()
@@ -1103,9 +1306,42 @@ impl<'a> Rec<'a> {
         };
         // The old binding is in scope in the initializer, but never after
         // the declaration, even if we cannot evaluate its replacement.
-        let value = self.initializer(i, at);
-        self.consts.remove(&name);
-        let Some((ev, span)) = value else { return };
+        let (value, escapes_temp) = self.initializer(i, at);
+        self.temporary.remove(&name);
+        let previous = self.consts.remove(&name);
+        if (previous.is_some() || value.is_some())
+            && let Some(owner) = self.scopes.last().and_then(|s| s.owner_scope)
+        {
+            self.scopes[owner]
+                .shadowed
+                .entry(name.clone())
+                .or_insert(previous);
+        }
+        let Some((ev, span)) = value else {
+            if escapes_temp {
+                self.temporary.clear();
+            }
+            return;
+        };
+        if ev.anchor == Anchor::Temporary {
+            if self.keyword(i, "let")
+                && at == i + 1
+                && self.punct(at + 1, b'=')
+                && self.pending_active().is_none_or(|p| p.cfg.is_none())
+                && ev.val.as_str().is_some()
+            {
+                self.temporary.insert(name);
+            } else if escapes_temp {
+                self.temporary.clear();
+            }
+            return;
+        }
+        if escapes_temp {
+            // A binding derived from a temporary path (such as `.display().to_string()`)
+            // could not be tracked as `Anchor::Temporary`; drop temporary provenance
+            // so later reads cannot miss fixture writes through the escaped alias.
+            self.temporary.clear();
+        }
         if matches!(
             ev.anchor,
             Anchor::CrateRoot | Anchor::CanonicalCrateRoot { .. } | Anchor::FileDir
@@ -1125,11 +1361,13 @@ impl<'a> Rec<'a> {
             }
         }
         if ev.val.as_str().is_some() || ev.anchor != Anchor::Rel {
-            self.consts.insert(name, ev);
+            let owner = self.scopes.last().and_then(|s| s.owner_scope);
+            self.const_gen += 1;
+            self.consts.insert(name, (self.const_gen, owner, ev));
         }
     }
 
-    fn initializer(&self, i: usize, at: usize) -> Option<(Ev, Span)> {
+    fn initializer(&self, i: usize, at: usize) -> (Option<(Ev, Span)>, bool) {
         let lim = (i + MAX_ARG_TOKENS).min(self.toks.len());
         let mut depth = 0usize;
         let mut eq = None;
@@ -1139,7 +1377,7 @@ impl<'a> Rec<'a> {
                 TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
                 TokKind::Punct(b')' | b']' | b'}') => {
                     if depth == 0 {
-                        return None;
+                        return (None, false);
                     }
                     depth -= 1;
                 }
@@ -1152,7 +1390,7 @@ impl<'a> Rec<'a> {
             }
         }
         let (Some(eq), Some(end)) = (eq, end) else {
-            return None;
+            return (None, false);
         };
         // `==`, `=>`, `<=`, ... are not the binding `=`.
         if self
@@ -1160,11 +1398,30 @@ impl<'a> Rec<'a> {
             .get(eq + 1)
             .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'=' | b'>')))
         {
-            return None;
+            return (None, false);
         }
+        let escapes_temp = !self.temporary.is_empty()
+            && (eq + 1..end).any(|j| self.ident(j).is_some_and(|id| self.temporary.contains(id)))
+            && !(eq + 1..end).any(|j| {
+                matches!(
+                    self.ident(j),
+                    Some(
+                        "read"
+                            | "read_to_string"
+                            | "read_dir"
+                            | "metadata"
+                            | "open"
+                            | "open_buffered"
+                            | "exists"
+                            | "is_file"
+                            | "is_dir"
+                    )
+                )
+            });
         let mut k = eq + 1;
         let ev = self.expr(&mut k, end, 0);
-        (k == end && eq + 1 < end).then(|| (ev, self.span(eq + 1, end - 1)))
+        let value = (k == end && eq + 1 < end).then(|| (ev, self.span(eq + 1, end - 1)));
+        (value, escapes_temp)
     }
 
     // ---- macros and calls ----
@@ -1179,6 +1436,16 @@ impl<'a> Rec<'a> {
 
     fn macro_call<'s>(&mut self, i: usize, name: &str, open: usize, out: &mut RefSink<'s>) {
         let close = self.matching(open);
+        // Unmodeled macros given a temporary-path binding (e.g. `duct::cmd!`
+        // running `cp`) can populate the temporary directory from repository
+        // files, so drop temporary provenance unless the macro is known pure.
+        if !self.temporary.is_empty()
+            && !is_benign_temp_macro(name)
+            && (open + 1..close)
+                .any(|k| self.ident(k).is_some_and(|id| self.temporary.contains(id)))
+        {
+            self.temporary.clear();
+        }
         let span = self.span(i, close.min(self.toks.len().saturating_sub(1)));
         match name {
             "include" | "include_str" | "include_bytes" | "doctest" => {
@@ -1422,16 +1689,16 @@ impl<'a> Rec<'a> {
             return;
         }
         let method = i > 0 && self.punct(i - 1, b'.');
+        let qual = (!method).then(|| {
+            self.qualifier(i)
+                .map(|q| self.qual_alias.get(q).map_or(q, String::as_str))
+        });
         let entry = if method {
-            if !self.build_script {
-                return;
-            }
-            api::lookup(APIS, Some("cc::Build"), name, CallStyle::Call)
+            self.build_script
+                .then(|| api::lookup(APIS, Some("cc::Build"), name, CallStyle::Call))
+                .flatten()
         } else {
-            let qual = self
-                .qualifier(i)
-                .map(|q| self.qual_alias.get(q).map_or(q, String::as_str));
-            match qual {
+            match qual.flatten() {
                 Some(q) => api::lookup(APIS, Some(q), name, CallStyle::Call)
                     .or_else(|| api::lookup(LOADERS, Some(q), name, CallStyle::Call)),
                 None => self
@@ -1440,7 +1707,22 @@ impl<'a> Rec<'a> {
                     .and_then(|(q, n)| api::lookup(APIS, Some(q), n, CallStyle::Call)),
             }
         };
-        let Some(e) = entry else { return };
+        let Some(e) = entry else {
+            // An unmodeled call handed a temporary-path binding (e.g. a helper
+            // that copies repository fixtures into `dir.path()`, or
+            // `Fixture::new("fixtures", dir.path())`, or
+            // `Command::new("cp").arg(&dst)`) can populate the temporary
+            // directory from repository files, so drop temporary provenance.
+            if !self.temporary.is_empty() && !is_benign_temp_call(qual.flatten(), name, method) {
+                let close = self.matching(i + 1);
+                if (i + 2..close)
+                    .any(|k| self.ident(k).is_some_and(|id| self.temporary.contains(id)))
+                {
+                    self.temporary.clear();
+                }
+            }
+            return;
+        };
         let Some(flags) = self.flags() else { return };
         let open = i + 1;
         let close = self.matching(open);
@@ -1449,6 +1731,13 @@ impl<'a> Rec<'a> {
             return;
         };
         let ev = self.eval_range(a, b);
+        if ev.anchor == Anchor::Temporary
+            && ev.val.as_str().is_some()
+            && matches!(e.kind, RefKind::FsRead | RefKind::FsReadDir)
+            && !self.build_script
+        {
+            return;
+        }
         let base = match e.base {
             api::BaseRule::PackageRoot => RelBase::CrateRoot,
             api::BaseRule::FileDir => RelBase::FileDir,
@@ -1489,6 +1778,7 @@ impl<'a> Rec<'a> {
         let test_cwd = self.build_script || self.state().1;
         let mut uncertainty = None;
         let (base, val) = match ev.anchor {
+            Anchor::Temporary => (Base::Cwd, Value::unknown("temporary path")),
             Anchor::OutDir => {
                 let rest = match &ev.val {
                     Value::Str(s) => s.clone(),
@@ -1609,7 +1899,23 @@ impl<'a> Rec<'a> {
                 *i = close + 1;
             }
             ev = match (m, arg) {
+                ("join", Some(a))
+                    if ev.anchor == Anchor::Temporary
+                        && a.anchor == Anchor::Rel
+                        && !(*i == start + 5
+                            && self
+                                .tok(start + 3)
+                                .is_some_and(|t| matches!(t.kind, TokKind::Str(_)))) =>
+                {
+                    Ev::unknown("dynamic temporary path")
+                }
                 ("join", Some(a)) => ev.join(a),
+                ("path" | "unwrap" | "expect" | "as_path" | "to_path_buf", _)
+                    if ev.anchor == Anchor::Temporary && self.punct(start + 2, b'(') =>
+                {
+                    ev
+                }
+                _ if ev.anchor == Anchor::Temporary => Ev::unknown("transformed temporary path"),
                 ("canonicalize", None)
                     if self.punct(start + 2, b'(')
                         && matches!(
@@ -1719,6 +2025,14 @@ impl<'a> Rec<'a> {
                         .len()
                         .checked_sub(2)
                         .map_or(("", last), |k| (segs[k], last));
+                    if close == open + 1
+                        && matches!(
+                            segs.as_slice(),
+                            ["tempfile", "tempdir"] | ["tempfile", "TempDir", "new"]
+                        )
+                    {
+                        return Ev::anchored(Anchor::Temporary);
+                    }
                     return match callee {
                         ("Path" | "PathBuf" | "String" | "OsStr" | "OsString", _)
                         | (_, "Path" | "PathBuf") => match self.args(open, close).first() {
@@ -1728,8 +2042,11 @@ impl<'a> Rec<'a> {
                         _ => Ev::unknown(self.text(start, (*i).min(end))),
                     };
                 }
+                if segs.len() == 1 && self.temporary.contains(last) {
+                    return Ev::anchored(Anchor::Temporary);
+                }
                 if segs.len() == 1
-                    && let Some(c) = self.consts.get(last)
+                    && let Some(c) = self.lookup_const(last)
                 {
                     return c.clone();
                 }
@@ -1836,7 +2153,7 @@ impl<'a> Rec<'a> {
                         named
                             .get(key)
                             .cloned()
-                            .or_else(|| self.consts.get(key).cloned())
+                            .or_else(|| self.lookup_const(key).cloned())
                     };
                     acc = acc.concat(Ev::str(std::mem::take(&mut lit)));
                     acc = acc.concat(v.unwrap_or_else(|| Ev::unknown(format!("{{{inner}}}"))));
@@ -1890,4 +2207,73 @@ fn expand_manifest_var(s: &str) -> Ev {
         };
     }
     Ev::str(s)
+}
+
+/// Whether an unmodeled call given a temporary-path binding cannot populate
+/// that directory from repository files on its own (nested tracked reads like
+/// `fs::write(&dst, fs::read("fixture")?)` are extracted separately).
+fn is_benign_temp_call(qual: Option<&str>, name: &str, method: bool) -> bool {
+    if method {
+        matches!(
+            name,
+            "path"
+                | "join"
+                | "as_path"
+                | "to_path_buf"
+                | "unwrap"
+                | "expect"
+                | "display"
+                | "exists"
+                | "is_file"
+                | "is_dir"
+                | "to_str"
+                | "to_string_lossy"
+                | "file_name"
+                | "extension"
+                | "strip_prefix"
+                | "starts_with"
+                | "ends_with"
+                | "clone"
+                | "as_ref"
+                | "into"
+                | "to_owned"
+                | "as_os_str"
+        )
+    } else {
+        matches!(
+            (qual, name),
+            (
+                Some("fs" | "fs_err"),
+                "write"
+                    | "create_dir"
+                    | "create_dir_all"
+                    | "remove_file"
+                    | "remove_dir"
+                    | "remove_dir_all"
+            ) | (Some("File"), "create")
+                | (Some("Path"), "new")
+                | (Some("PathBuf"), "from")
+        )
+    }
+}
+
+/// Macros that only inspect, format, or assert on arguments without populating
+/// temporary directories from repository files.
+fn is_benign_temp_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "println"
+            | "eprintln"
+            | "print"
+            | "eprint"
+            | "dbg"
+            | "matches"
+            | "cfg_if"
+    )
 }
