@@ -88,7 +88,7 @@ impl RepoGitIndex {
     fn new_from_gix_index(git: &GitRepo) -> Result<Self, Error> {
         use rayon::prelude::*;
 
-        let git_dir = crate::worktree::resolve_git_dir(&git.root)?;
+        let git_dir = crate::worktree::resolve_git_dir(git.root())?;
         let index_path = git_dir.join_component("index");
 
         if !index_path.exists() {
@@ -158,7 +158,7 @@ impl RepoGitIndex {
         // `Stat` uses, so list each parent directory once instead. Entries a
         // listing doesn't cover, or that don't match it, take the per-file path.
         #[cfg(windows)]
-        let listed_stats = listed_stats(&git.root, &index);
+        let listed_stats = listed_stats(git.root(), &index);
 
         // Classify entries in parallel: stat each file, compare with index,
         // and carry the raw ObjectId (20 bytes, Copy) instead of a heap-allocated
@@ -195,7 +195,7 @@ impl RepoGitIndex {
 
                     // Git index paths are normalized repo-relative paths, so avoid
                     // per-entry path_clean normalization before stat calls.
-                    let abs_path = git.root.join_unix_path_unchecked(&rel_path);
+                    let abs_path = git.root().join_unix_path_unchecked(&rel_path);
 
                     match gix_index::fs::Metadata::from_path_no_follow(abs_path.as_std_path()) {
                         Ok(fs_meta) => {
@@ -346,7 +346,7 @@ impl RepoGitIndex {
         let git1 = git.clone();
         let git2 = git.clone();
         let git3 = git.clone();
-        let walk_root = git.root.as_std_path().to_path_buf();
+        let walk_root = git.root().as_std_path().to_path_buf();
         let walk_prefixes: Vec<_> = prefixes.to_vec();
 
         let ls_tree_handle =
@@ -987,7 +987,7 @@ fn find_untracked_files(
 
     use ignore::WalkBuilder;
 
-    let root = std::sync::Arc::new(git.root.as_std_path().to_path_buf());
+    let root = std::sync::Arc::new(git.root().as_std_path().to_path_buf());
     let scope = std::sync::Arc::new(UntrackedScope::new(prefixes));
 
     // Pre-build gitignore matchers from all tracked .gitignore files.
@@ -1789,10 +1789,7 @@ fn verify_candidate(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::{BTreeMap, HashMap},
-        sync::OnceLock,
-    };
+    use std::collections::{BTreeMap, HashMap};
 
     use tempfile::TempDir;
     use turbopath::{AbsoluteSystemPathBuf, RelativeUnixPathBuf};
@@ -1851,15 +1848,7 @@ mod tests {
 
     fn test_git_repo(root: &std::path::Path) -> GitRepo {
         let root = AbsoluteSystemPathBuf::try_from(root).unwrap();
-        GitRepo {
-            root: root.clone(),
-            bin: root,
-            attrs: OnceLock::new(),
-            github_actions_remote_base_ref_fallback: false,
-            file_hash_mode: crate::FileHashMode::ContentOnly,
-            slowest_files: None,
-            change_prefetch: Default::default(),
-        }
+        GitRepo::from_cli(crate::GitCli::with_bin(root.clone(), root))
     }
 
     fn git(root: &std::path::Path, args: &[&str]) {

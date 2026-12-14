@@ -311,14 +311,14 @@ impl Fixture {
                 panic!("expected a git backend for the fallback")
             };
             let _ = git.git_attrs();
-            git.bin = self.root.join_component("missing-git");
+            git.set_bin(self.root.join_component("missing-git"));
             if !selection.selects_default_files() {
                 // Explicit-only selections hash matched files in-process
                 // without spawning `git.bin`. Moving `git.root` outside the
                 // package forces `get_package_file_hashes_from_inputs` to fail
                 // on `self.root.anchor(&full_pkg_path)` and fall back to manual
                 // hashing mid-run.
-                git.root = self.root.join_component("not-a-parent");
+                git.set_root(self.root.join_component("not-a-parent"));
             }
         }
         scm
