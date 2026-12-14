@@ -1,11 +1,10 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{fs, path::Path, process::Command};
 
-use common::{git, run_turbo, run_turbo_with_env};
 use serde_json::{Value, json};
+
+use crate::common::{git, run_turbo, run_turbo_with_env};
 
 fn lockfile(version: &str, later: bool) -> String {
     let specifier = if later { "^2.0.0" } else { "^1.0.0" };
@@ -53,7 +52,7 @@ fn query_names(root: &Path, base: &str, head: Option<&str>) -> Vec<String> {
     assert!(
         output.status.success(),
         "{}",
-        common::combined_output(&output)
+        crate::common::combined_output(&output)
     );
     let data: Value = serde_json::from_slice(&output.stdout).unwrap();
     data["data"]["affectedPackages"]["items"]
@@ -142,7 +141,7 @@ fn explicit_head_lockfile_comparison_is_independent_of_checkout() {
         assert!(
             output.status.success(),
             "{}",
-            common::combined_output(&output)
+            crate::common::combined_output(&output)
         );
         let data: Value = serde_json::from_slice(&output.stdout).unwrap();
         let tasks: Vec<_> = data["tasks"]
@@ -190,7 +189,7 @@ fn explicit_head_lockfile_comparison_is_independent_of_checkout() {
         assert!(
             committed.status.success(),
             "{}",
-            common::combined_output(&committed)
+            crate::common::combined_output(&committed)
         );
         let data: Value = serde_json::from_slice(&committed.stdout).unwrap();
         assert!(data["tasks"].as_array().unwrap().is_empty());
@@ -206,7 +205,7 @@ fn explicit_head_lockfile_comparison_is_independent_of_checkout() {
             assert!(
                 output.status.success(),
                 "staged={staged}: {}",
-                common::combined_output(&output)
+                crate::common::combined_output(&output)
             );
             let data: Value = serde_json::from_slice(&output.stdout).unwrap();
             let tasks: Vec<_> = data["tasks"]
@@ -366,7 +365,7 @@ fn explicit_head_scopes_lockfile_changes_without_javascript_package_manager() {
     assert!(
         output.status.success(),
         "{}",
-        common::combined_output(&output)
+        crate::common::combined_output(&output)
     );
     let data: Value = serde_json::from_slice(&output.stdout).unwrap();
     let tasks: Vec<_> = data["tasks"]

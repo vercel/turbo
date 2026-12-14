@@ -1,5 +1,5 @@
 ---
-source: crates/turborepo/tests/graph_test.rs
+source: crates/turborepo/tests/cli/graph_test.rs
 expression: stderr.to_string()
 ---
  ERROR  invalid value 'graph.mdx' for '--graph': Unsupported file extension: mdx. Supported extensions are: svg, png, jpg, pdf, json, html, mermaid, dot

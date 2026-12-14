@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{fs, path::Path};
 
-use common::{git, run_turbo, setup};
+use crate::common::{git, run_turbo, setup};
 
 /// Set up a basic_monorepo fixture with a non-recursive root `something`
 /// script. The default fixture's `something` calls `turbo run build`, which

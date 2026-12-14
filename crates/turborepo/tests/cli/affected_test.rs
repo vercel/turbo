@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{fs, path::Path};
 
-use common::{git, run_turbo, run_turbo_with_env, setup, turbo_output_filters};
+use crate::common::{git, run_turbo, run_turbo_with_env, setup, turbo_output_filters};
 
 fn setup_affected(dir: &std::path::Path) {
     setup::setup_integration_test(dir, "basic_monorepo", "npm@10.5.0", false).unwrap();
@@ -1491,7 +1489,7 @@ const LOCKFILE_SCOPING_TASKS: [&str; 2] = ["build", "lint"];
 /// (`turbo-bump.patch`). `a#build` depends on `b#build`, so it is a task-level
 /// dependent of `b`, while `a#lint` is unrelated to `b`.
 fn setup_lockfile_scoping(dir: &Path, future_flag: &str) {
-    common::setup_lockfile_test(dir, "pnpm");
+    crate::common::setup_lockfile_test(dir, "pnpm");
     fs::write(
         dir.join("turbo.json"),
         serde_json::to_string_pretty(&serde_json::json!({
@@ -1615,7 +1613,7 @@ fn test_task_level_affected_scopes_lockfile_change_to_resolved_packages() {
         setup_lockfile_scoping(dir, future_flag);
 
         // Only `b`'s function-bind resolution changes.
-        common::apply_lockfile_patch(dir, "pnpm-lock.yaml", "pnpm-lock.patch");
+        crate::common::apply_lockfile_patch(dir, "pnpm-lock.yaml", "pnpm-lock.patch");
         commit_all(dir, "bump b's function-bind");
 
         for (selector, tasks) in lockfile_scoping_selections(dir, future_flag) {
@@ -1646,7 +1644,7 @@ fn test_task_level_affected_root_lockfile_change_selects_all_tasks() {
 
         // The root's `turbo` resolution changes, which invalidates every
         // package.
-        common::apply_lockfile_patch(dir, "pnpm-lock.yaml", "turbo-bump.patch");
+        crate::common::apply_lockfile_patch(dir, "pnpm-lock.yaml", "turbo-bump.patch");
         commit_all(dir, "bump root turbo");
 
         let expected: std::collections::BTreeSet<String> =
@@ -1673,14 +1671,14 @@ fn test_task_level_affected_reads_lockfile_at_merge_base_of_diverged_base() {
 
         // The feature branch bumps `b`'s function-bind resolution...
         git(dir, &["checkout", "-b", "feature", "--quiet"]);
-        common::apply_lockfile_patch(dir, "pnpm-lock.yaml", "pnpm-lock.patch");
+        crate::common::apply_lockfile_patch(dir, "pnpm-lock.yaml", "pnpm-lock.patch");
         commit_all(dir, "bump b's function-bind on feature");
 
         // ...and the base branch later lands the same bump independently, so
         // its tip lockfile equals the feature lockfile while the merge base
         // still has the old resolution.
         git(dir, &["checkout", "main", "--quiet"]);
-        common::apply_lockfile_patch(dir, "pnpm-lock.yaml", "pnpm-lock.patch");
+        crate::common::apply_lockfile_patch(dir, "pnpm-lock.yaml", "pnpm-lock.patch");
         commit_all(dir, "bump b's function-bind on main");
         git(dir, &["checkout", "feature", "--quiet"]);
 

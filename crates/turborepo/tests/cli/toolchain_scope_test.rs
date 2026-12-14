@@ -25,11 +25,9 @@
 
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{collections::BTreeSet, fs, path::Path};
 
-use common::setup;
+use crate::common::setup;
 
 #[cfg(unix)]
 const SPY_LOG_ENV: &str = "TOOLCHAIN_SCOPE_SPY_LOG";
@@ -719,7 +717,7 @@ fn spy_run(dir: &Path, args: &[&str], spy: &ToolchainSpy) -> std::process::Outpu
     let path = spy.path_env();
     let path = path.to_string_lossy();
     let log = spy.log_path().to_string_lossy();
-    common::run_turbo_with_env(
+    crate::common::run_turbo_with_env(
         dir,
         args,
         &[("PATH", path.as_ref()), (SPY_LOG_ENV, log.as_ref())],
@@ -1053,7 +1051,7 @@ fn cross_language_task_dependency_appears_in_the_selected_graph() {
         }),
     );
 
-    let output = common::run_turbo(
+    let output = crate::common::run_turbo(
         tempdir.path(),
         &["run", "build", "--filter=js-app", "--dry-run=json"],
     );
@@ -1090,7 +1088,7 @@ fn constrained_go_module_build_selection_retains_the_real_command() {
     write_js_dev_go_platform_constrained_workspace(tempdir.path(), false, false);
     setup::setup_git(tempdir.path()).unwrap();
 
-    let output = common::run_turbo(
+    let output = crate::common::run_turbo(
         tempdir.path(),
         &["run", "build", "--filter=api", "--dry-run=json"],
     );
@@ -1133,7 +1131,7 @@ fn constrained_go_module_dev_selection_resolves_build_tags_with_go() {
     write_js_dev_go_platform_constrained_workspace(tempdir.path(), false, false);
     setup::setup_git(tempdir.path()).unwrap();
 
-    let output = common::run_turbo(
+    let output = crate::common::run_turbo(
         tempdir.path(),
         &["run", "dev", "--filter=api", "--dry-run=json"],
     );
@@ -1287,14 +1285,14 @@ fn affected_query_loads_the_go_owner() {
     let tempdir = tempfile::tempdir().unwrap();
     write_js_dev_go_library_workspace(tempdir.path());
     setup::setup_git(tempdir.path()).unwrap();
-    common::git(tempdir.path(), &["checkout", "-b", "feature"]);
+    crate::common::git(tempdir.path(), &["checkout", "-b", "feature"]);
     write_file(
         tempdir.path(),
         "packages/js-dev/src/index.js",
         "module.exports = 1;\n",
     );
-    common::git(tempdir.path(), &["add", "."]);
-    common::git(
+    crate::common::git(tempdir.path(), &["add", "."]);
+    crate::common::git(
         tempdir.path(),
         &["commit", "-m", "change js-dev", "--quiet"],
     );
@@ -1338,7 +1336,8 @@ fn unqualified_missing_task_fails_after_loading_real_native_metadata() {
     write_js_dev_go_library_workspace(tempdir.path());
     setup::setup_git(tempdir.path()).unwrap();
 
-    let output = common::run_turbo(tempdir.path(), &["run", "doesnotexist", "--filter=js-dev"]);
+    let output =
+        crate::common::run_turbo(tempdir.path(), &["run", "doesnotexist", "--filter=js-dev"]);
     let combined = combined_output(&output);
     assert!(
         !output.status.success(),
@@ -1363,7 +1362,7 @@ fn unchanged_js_task_hash_is_stable_with_a_selected_rust_owner() {
     write_rust_workspace(tempdir.path());
     setup::setup_git(tempdir.path()).unwrap();
 
-    let js_only = common::run_turbo(
+    let js_only = crate::common::run_turbo(
         tempdir.path(),
         &["run", "build", "--filter=js-lib", "--dry-run=json"],
     );
@@ -1371,7 +1370,7 @@ fn unchanged_js_task_hash_is_stable_with_a_selected_rust_owner() {
     let js_only: serde_json::Value = serde_json::from_slice(&js_only.stdout).unwrap();
     let baseline = task_hash(&js_only, "js-lib#build");
 
-    let with_rust = common::run_turbo(
+    let with_rust = crate::common::run_turbo(
         tempdir.path(),
         &[
             "run",
@@ -1409,7 +1408,7 @@ fn unchanged_js_task_hash_is_stable_with_a_selected_go_owner() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_mixed_workspace(tempdir.path(), base_tasks());
 
-    let js_only = common::run_turbo(
+    let js_only = crate::common::run_turbo(
         tempdir.path(),
         &["run", "build", "--filter=js-lib", "--dry-run=json"],
     );
@@ -1417,7 +1416,7 @@ fn unchanged_js_task_hash_is_stable_with_a_selected_go_owner() {
     let js_only: serde_json::Value = serde_json::from_slice(&js_only.stdout).unwrap();
     let baseline = task_hash(&js_only, "js-lib#build");
 
-    let with_go = common::run_turbo(
+    let with_go = crate::common::run_turbo(
         tempdir.path(),
         &[
             "run",
@@ -1477,7 +1476,7 @@ version = "0.2.0"
     );
     setup::setup_git(tempdir.path()).unwrap();
 
-    let js_only = common::run_turbo(
+    let js_only = crate::common::run_turbo(
         tempdir.path(),
         &["run", "build", "--filter=js-lib", "--dry-run=json"],
     );
@@ -1485,7 +1484,7 @@ version = "0.2.0"
     let js_only: serde_json::Value = serde_json::from_slice(&js_only.stdout).unwrap();
     let baseline = task_hash(&js_only, "js-lib#build");
 
-    let co_output = common::run_turbo(
+    let co_output = crate::common::run_turbo(
         tempdir.path(),
         &[
             "run",
@@ -1538,7 +1537,7 @@ fn non_run_command_discovers_native_packages() {
     write_rust_workspace(tempdir.path());
     setup::setup_git(tempdir.path()).unwrap();
 
-    let output = common::run_turbo(tempdir.path(), &["ls", "--output", "json"]);
+    let output = crate::common::run_turbo(tempdir.path(), &["ls", "--output", "json"]);
     assert_success(&output, "turbo ls");
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("ls emits JSON");
     let names: BTreeSet<String> = json["packages"]["items"]
