@@ -13,7 +13,7 @@ use std::{
 
 use turborepo_trace_core::{
     Language,
-    env::{EnvAlt, EnvBase, EnvPart, EnvTerm},
+    env::{EnvAlt, EnvBase, EnvName, EnvPart, EnvTerm},
 };
 use turborepo_trace_graph::{GraphView, Origin, Patched};
 use turborepo_trace_store::{EnvAnswer, EnvDecl, Graph, GraphOptions, build};
@@ -363,6 +363,98 @@ fn a_spent_budget_recovers_a_variable_a_helper_binds_from_an_argument() {
     assert_eq!((stats.uses, stats.resolved), (1, 0), "{stats:?}");
     let p = Patched::new(&g, patch);
     assert!(depends_on(&p, "test/reader.ts", "test/zz-indep.ts"));
+}
+
+#[test]
+fn a_spent_budget_recovers_a_variable_a_nested_helper_binds() {
+    let t = tempfile::tempdir().unwrap();
+    let r = std::fs::canonicalize(t.path()).unwrap();
+    write(&r, ".gitignore", ".turbotrace\n");
+    write(&r, "package.json", r#"{"name":"root","version":"1.0.0"}"#);
+    write(&r, "fixtures/prices.json", "{}\n");
+    // `pathFor` forwards its argument to `getEnv`, so the name arrives through two
+    // bindings.
+    write(
+        &r,
+        "test/helper.ts",
+        "export function getEnv(key: string): string | undefined {\n  return \
+         process.env[key];\n}\nexport function pathFor(key: string): string | undefined {\n  \
+         return process.env['GLOBAL_PATH'] || getEnv(key);\n}\n",
+    );
+    write(
+        &r,
+        "test/reader.ts",
+        "import { readFileSync } from 'node:fs';\nimport { getEnv, pathFor } from \
+         './helper';\nexport const prices = JSON.parse(readFileSync(getEnv('CHAIN_A1') || \
+         pathFor('CHAIN_INDEP'), 'utf8'));\n",
+    );
+    for i in 0..12 {
+        write(&r, &format!("test/cycle{i:02}.ts"), &cycle_files());
+    }
+    write(
+        &r,
+        "test/zz-indep.ts",
+        "process.env.CHAIN_INDEP = require('node:path').join(__dirname, \
+         '../fixtures/prices.json');\n",
+    );
+    let g = graph(&r);
+    let (patch, stats) = g.env_patch(&[]);
+    assert_eq!((stats.uses, stats.resolved), (1, 0), "{stats:?}");
+    let p = Patched::new(&g, patch);
+    assert!(depends_on(&p, "test/reader.ts", "test/zz-indep.ts"));
+}
+
+#[test]
+fn a_spent_budget_takes_the_files_and_variables_an_oracle_answer_names() {
+    let t = tempfile::tempdir().unwrap();
+    let r = std::fs::canonicalize(t.path()).unwrap();
+    write(&r, ".gitignore", ".turbotrace\n");
+    write(&r, "package.json", r#"{"name":"root","version":"1.0.0"}"#);
+    write(&r, "fixtures/prices.json", "{}\n");
+    write(&r, "test/reader.ts", CHAIN_READER);
+    for i in 0..12 {
+        write(&r, &format!("test/cycle{i:02}.ts"), &cycle_files());
+    }
+    // The last assignment of the variable is one the file's own facts cannot read,
+    // so only a cross-file evaluator can answer for it.
+    write(
+        &r,
+        "test/scratch.ts",
+        "import { randomUUID } from 'node:crypto';\nimport path from 'node:path';\nexport \
+         function scratchFile({ prefix }: { prefix?: string } = {}): string {\n  return \
+         path.resolve(__dirname, '../.scratch', `${prefix ?? ''}${randomUUID()}`);\n}\n",
+    );
+    write(
+        &r,
+        "test/zz-unknown.ts",
+        "import { scratchFile } from './scratch';\nexport class PriceBook {\n  \
+         constructor(private readonly catalogFile = scratchFile({ prefix: 'prices-' })) {}\n  \
+         async childEnv() {\n    return { CHAIN_A1: this.catalogFile };\n  }\n}\n",
+    );
+    write(
+        &r,
+        "test/zz-extra.ts",
+        "process.env.CHAIN_EXTRA = require('node:path').join(__dirname, \
+         '../fixtures/prices.json');\n",
+    );
+    let g = graph(&r);
+    // The budget is spent on the cycle files, so the answer is asked for by name
+    // recovery rather than by the evaluation that stopped.
+    let scratch = g.node_by_path("test/scratch.ts").unwrap();
+    let oracle = |_, _: [u32; 2]| {
+        Some(EnvAnswer {
+            alts: vec![EnvAlt::Term(EnvTerm {
+                base: EnvBase::Str,
+                parts: vec![EnvPart::Var(EnvName::Name("CHAIN_EXTRA".to_owned()))],
+            })],
+            files: vec![scratch],
+        })
+    };
+    let (patch, stats) = g.env_patch_with(&[], &oracle);
+    assert_eq!((stats.uses, stats.resolved), (1, 0), "{stats:?}");
+    let p = Patched::new(&g, patch);
+    assert!(depends_on(&p, "test/reader.ts", "test/scratch.ts"));
+    assert!(depends_on(&p, "test/reader.ts", "test/zz-extra.ts"));
 }
 
 #[test]

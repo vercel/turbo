@@ -782,6 +782,18 @@ impl<'g> Eval<'g> {
                     found.push(s.node);
                 }
                 self.named_vars(&s.value.alts, &s.value.calls, s.node, None, &mut named, 0);
+                // A cross-file evaluator answers for the expressions the file's own
+                // facts cannot read: what its answer names is read too.
+                if let Some(at) = s.at
+                    && let Some(answer) = (self.oracle)(NodeId(s.node), at)
+                {
+                    for f in &answer.files {
+                        if !found.contains(&f.0) {
+                            found.push(f.0);
+                        }
+                    }
+                    self.named_vars(&answer.alts, &[], s.node, None, &mut named, 0);
+                }
                 for n in named.drain(..) {
                     if seen.insert(n.clone()) {
                         queue.push(n);
