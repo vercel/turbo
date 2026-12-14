@@ -3363,6 +3363,8 @@ mod tests {
             "* text=auto\n",
             "**/*.txt text=auto\n",
             "\"*.txt\" text=auto\n",
+            "adata/** linguist-generated\n",
+            "**/sub/* diff=rust\n",
         ] {
             let (_tmp, turbo_root) = tmp_dir();
             let data = turbo_root.join_component("adata");

@@ -15,7 +15,10 @@
 //!   contains CRLF (`has_crlf_in_index()` in convert.c). That rule needs the
 //!   index blob and is not replicated here.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::{
+    collections::HashSet,
+    io::{Read, Seek, SeekFrom},
+};
 
 use gix_attributes::{Search, search::MetadataCollection};
 use sha1::{Digest, Sha1};
@@ -199,21 +202,59 @@ impl GitAttrs {
 
 /// Scans `.gitattributes` bytes using `gix_attributes`'s own parser to identify
 /// path-scoped patterns that can evaluate differently under two directory
-/// aliases of the same file.
+/// aliases of the same file for `text` normalization.
 ///
 /// Uniform basename rules (`* text=auto`, `*.txt text`, `"*.txt" text=auto`,
 /// `**/*.txt text=auto`, `/**/*.txt text=auto`, `**/* text=auto`) match solely
 /// on the filename at any depth and evaluate identically under every alias.
+/// Patterns whose attributes cannot affect `text` (directly, via the built-in
+/// `binary` macro, or transitively via custom `[attr]` macros) are ignored.
 fn scan_path_scoped_roots(bytes: &[u8]) -> (bool, Box<[String]>) {
-    let mut any_path_scoped = false;
-    let mut roots = Vec::new();
+    let mut macros: Vec<(String, Vec<String>)> = Vec::new();
+    let mut patterns: Vec<(gix_attributes::glob::Pattern, Vec<String>)> = Vec::new();
+
     for entry in gix_attributes::parse::Lines::new(bytes) {
-        let Ok((kind, _attrs, _line_no)) = entry else {
+        let Ok((kind, attrs, _line_no)) = entry else {
             return (true, Box::new([]));
         };
-        let gix_attributes::parse::Kind::Pattern(pattern) = kind else {
+        let attr_names: Vec<String> = attrs
+            .filter_map(|res| res.ok().map(|a| a.name.as_str().to_owned()))
+            .collect();
+        match kind {
+            gix_attributes::parse::Kind::Macro(name) => {
+                macros.push((name.as_str().to_owned(), attr_names));
+            }
+            gix_attributes::parse::Kind::Pattern(pattern) => {
+                patterns.push((pattern, attr_names));
+            }
+        }
+    }
+
+    let mut text_affecting: HashSet<&str> = HashSet::from(["text", "binary"]);
+    loop {
+        let mut changed = false;
+        for (macro_name, refs) in &macros {
+            if !text_affecting.contains(macro_name.as_str())
+                && refs.iter().any(|r| text_affecting.contains(r.as_str()))
+            {
+                text_affecting.insert(macro_name.as_str());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut any_path_scoped = false;
+    let mut roots = Vec::new();
+    for (pattern, attr_names) in &patterns {
+        if !attr_names
+            .iter()
+            .any(|name| text_affecting.contains(name.as_str()))
+        {
             continue;
-        };
+        }
         let mode = pattern.mode;
         if mode.contains(gix_attributes::glob::pattern::Mode::MUST_BE_DIR) {
             continue;
@@ -1470,6 +1511,40 @@ mod tests {
             assert_eq!(
                 attrs.resolve_text_attr("zalias/sub/file.txt"),
                 TextAttr::Auto
+            );
+        }
+    }
+
+    #[test]
+    fn test_scan_path_scoped_roots_ignores_non_text_attributes_and_tracks_macros() {
+        for unrelated in [
+            "adata/** linguist-generated\n",
+            "**/sub/* diff=rust export-ignore\n",
+            "a*/** filter=lfs\n",
+            "[attr]gen linguist-generated\nadata/** gen\n",
+        ] {
+            let (any, roots) = scan_path_scoped_roots(unrelated.as_bytes());
+            assert!(
+                !any && roots.is_empty(),
+                "expected unrelated rule {unrelated:?} to be ignored, got ({any}, {roots:?})"
+            );
+        }
+
+        // Built-in `binary` macro and custom/chained `[attr]` macros that
+        // transitively affect `text` must still be treated as path-scoped.
+        for text_macro_rule in [
+            "adata/** binary\n",
+            "adata/** -binary\n",
+            "adata/** linguist-generated text\n",
+            "[attr]custom -diff -text\nadata/** custom\n",
+            "[attr]m1 text=auto\n[attr]m2 m1\nadata/** m2\n",
+            "[attr]mybin binary\nadata/** mybin\n",
+            "adata/** later\n[attr]later text\n",
+        ] {
+            let (any, roots) = scan_path_scoped_roots(text_macro_rule.as_bytes());
+            assert!(
+                !any && *roots == ["adata".to_string()],
+                "expected {text_macro_rule:?} to mark `adata` path-scoped, got ({any}, {roots:?})"
             );
         }
     }
