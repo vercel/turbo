@@ -195,6 +195,10 @@ struct BoundedWalk {
     entered: HashSet<PathBuf>,
     /// The first logical path where each physical directory was entered.
     entered_path: HashMap<PathBuf, PathBuf>,
+    /// Directory links that were entered (not pruned), so if any descendant
+    /// directory beneath one is later pruned, the enclosing link's own symlink
+    /// blob is still hashed to detect retargeting.
+    entered_links: HashSet<PathBuf>,
     /// Directory links pruned because the walk had already entered what they
     /// name. Their own entry is still an input: it says which directory the
     /// link points at.
@@ -219,6 +223,7 @@ impl BoundedWalk {
             canonical: HashMap::from([(walk_root.clone(), canonical.clone())]),
             entered: HashSet::from([canonical.clone()]),
             entered_path: HashMap::from([(canonical.clone(), walk_root.clone())]),
+            entered_links: HashSet::new(),
             pruned: Vec::new(),
             pruned_aliases: HashMap::new(),
             canonical_walk_root: canonical,
@@ -260,6 +265,20 @@ impl BoundedWalk {
                 .parent()
                 .and_then(|parent| self.canonical.get(parent))
                 .is_some_and(|parent_phys| parent_phys.starts_with(&canonical));
+            // Hash any entered enclosing directory symlink whose descendant was
+            // just pruned so retargeting that link (e.g. `b -> zdata/p` to
+            // `b -> zdata/r` when both `b/q` and `b/s` are pruned) still
+            // invalidates the package hashes.
+            let mut ancestor = path.parent();
+            while let Some(dir) = ancestor {
+                if self.entered_links.remove(dir) {
+                    self.pruned.push(dir.to_owned());
+                }
+                if dir == self.walk_root {
+                    break;
+                }
+                ancestor = dir.parent();
+            }
             if !self_contained {
                 self.pruned_aliases
                     .entry(canonical)
@@ -277,6 +296,7 @@ impl BoundedWalk {
             return false;
         };
         if self.enter(path, target.clone()) {
+            self.entered_links.insert(path.to_owned());
             return true;
         }
         // A self-contained directory link (pointing at its own enclosing
@@ -476,6 +496,7 @@ impl BoundedEntryFilter {
                     canonical: HashMap::new(),
                     entered: HashSet::new(),
                     entered_path: HashMap::new(),
+                    entered_links: HashSet::new(),
                     pruned: Vec::new(),
                     pruned_aliases: HashMap::new(),
                 };
@@ -3594,6 +3615,58 @@ mod tests {
             hashed(),
             "editing adata/inner/sub/x.txt must invalidate package hashes via \
              zsecond/link/sub/x.txt"
+        );
+    }
+
+    /// When an entered directory symlink (`b -> zdata/p`) has its ordinary
+    /// descendant (`b/q`) pruned because an earlier link (`a00 -> zdata/p/q`)
+    /// already entered that target, `b`'s own symlink blob must still be hashed
+    /// so retargeting `b -> zdata/r` invalidates the package hashes.
+    #[cfg(unix)]
+    #[test]
+    fn test_retargeting_entered_link_with_pruned_descendant_invalidates_hashes() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let pq = package.join_components(&["zdata", "p", "q"]);
+        let rs = package.join_components(&["zdata", "r", "s"]);
+        pq.create_dir_all().unwrap();
+        rs.create_dir_all().unwrap();
+        pq.join_component("f.txt")
+            .create_with_contents("one")
+            .unwrap();
+        rs.join_component("g.txt")
+            .create_with_contents("two")
+            .unwrap();
+        std::os::unix::fs::symlink("zdata/p/q", package.join_component("a00")).unwrap();
+        std::os::unix::fs::symlink("zdata/r/s", package.join_component("a01")).unwrap();
+        let b = package.join_component("b");
+        std::os::unix::fs::symlink("zdata/p", &b).unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git::<&str>(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &[],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        assert!(
+            before.contains_key(&RelativeUnixPathBuf::new("b").unwrap()),
+            "entered link b with pruned descendant must be hashed: {:?}",
+            before.keys().collect::<Vec<_>>()
+        );
+
+        std::fs::remove_file(b.as_std_path()).unwrap();
+        std::os::unix::fs::symlink("zdata/r", &b).unwrap();
+        assert_ne!(
+            before,
+            hashed(),
+            "retargeting b from zdata/p to zdata/r must change package hashes"
         );
     }
 
