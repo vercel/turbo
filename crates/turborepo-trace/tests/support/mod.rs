@@ -1,27 +1,8 @@
-//! The test harness the command tests run: `examples/harness.rs`, which `cargo
-//! test` builds with the tests (add `--example harness` when selecting tests
-//! with `--test`).
-
 use std::path::PathBuf;
 
-/// The harness binary next to this test binary
-/// (`target/<profile>/examples/harness`).
+/// Cargo builds this executable alongside each selected integration test.
 pub fn harness() -> PathBuf {
-    let exe = std::env::current_exe().expect("test binary path");
-    let profile = exe
-        .parent()
-        .and_then(|deps| deps.parent())
-        .expect("target/<profile>/deps");
-    let p = profile
-        .join("examples")
-        .join(format!("harness{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        p.exists(),
-        "{} is missing: run the tests with `cargo test -p turborepo-trace` (or add `--example \
-         harness`)",
-        p.display()
-    );
-    p
+    PathBuf::from(env!("CARGO_BIN_EXE_trace_test_harness"))
 }
 
 /// A directory for test repositories outside the temporary directory and

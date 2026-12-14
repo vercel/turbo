@@ -1,8 +1,7 @@
 //! The test harness: a command line over the library (`affected`, `why`,
 //! `lint` with their full option sets, and `graph build`), so the command tests
 //! run it as a process with their arguments, working directory and
-//! environment. The option types are converted into the library's. Not
-//! shipped: a dev-only example.
+//! environment. This test binary is not part of the distributed CLI.
 #![allow(missing_docs, clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;

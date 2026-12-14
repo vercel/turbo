@@ -22,7 +22,7 @@ use turborepo_trace_core::{
 
 use crate::{
     ASSET_RULES,
-    extract::{CRATE_ROOT, MOD, MOD_PATH, OUT_DIR, TEMPLATES},
+    extract::{CRATE_ROOT, MOD, MOD_PATH, OUT_DIR, PEST_GRAMMAR, TEMPLATES},
     manifest::TargetKind,
     project::{CargoProject, Package},
 };
@@ -339,6 +339,23 @@ impl RustResolver {
                 Some(root) => self.resolve_file(r, &root, cx),
                 None => no_crate(r),
             },
+            Base::Language(PEST_GRAMMAR) => {
+                let Some(root) = self.crate_dir(cx) else {
+                    return no_crate(r);
+                };
+                // Resolve the preferred path first so a new file there invalidates
+                // a cached lookup that previously used the legacy src/ fallback.
+                let primary = self.resolve_file(r, &root, cx);
+                if primary
+                    .uncertainty
+                    .as_ref()
+                    .is_some_and(|u| u.kind == UncertaintyKind::UnresolvedSpecifier)
+                {
+                    self.resolve_file(r, &root.join("src"), cx)
+                } else {
+                    primary
+                }
+            }
             Base::Language(TEMPLATES) => self.templates(r, cx),
             Base::Language(OUT_DIR) => {
                 Resolution::unresolved(r.uncertainty.clone().unwrap_or_else(|| {
