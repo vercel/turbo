@@ -409,6 +409,91 @@ fn test_prune_vlt() {
     );
 }
 
+fn prune_vlt_with_shared_names() -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup_vlt_prune(dir);
+    // The root links devtool by range, while app uses workspace:*. The
+    // omitted Rust lib must not cause the retained JS lib to be stripped.
+    let manifest = dir.join("package.json");
+    let mut root: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    root["devDependencies"] = serde_json::json!({"devtool": "^1.0.0", "lib": "workspace:*"});
+    fs::write(manifest, root.to_string()).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        r#"[workspace]
+members = ["crates/*"]
+resolver = "2"
+[workspace.metadata]
+name = "rust-workspace"
+"#,
+    )
+    .unwrap();
+    let mut lock = String::from("version = 4\n");
+    for name in ["lib", "devtool"] {
+        let member = dir.join("crates").join(name);
+        fs::create_dir_all(member.join("src")).unwrap();
+        fs::write(member.join("src/lib.rs"), "").unwrap();
+        let package = format!("name = \"{name}\"\nversion = \"1.0.0\"\n");
+        fs::write(member.join("Cargo.toml"), format!("[package]\n{package}")).unwrap();
+        lock.push_str(&format!("[[package]]\n{package}"));
+    }
+    fs::write(dir.join("Cargo.lock"), lock).unwrap();
+    fs::write(
+        dir.join("turbo.json"),
+        serde_json::json!({
+            "futureFlags": {"experimentalCargoWorkspaces": true},
+            "tasks": {
+                "javascript:app#build": {"dependsOn": ["lib#build"]},
+                "lib#build": {"env": ["SHARED"]},
+                "javascript:lib#build": {"cache": false},
+                "rust:lib#build": {"outputs": ["target/**"]},
+                "devtool#build": {}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let output = run_turbo(dir, &["prune", "app", "--production"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    temp
+}
+
+#[test]
+fn test_prune_vlt_shared_names_retains_only_matching_task_keys() {
+    let temp = prune_vlt_with_shared_names();
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(temp.path().join("out/turbo.json")).unwrap()).unwrap();
+    assert_eq!(
+        config["tasks"],
+        serde_json::json!({
+            "javascript:app#build": {"dependsOn": ["lib#build"]},
+            "lib#build": {"env": ["SHARED"]},
+            "javascript:lib#build": {"cache": false}
+        })
+    );
+}
+
+#[test]
+fn test_prune_vlt_shared_names_removes_omitted_dev_workspace() {
+    let temp = prune_vlt_with_shared_names();
+    let out = temp.path().join("out");
+    assert_eq!(ls_dir(&out.join("packages")), ["app", "lib"]);
+    let root: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("package.json")).unwrap()).unwrap();
+    assert_eq!(
+        root["devDependencies"],
+        serde_json::json!({"lib": "workspace:*"})
+    );
+    let app: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("packages/app/package.json")).unwrap()).unwrap();
+    assert_eq!(
+        app["devDependencies"],
+        serde_json::json!({"is-buffer": "^2.0.5"})
+    );
+}
+
 #[test]
 fn test_prune_vlt_production() {
     let tempdir = tempfile::tempdir().unwrap();

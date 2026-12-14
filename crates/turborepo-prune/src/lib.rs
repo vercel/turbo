@@ -320,28 +320,26 @@ pub async fn prune(input: PruneInput, telemetry: CommandEventBuilder) -> Result<
     let workspaces = selection.workspaces.clone();
     let workspace_paths = selection.javascript_paths;
     let docker = selection.docker;
-    let retained_workspace_names: HashSet<_> = workspaces
-        .iter()
-        .filter_map(|workspace| match workspace {
-            PackageName::Root => None,
-            PackageName::Other(name) => Some(name.as_str()),
-        })
-        .collect();
     let excluded_dev_workspaces = if prune.production
         && prune
             .package_graph
             .package_manager()
             .is_some_and(PackageManager::requires_dev_workspaces_on_install)
     {
+        // Decide membership by graph identity before translating to the names
+        // package.json uses. An omitted native namesake is not a JS exclusion.
+        let retained: HashSet<_> = workspaces.iter().collect();
         prune
             .package_graph
             .package_task_contexts()
-            .filter_map(|context| match context.package() {
-                PackageName::Root => None,
-                PackageName::Other(name) if !retained_workspace_names.contains(name.as_str()) => {
-                    Some(name.clone())
-                }
-                PackageName::Other(_) => None,
+            .filter(|context| {
+                context.is_package_json_scope() && !retained.contains(context.package())
+            })
+            .filter_map(|context| {
+                prune
+                    .package_graph
+                    .package_selectors(context.package())
+                    .map(|(name, _)| name.to_owned())
             })
             .collect()
     } else {
@@ -1480,7 +1478,10 @@ impl<'a> Prune<'a> {
             .into_iter()
             .flatten()
             .filter_map(|dependency| match dependency {
-                PackageNode::Workspace(PackageName::Other(name)) => Some(name.clone()),
+                PackageNode::Workspace(package) => self
+                    .package_graph
+                    .package_selectors(package)
+                    .map(|(name, _)| name.to_owned()),
                 _ => None,
             })
             .collect()
@@ -1622,7 +1623,18 @@ impl<'a> Prune<'a> {
             return Ok(());
         };
 
-        let pruned_turbo_json = turbo_json.prune_tasks(workspaces);
+        // A retained package can have both a shared definition and a more
+        // specific toolchain override, regardless of its current graph ID.
+        let selectors = workspaces
+            .iter()
+            .filter_map(|identity| {
+                self.package_graph
+                    .package_selectors(&PackageName::from(identity.as_str()))
+                    .map(|(bare, qualified)| [bare.to_owned(), qualified])
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+        let pruned_turbo_json = turbo_json.prune_tasks(&selectors);
         let new_turbo_path = self.full_directory.resolve(turbo_json_name);
         new_turbo_path.create_with_contents(serde_json::to_string_pretty(&pruned_turbo_json)?)?;
         if self.docker && managed_setup {
