@@ -3241,8 +3241,8 @@ mod tests {
     }
 
     fn make_git_repo(root: &AbsoluteSystemPath) -> GitRepo {
-        let cli = crate::GitCli::new(root.to_owned()).expect("git binary required for tests");
-        GitRepo::from_cli(cli)
+        let bin = crate::GitCli::find_bin().expect("git binary required for tests");
+        GitRepo::with_bin_and_root(bin, root.to_owned())
     }
 
     #[test]

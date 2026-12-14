@@ -10,6 +10,7 @@ use std::{
     collections::HashMap,
     fmt,
     io::Read,
+    path::PathBuf,
     process::Child,
     sync::OnceLock,
 };
@@ -258,6 +259,7 @@ pub(crate) fn wait_for_success<R: Read, T>(
 }
 
 pub struct GitRepo {
+    root: AbsoluteSystemPathBuf,
     cli: GitCli,
     attrs: OnceLock<Option<crlf::GitAttrs>>,
     github_actions_remote_base_ref_fallback: bool,
@@ -272,8 +274,10 @@ pub struct GitRepo {
 }
 
 impl GitRepo {
-    pub(crate) fn from_cli(cli: GitCli) -> Self {
+    pub(crate) fn with_bin_and_root(bin: impl Into<PathBuf>, root: AbsoluteSystemPathBuf) -> Self {
+        let cli = GitCli::with_bin(bin, root.clone());
         Self {
+            root,
             cli,
             attrs: OnceLock::new(),
             github_actions_remote_base_ref_fallback: false,
@@ -288,17 +292,18 @@ impl GitRepo {
     }
 
     pub fn root(&self) -> &AbsoluteSystemPath {
-        self.cli.root()
+        &self.root
     }
 
     #[cfg(test)]
-    pub(crate) fn set_bin(&mut self, bin: AbsoluteSystemPathBuf) {
-        self.cli = GitCli::with_bin(bin, self.cli.root().to_owned());
+    pub(crate) fn set_bin(&mut self, bin: impl Into<PathBuf>) {
+        self.cli = GitCli::with_bin(bin, self.root.clone());
     }
 
     #[cfg(test)]
     pub(crate) fn set_root(&mut self, root: AbsoluteSystemPathBuf) {
-        self.cli = self.cli.with_root(root);
+        self.cli = self.cli.with_root(root.clone());
+        self.root = root;
     }
 
     pub(crate) fn git_attrs(&self) -> Option<&crlf::GitAttrs> {
@@ -311,6 +316,7 @@ impl GitRepo {
 impl Clone for GitRepo {
     fn clone(&self) -> Self {
         Self {
+            root: self.root.clone(),
             cli: self.cli.clone(),
             attrs: OnceLock::new(),
             github_actions_remote_base_ref_fallback: self.github_actions_remote_base_ref_fallback,
@@ -324,7 +330,7 @@ impl Clone for GitRepo {
 impl fmt::Debug for GitRepo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GitRepo")
-            .field("root", &self.cli.root())
+            .field("root", &self.root)
             .field("bin", &self.cli.bin())
             .finish()
     }
@@ -344,19 +350,24 @@ impl GitRepo {
         reason = "preserve the structured git-root error without boxing on this error path"
     )]
     fn find(path_in_repo: &AbsoluteSystemPath) -> Result<Self, GitError> {
-        // If which produces an invalid absolute path, it's not an execution error, it's
-        // a programming error. We expect it to always give us an absolute path
-        // if it gives us any path. If that's not the case, we should crash.
-        let bin = Self::find_bin()?;
-        let probe = GitCli::with_bin(bin, path_in_repo.to_owned());
+        let bin = GitCli::find_bin()?;
+        let probe = GitCli::with_bin(bin, path_in_repo.as_std_path());
         let root = probe
             .find_git_root()
+            .and_then(|root| Ok(AbsoluteSystemPathBuf::try_from(root)?))
             .map_err(|e| GitError::Root(path_in_repo.to_owned(), e))?;
-        Ok(Self::from_cli(probe.with_root(root)))
+        Ok(Self::with_bin_and_root(probe.bin(), root))
     }
 
     pub fn find_bin() -> Result<AbsoluteSystemPathBuf, which::Error> {
-        GitCli::find_bin()
+        GitCli::find_bin().map(|path| {
+            AbsoluteSystemPathBuf::try_from(path.as_path()).unwrap_or_else(|_| {
+                panic!(
+                    "which git produced an invalid absolute path {}",
+                    path.display()
+                )
+            })
+        })
     }
 }
 
@@ -364,7 +375,8 @@ impl GitRepo {
 pub(crate) fn find_git_root(
     turbo_root: &AbsoluteSystemPath,
 ) -> Result<AbsoluteSystemPathBuf, Error> {
-    GitCli::new(turbo_root.to_owned())?.find_git_root()
+    let root = GitCli::new(turbo_root.as_std_path())?.find_git_root()?;
+    Ok(AbsoluteSystemPathBuf::try_from(root)?)
 }
 
 #[derive(Debug, Clone)]
@@ -392,8 +404,8 @@ impl SCM {
         path_in_repo: &AbsoluteSystemPath,
         git_root: AbsoluteSystemPathBuf,
     ) -> SCM {
-        match GitRepo::find_bin() {
-            Ok(bin) => SCM::Git(GitRepo::from_cli(GitCli::with_bin(bin, git_root))),
+        match GitCli::find_bin() {
+            Ok(bin) => SCM::Git(GitRepo::with_bin_and_root(bin, git_root)),
             Err(e) => {
                 debug!(
                     "git binary not found: {}, continuing with manual hashing",

@@ -1848,7 +1848,7 @@ mod tests {
 
     fn test_git_repo(root: &std::path::Path) -> GitRepo {
         let root = AbsoluteSystemPathBuf::try_from(root).unwrap();
-        GitRepo::from_cli(crate::GitCli::with_bin(root.clone(), root))
+        GitRepo::with_bin_and_root(root.clone(), root)
     }
 
     fn git(root: &std::path::Path, args: &[&str]) {

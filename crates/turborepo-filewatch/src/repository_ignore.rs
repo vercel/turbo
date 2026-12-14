@@ -9,7 +9,8 @@ use std::{
 
 use ignore::{Match, gitignore::Gitignore};
 use tracing::warn;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+#[cfg(windows)]
+use turbopath::AbsoluteSystemPathBuf;
 use turborepo_scm::GitCli;
 
 /// A repository-wide, immutable-at-read-time view of Git's ignore rules.
@@ -379,12 +380,8 @@ impl Snapshot {
         let Some(git) = git else {
             return;
         };
-        let worktree_dir = to_git_dir(&self.worktree_root);
-        let dir = worktree_dir.as_deref().map_or(
-            self.worktree_root.as_path(),
-            AbsoluteSystemPath::as_std_path,
-        );
-        let Ok(stdout) = git.output_in(dir, &["ls-files", "-z", "--cached", "--full-name"]) else {
+        let dir = git_dir(&self.worktree_root);
+        let Ok(stdout) = git.output_in(&dir, ["ls-files", "-z", "--cached", "--full-name"]) else {
             return;
         };
         for raw in stdout
@@ -486,12 +483,17 @@ fn directories_between(base: &Path, descendant: &Path) -> Vec<PathBuf> {
 }
 
 fn git_cli(root: &Path) -> Option<GitCli> {
-    GitCli::new(to_git_dir(root)?).ok()
+    GitCli::new(git_dir(root)).ok()
 }
 
-fn to_git_dir(path: &Path) -> Option<AbsoluteSystemPathBuf> {
-    let abs = AbsoluteSystemPathBuf::try_from(path).ok()?;
-    Some(abs.to_realpath().unwrap_or(abs))
+fn git_dir(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Ok(abs) = AbsoluteSystemPathBuf::try_from(path)
+        && let Ok(real) = abs.to_realpath()
+    {
+        return real.into();
+    }
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn git_path(git: &GitCli, root: &Path, name: &str) -> Option<PathBuf> {
@@ -940,5 +942,33 @@ mod tests {
 
         let model = RepositoryIgnore::new(root);
         assert!(model.is_relevant(&path, false));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn non_utf8_repo_directory_preserves_git_ignore_and_tracked_state() {
+        use std::{
+            ffi::OsString,
+            os::unix::{ffi::OsStringExt, fs::symlink},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(OsString::from_vec(b"repo-\xff".to_vec()));
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-q"]);
+        fs::write(root.join(".gitignore"), "*.txt\n").unwrap();
+        fs::write(root.join("tracked.txt"), "tracked").unwrap();
+        fs::write(root.join("untracked.txt"), "untracked").unwrap();
+        git(&root, &["add", "-f", "tracked.txt"]);
+
+        let model = RepositoryIgnore::new(&root);
+        assert!(model.is_relevant(&root.join("tracked.txt"), false));
+        assert!(!model.is_relevant(&root.join("untracked.txt"), false));
+
+        let link = temp.path().join("utf8-link");
+        symlink(&root, &link).unwrap();
+        let linked = RepositoryIgnore::new(&link);
+        assert!(linked.is_relevant(&link.join("tracked.txt"), false));
+        assert!(!linked.is_relevant(&link.join("untracked.txt"), false));
     }
 }
