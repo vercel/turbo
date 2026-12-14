@@ -1023,16 +1023,26 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                 }
                 let mut stack = vec![(walked_root, target)];
                 while let Some((logical_dir, physical_dir)) = stack.pop() {
-                    let Ok(read_dir) = std::fs::read_dir(&logical_dir) else {
-                        continue;
+                    let read_dir = match std::fs::read_dir(&logical_dir) {
+                        Ok(rd) => rd,
+                        Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                        Err(err) => return Err(Error::from(err)),
                     };
-                    let mut entries: Vec<(bool, std::ffi::OsString, std::fs::DirEntry)> = read_dir
-                        .flatten()
-                        .filter_map(|e| {
-                            let is_symlink = e.file_type().ok()?.is_symlink();
-                            Some((is_symlink, e.file_name(), e))
-                        })
-                        .collect();
+                    let mut entries: Vec<(bool, std::ffi::OsString, std::fs::DirEntry)> =
+                        Vec::new();
+                    for entry in read_dir {
+                        let entry = match entry {
+                            Ok(entry) => entry,
+                            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                            Err(err) => return Err(Error::from(err)),
+                        };
+                        let file_type = match entry.file_type() {
+                            Ok(ft) => ft,
+                            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                            Err(err) => return Err(Error::from(err)),
+                        };
+                        entries.push((file_type.is_symlink(), entry.file_name(), entry));
+                    }
                     // Process ordinary directories before sibling symlinks so a
                     // symlink route (e.g. `adata/a -> sub`) never masks the
                     // ordinary directory (`adata/sub`).
@@ -1046,12 +1056,19 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                         let meta = if is_symlink {
                             match std::fs::metadata(&path) {
                                 Ok(m) => m,
-                                Err(_) => continue,
+                                Err(err)
+                                    if err.kind() == ErrorKind::NotFound
+                                        || format!("{:?}", err.kind()) == "FilesystemLoop" =>
+                                {
+                                    continue;
+                                }
+                                Err(err) => return Err(Error::from(err)),
                             }
                         } else {
                             match entry.metadata() {
                                 Ok(m) => m,
-                                Err(_) => continue,
+                                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                                Err(err) => return Err(Error::from(err)),
                             }
                         };
                         if meta.is_dir() {
@@ -1184,7 +1201,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                 && git_attrs.has_path_scoped_rules()
             {
                 let mut outcome = git_attrs.new_outcome();
-                let relevant_targets: HashSet<&Path> = walk
+                let mut relevant_targets: HashSet<&Path> = walk
                     .pruned_aliases
                     .iter()
                     .filter(|(target, aliases)| {
@@ -1208,6 +1225,43 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                     })
                     .map(|(target, _)| target.as_path())
                     .collect();
+
+                // Propagate relevance transitively across chained pruned links
+                // (e.g. `bdata/inner -> ../adata` and `zalias -> bdata` with
+                // `zalias/** -text`): if any ancestor directory of a pruned
+                // alias for `target` is itself relevant, `target` can reach the
+                // path-scoped rule through that chained alias.
+                if !relevant_targets.is_empty() {
+                    let mut container_to_targets: HashMap<&Path, Vec<&Path>> = HashMap::new();
+                    for (target, aliases) in &walk.pruned_aliases {
+                        for alias in aliases {
+                            let mut cur = alias.as_path();
+                            while let Some(parent) = cur.parent() {
+                                if let Some(phys) = walk.canonical.get(parent) {
+                                    container_to_targets
+                                        .entry(phys.as_path())
+                                        .or_default()
+                                        .push(target.as_path());
+                                }
+                                if parent == walk.walk_root {
+                                    break;
+                                }
+                                cur = parent;
+                            }
+                        }
+                    }
+                    let mut queue: std::collections::VecDeque<&Path> =
+                        relevant_targets.iter().copied().collect();
+                    while let Some(container) = queue.pop_front() {
+                        if let Some(children) = container_to_targets.get(container) {
+                            for &child in children {
+                                if relevant_targets.insert(child) {
+                                    queue.push_back(child);
+                                }
+                            }
+                        }
+                    }
+                }
 
                 if !relevant_targets.is_empty() {
                     for path in hashed_files {
@@ -3113,6 +3167,96 @@ mod tests {
         let mut keys: Vec<_> = hashes.keys().map(|k| k.as_str()).collect();
         keys.sort_unstable();
         assert_eq!(keys, [".gitignore", "adata/keep.txt", "zalias"]);
+    }
+
+    /// Path-scoped `.gitattributes` rules reachable only through chained pruned
+    /// links (`bdata/inner -> ../adata`, `zalias -> bdata`, `* text` +
+    /// `zalias/** -text`) must still preserve raw-bytes sensitivity to CRLF.
+    #[cfg(unix)]
+    #[test]
+    fn test_chained_pruned_alias_with_path_scoped_gitattributes_stays_sensitive_to_crlf() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let adata = turbo_root.join_component("adata");
+        let bdata = turbo_root.join_component("bdata");
+        adata.create_dir_all().unwrap();
+        bdata.create_dir_all().unwrap();
+        let file = adata.join_component("file.txt");
+        file.create_with_contents("line1\r\nline2\r\n").unwrap();
+        std::os::unix::fs::symlink("../adata", bdata.join_component("inner")).unwrap();
+        std::os::unix::fs::symlink("bdata", turbo_root.join_component("zalias")).unwrap();
+        turbo_root
+            .join_component(".gitattributes")
+            .create_with_contents("* text\nzalias/** -text\n")
+            .unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git::<&str>(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("").unwrap(),
+                &[],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        assert!(
+            before.contains_key(&RelativeUnixPathBuf::new("zalias/inner/file.txt").unwrap()),
+            "chained alias with -text must retain raw-bytes hash: {:?}",
+            before.keys().collect::<Vec<_>>()
+        );
+
+        file.create_with_contents("line1\nline2\n").unwrap();
+        assert_ne!(
+            before,
+            hashed(),
+            "CRLF-to-LF edit must invalidate package hashes via chained -text alias"
+        );
+    }
+
+    /// Directory-read errors (such as PermissionDenied on an execute-only
+    /// subdirectory that is visible through a pruned alias) must propagate
+    /// instead of silently returning an incomplete hash map.
+    #[cfg(unix)]
+    #[test]
+    fn test_alias_recovery_propagates_read_dir_permission_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let sub = package.join_components(&["adata", "sub"]);
+        sub.create_dir_all().unwrap();
+        sub.join_component("file.txt")
+            .create_with_contents("v1")
+            .unwrap();
+        std::os::unix::fs::symlink("adata", package.join_component("zalias")).unwrap();
+        package
+            .join_component(".gitignore")
+            .create_with_contents("/adata/sub/\n")
+            .unwrap();
+
+        std::fs::set_permissions(sub.as_std_path(), std::fs::Permissions::from_mode(0o111))
+            .unwrap();
+        let can_still_read = std::fs::read_dir(sub.as_std_path()).is_ok();
+        let result = get_package_file_hashes_without_git::<&str>(
+            &turbo_root,
+            &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+            &[],
+            true,
+            None,
+            None,
+        );
+        // Restore permissions before asserting so tempdir cleanup always works.
+        let _ = std::fs::set_permissions(sub.as_std_path(), std::fs::Permissions::from_mode(0o755));
+
+        if !can_still_read {
+            assert!(
+                result.is_err(),
+                "PermissionDenied on a visible recovered subdirectory must propagate as an error"
+            );
+        }
     }
 
     /// A nested pruned alias target (`zbuild -> mdata/build`) must still be
