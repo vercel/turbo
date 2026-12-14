@@ -351,7 +351,6 @@ fn canonical_parents_distinguish_joined_leaves_from_filename_suffixes() {
     );
 }
 
-// Temporary Rust input for the Vercel CI origin/main fetch experiment.
 #[test]
 fn runtime_reads() {
     let src = r#"
