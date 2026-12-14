@@ -370,8 +370,8 @@ impl From<WalkError> for GlobError {
 /// invalid syntax. Programs must also follow rules as described in the
 /// [repository documentation](https://github.com/olson-sean-k/wax/blob/master/README.md), which are designed
 /// to avoid nonsense expressions and ambiguity. Lastly, compilation errors
-/// occur **only if the size of the compiled program is too large** (all other
-/// compilation errors are considered internal bugs and will panic).
+/// occur when the regex backend rejects the encoded program, such as when its
+/// compiled size is too large.
 ///
 /// When the `miette` feature is enabled, this and other error types implement
 /// the [`Diagnostic`] trait. Due to a technical limitation, this may not be
@@ -1467,6 +1467,48 @@ mod tests {
     }
 
     #[test]
+    fn reject_glob_with_out_of_range_repetition_bounds() {
+        let over_u32 = u64::from(u32::MAX) + 1;
+        for expression in [
+            format!("<?:{over_u32}>"),
+            format!("<?:{over_u32},>"),
+            format!("<?:1,{over_u32}>"),
+            format!("<a:0,{over_u32}>"),
+            format!("<a:{over_u32},>"),
+            format!("<[a-z]:{over_u32}>"),
+            format!("<a*:{over_u32}>"),
+            format!("<{{a,bc}}:{over_u32}>"),
+        ] {
+            assert!(
+                matches!(
+                    Glob::new(&expression),
+                    Err(BuildError {
+                        kind: BuildErrorKind::Parse(_),
+                        ..
+                    }),
+                ),
+                "expected parse error for `{expression}`",
+            );
+        }
+
+        assert!(matches!(
+            Glob::new(&format!("<?:{}>", u32::MAX)),
+            Err(BuildError {
+                kind: BuildErrorKind::Compile(_),
+                ..
+            }),
+        ));
+
+        assert!(matches!(
+            Glob::new(&format!("<<<a:{0}>:{0}>:2>b", u32::MAX)),
+            Err(BuildError {
+                kind: BuildErrorKind::Rule(_),
+                ..
+            }),
+        ));
+    }
+
+    #[test]
     fn reject_glob_with_invalid_repetition_zom_tokens() {
         assert!(Glob::new("<*:0,>").is_err());
         assert!(Glob::new("<a/*:0,>*").is_err());
@@ -1550,6 +1592,28 @@ mod tests {
         assert!(matches!(
             Glob::new("<a*:1000000>"),
             Err(BuildError {
+                kind: BuildErrorKind::Compile(_),
+                ..
+            }),
+        ));
+    }
+
+    #[test]
+    fn reject_deeply_nested_any_combinator_as_compile_error() {
+        let mut nested = crate::any(["a"]).unwrap();
+        let mut compile_error = None;
+        for _ in 0..200 {
+            match crate::any([nested]) {
+                Ok(next) => nested = next,
+                Err(error) => {
+                    compile_error = Some(error);
+                    break;
+                }
+            }
+        }
+        assert!(matches!(
+            compile_error,
+            Some(BuildError {
                 kind: BuildErrorKind::Compile(_),
                 ..
             }),
