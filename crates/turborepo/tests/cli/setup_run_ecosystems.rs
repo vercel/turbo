@@ -322,7 +322,10 @@ impl Journey {
             .join(TurboState::scoped_platform_package_scope());
         let package = scope.join(TurboState::scoped_platform_package_dir());
         fs::create_dir_all(package.join("bin")).unwrap();
-        let version = include_str!("../../../version.txt").lines().next().unwrap();
+        let version = include_str!("../../../../version.txt")
+            .lines()
+            .next()
+            .unwrap();
         fs::write(
             package.join("package.json"),
             format!(r#"{{"version":"{version}"}}"#),

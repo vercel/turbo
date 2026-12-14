@@ -8,8 +8,6 @@
 ))]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{
     collections::BTreeMap,
     fs,
@@ -23,14 +21,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{
-    combined_output,
-    process::unix::{TaskTreeGuard, wait_for_process_gone},
-    process_launcher::{CapturedProcess, Entrypoint, ProcessLauncher},
-};
 use nix::{
     sys::signal::{self, Signal},
     unistd::Pid,
+};
+
+use crate::common::{
+    combined_output,
+    process::unix::{TaskTreeGuard, wait_for_process_gone},
+    process_launcher::{CapturedProcess, Entrypoint, ProcessLauncher},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -89,7 +88,7 @@ fn fixture(root: &Path) {
     ] {
         fs::write(root.join(name), contents).unwrap();
     }
-    common::git(root, &["init", "--quiet"]);
+    crate::common::git(root, &["init", "--quiet"]);
 }
 
 /// Repository files with contents, plus the shape of ignored setup state.
@@ -275,13 +274,14 @@ fn interrupted_download_releases_locks_and_leaves_resumable_state() {
                 [".turbo/", ".turbo/setup-lock/", ".turbo/setup-lock/writer"],
                 "{context}"
             );
-            let store = common::setup::user_tool_store(&root.parent().unwrap().join("home"), None);
+            let store =
+                crate::common::setup::user_tool_store(&root.parent().unwrap().join("home"), None);
             for dir in ["trees", "envs"] {
                 let entries = fs::read_dir(store.join(dir)).map_or(0, |d| d.count());
                 assert_eq!(entries, 0, "{dir}\n{context}");
             }
             assert!(
-                common::setup::installed(&root, &store).is_none(),
+                crate::common::setup::installed(&root, &store).is_none(),
                 "{context}"
             );
 

@@ -7,10 +7,7 @@
 //! package manager with a terminal, the wrapper reads Ctrl+C in raw mode and
 //! relays it over its fd 3 pipe instead.
 #![cfg(all(windows, target_arch = "x86_64"))]
-#![feature(windows_process_extensions_show_window)]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
-
-mod common;
 
 use std::{
     collections::BTreeMap,
@@ -24,7 +21,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::process_launcher::{CapturedProcess, Entrypoint, ProcessLauncher};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT},
@@ -40,6 +36,11 @@ use windows_sys::Win32::{
             QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
         },
     },
+};
+
+use crate::common::{
+    self,
+    process_launcher::{CapturedProcess, Entrypoint, ProcessLauncher},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(30);

@@ -1,14 +1,14 @@
 //! Standalone command surface: no Node.js, manager, local CLI, tasks, or HTTP.
 #![cfg_attr(test, allow(clippy::expect_used))]
 
-mod common;
-
 use std::{
     fs, io,
     net::TcpListener,
     path::{Path, PathBuf},
     process::Command,
 };
+
+use crate::common;
 
 #[cfg(all(
     target_os = "linux",
