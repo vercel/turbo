@@ -101,10 +101,12 @@ export function partitionCrates(crates, shard, total) {
   return buckets[shard - 1].sort();
 }
 
+export function runnableCrates(crates, windows) {
+  return windows ? crates.filter((name) => !UNIX_ONLY.test(name)) : crates;
+}
+
 export function cargoShardArgs({ crates, shard, total, windows, binaries }) {
-  const runnable = windows
-    ? crates.filter((name) => !UNIX_ONLY.test(name))
-    : crates;
+  const runnable = runnableCrates(crates, windows);
   const assigned =
     shard === undefined
       ? [...runnable].sort()

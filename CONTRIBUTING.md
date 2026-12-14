@@ -135,6 +135,19 @@ cargo lint
 
 Rust targets deny `.unwrap()`, `.unwrap_err()`, `.unwrap_none()`, and `.expect()` by default. Tests are exempt from that panic-extraction policy, but still linted for other Clippy warnings. Existing implementation-code violations are temporarily allowed at crate roots while they are removed incrementally.
 
+### Check Rust test selection against Cargo
+
+To test a change to Rust affectedness or CI sharding, run these commands from the repository root:
+
+```bash
+cargo build --locked -p turbo --bin turbo
+node scripts/verify-rust-test-selection.mjs
+```
+
+The script uses your local binary to replay one edit at a time in a temporary clone of `HEAD`. It runs `cargo check` for rustc’s dependency files and asks nightly Cargo which targets the CI shard commands would run. It also checks known runtime consumers of a fixture and a snapshot. It does not run the test binaries.
+
+A missing required target or an unexpected full-workspace fallback fails the check. The required count is a lower bound. Additional targets can have runtime dependencies that rustc cannot see.
+
 ## Manually testing `turbo`
 
 After [building `turbo`](#building-turborepo), you can manually test `turbo` for the behaviors you're affecting with your changes. We recommend setting an alias to the built binary so you can call it with your alias.
