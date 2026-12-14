@@ -977,7 +977,13 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         if self.failed == before.3 {
             return true;
         }
+        // The entries go, and the set that keeps the next walk from naming them
+        // again goes with them.
+        for e in &self.entries[before.0..] {
+            self.named.remove(e);
+        }
         self.entries.truncate(before.0);
+        debug_assert_eq!(self.named.len(), self.entries.len());
         self.covered.truncate(before.1);
         self.escapes.truncate(before.2);
         self.failed = before.3;
