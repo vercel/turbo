@@ -123,10 +123,6 @@ use crate::{
 const MAX_STEPS: u32 = 512;
 /// Most bindings a value is followed through.
 const MAX_DEPTH: u32 = 8;
-/// Most entries one file names, over both bases. Past it the bases are not
-/// followed: the file keeps its coarse marks, which name everything at or
-/// below them.
-const MAX_ENTRIES: usize = 1024;
 /// Most distinct relative paths one command line names: past it which of them
 /// the command names is not known, and everything below its directory is
 /// named.
@@ -1175,9 +1171,6 @@ impl<'a> Walk<'_, 'a, '_, '_> {
         if self.named.contains(&e) {
             return;
         }
-        if self.entries.len() >= MAX_ENTRIES {
-            return self.fail(cwd);
-        }
         self.named.insert(e.clone());
         self.entries.push(e);
     }
@@ -1453,7 +1446,7 @@ fn binding_symbol(p: &BindingPattern<'_>) -> Option<SymbolId> {
 mod tests {
     use turborepo_trace_core::{Origin, names::Names};
 
-    use super::{EnvEscape, MAX_COMMAND_WORDS, MAX_ENTRIES};
+    use super::{EnvEscape, MAX_COMMAND_WORDS};
     use crate::{
         extract::{ScanOptions, scan_named},
         flow::follow_anchors,
@@ -1789,10 +1782,13 @@ mod tests {
         assert_eq!((marks.0, marks.1), (false, false), "{marks:?}");
     }
 
+    /// Every entry a file names is kept: the walk deduplicates them, it does
+    /// not drop them. A file with more than a thousand of them, from five
+    /// command lines of 256 paths each, keeps all of them.
     #[test]
-    fn a_file_that_names_more_entries_than_the_limit_names_everything_below_its_location() {
+    fn every_entry_of_many_command_lines_is_kept() {
         let mut src = String::from("import { execSync } from 'child_process';\n");
-        for c in 0..MAX_ENTRIES / MAX_COMMAND_WORDS + 1 {
+        for c in 0..5 {
             let paths: Vec<String> = (0..MAX_COMMAND_WORDS)
                 .map(|i| format!("s{c}/build{i}.js"))
                 .collect();
@@ -1801,10 +1797,11 @@ mod tests {
                 paths.join(" ")
             ));
         }
-        let (list, marks) = entries(&src);
-        assert!(list.is_empty(), "{list:?}");
-        // The coarse mark names everything below the file's directory instead.
-        assert_eq!((marks.0, marks.1), (true, false), "{marks:?}");
+        let (n, _) = names(&src);
+        assert_eq!(n.anchored.len(), 5 * MAX_COMMAND_WORDS);
+        assert!(!n.overflow, "{n:?}");
+        // The location was followed: no coarse mark names it again.
+        assert_eq!(n.anchor, None, "{n:?}");
     }
 
     /// One string literal holds hundreds of thousands of distinct relative
