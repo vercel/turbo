@@ -545,9 +545,7 @@ impl Parity {
     }
 
     fn rel(&self, path: &Path) -> String {
-        path.strip_prefix(&self.root)
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+        relative_unix(&self.root, path)
     }
 
     /// What the engine resolved `spec`, used as `category`, imported from
@@ -631,9 +629,9 @@ impl Parity {
         let old_rel = self.rel(path.as_std_path());
         // Only the old tracer's `@types/<name>` fallback reaches a types
         // package: the specifier a file writes never names one, and the engine
-        // has no such fallback so it leaves the import unresolved.
-        if is_types_package(&old_rel) && new.len() == 1 && new.contains("unresolved") {
-            return Some(Cause::TypesPackage);
+        // has no such fallback so it must leave the import unresolved.
+        if is_types_package(&old_rel) {
+            return (new.len() == 1 && new.contains("unresolved")).then_some(Cause::TypesPackage);
         }
         if is_declaration(&old_rel) && self.declaration_matches_engine(&old_rel, new, spec) {
             return Some(Cause::DeclarationFile);
@@ -649,8 +647,9 @@ impl Parity {
             return Some(Cause::ModuleSystem);
         }
         // The specifier names an extension of a file that is not there, and the
-        // old tracer found it with the extension stripped.
-        if !self.old_primary_resolves(file, spec) {
+        // old tracer found it with the extension stripped; the engine has no
+        // such retry so it must leave the import unresolved.
+        if new.len() == 1 && new.contains("unresolved") && !self.old_primary_resolves(file, spec) {
             return Some(Cause::ExtensionlessRetry);
         }
         None
@@ -733,8 +732,19 @@ fn same_stem_runtime(old_decl: &str, new_target: &str) -> bool {
     }
 }
 
+fn relative_unix(root: &Path, path: &Path) -> String {
+    let stripped = path.strip_prefix(root).unwrap_or(path);
+    stripped.to_string_lossy().replace('\\', "/")
+}
+
 fn enclosing_package(root: &Path, rel: &str) -> Option<PathBuf> {
-    let mut dir = root.join(rel).parent()?.to_path_buf();
+    let mut dir = root.to_path_buf();
+    for part in rel.split('/') {
+        dir.push(part);
+    }
+    if !dir.pop() {
+        return None;
+    }
     loop {
         if dir.join("package.json").is_file() {
             return Some(dir);
@@ -773,11 +783,7 @@ fn extraction_differs_only_where_the_old_finder_is_blind() {
             continue;
         };
         report.files += 1;
-        let rel = file
-            .strip_prefix(&root)
-            .unwrap_or(&file)
-            .to_string_lossy()
-            .into_owned();
+        let rel = relative_unix(&root, &file);
 
         let old: BTreeSet<Spec> = match old_specifiers(&file, &src) {
             Ok(specifiers) => specifiers.into_iter().collect(),
@@ -1093,6 +1099,29 @@ fn the_types_package_fallback_belongs_to_the_old_tracer() {
         Some(Cause::TypesPackage),
         "hoisted @types package directly under the comparison root must classify as TypesPackage"
     );
+    // An unexpected engine file for an @types fallback must not be accepted or
+    // misclassified as an extensionless retry.
+    assert_eq!(
+        fixture.parity.resolution_cause(
+            &fixture.root.join("src/index.ts"),
+            &old_outcome,
+            &BTreeSet::from(["src/other.js".to_string()]),
+            "vscode",
+        ),
+        None
+    );
+    // Windows backslash separators normalize to `/` so classifier helpers work
+    // identically across platforms.
+    let windows_rel = relative_unix(
+        Path::new("root"),
+        Path::new(r"node_modules\@types\vscode\index.d.ts"),
+    );
+    assert_eq!(windows_rel, "node_modules/@types/vscode/index.d.ts");
+    assert!(is_types_package(&windows_rel));
+    assert_eq!(
+        package_root(&windows_rel).as_deref(),
+        Some("node_modules/@types/vscode")
+    );
 }
 
 #[test]
@@ -1195,9 +1224,26 @@ fn the_extensionless_retry_belongs_to_the_old_tracer() {
         fixture.old("src/index.js", "./data.js"),
         fixture.file("src/data")
     );
+    let engine_targets = fixture.engine("src/index.js", Category::Require, "./data.js");
+    assert_eq!(engine_targets, BTreeSet::from(["unresolved".to_string()]));
+
+    let importer = fixture.root.join("src/index.js");
+    let old_outcome = fixture.parity.old_outcome(&importer, "./data.js");
     assert_eq!(
-        fixture.engine("src/index.js", Category::Require, "./data.js"),
-        BTreeSet::from(["unresolved".to_string()])
+        fixture
+            .parity
+            .resolution_cause(&importer, &old_outcome, &engine_targets, "./data.js"),
+        Some(Cause::ExtensionlessRetry)
+    );
+    // An unrelated engine target is not explained by stripping the extension.
+    assert_eq!(
+        fixture.parity.resolution_cause(
+            &importer,
+            &old_outcome,
+            &BTreeSet::from(["src/other.js".to_string()]),
+            "./data.js",
+        ),
+        None
     );
 }
 
