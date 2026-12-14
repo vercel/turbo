@@ -38,7 +38,10 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::common::process_launcher::{CapturedProcess, Entrypoint, ProcessLauncher};
+use crate::common::{
+    self,
+    process_launcher::{CapturedProcess, Entrypoint, ProcessLauncher},
+};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// What the default console handler exits with, as reported by Windows.
