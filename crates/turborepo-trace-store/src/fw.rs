@@ -350,6 +350,11 @@ struct FwEdge {
     /// Display form; the bare request for unresolved module requests (so the
     /// store can still link it through the lockfile).
     spec: String,
+    /// Original module request when `spec` is a human-readable label (alias
+    /// rewrite, module target, haste mock, mock replacement).
+    request: Option<String>,
+    /// Whether this edge was produced by a module mapper or alias rewrite.
+    is_alias: bool,
     succ: Vec<FileId>,
     links: Vec<FileId>,
     uncertainty: Option<Uncertainty>,
@@ -1035,6 +1040,8 @@ impl<'a> Fw<'a> {
                         kind,
                         phase,
                         spec: format!("{label} {}", self.display(&p)),
+                        request: None,
+                        is_alias: false,
                         succ: vec![succ],
                         links,
                         uncertainty: None,
@@ -1051,6 +1058,7 @@ impl<'a> Fw<'a> {
                 let r = self.resolve(lang, request, from_dir);
                 obs.extend_from(&r.obs);
                 let shown = self.shown_request(request);
+                let orig = shown.clone().into_owned();
                 let spec = if r.succ.is_empty() {
                     shown.into_owned()
                 } else {
@@ -1060,6 +1068,8 @@ impl<'a> Fw<'a> {
                     kind,
                     phase,
                     spec,
+                    request: Some(orig),
+                    is_alias: false,
                     succ: r.succ,
                     links: r.links,
                     uncertainty: None,
@@ -1145,12 +1155,14 @@ impl<'a> Fw<'a> {
     fn mock_markers(&self, fw_id: &str, ti: &TestInputs, edges: &mut Vec<FwEdge>) {
         let at = self.display(&ti.test);
         for r in &ti.replaced {
-            edges.push(marker(format!(
+            let mut m = marker(format!(
                 "mock:replaces {fw_id} {} {} @ {at}:{}",
                 if r.by_path { "path" } else { "name" },
                 self.display(&r.module),
                 r.line
-            )));
+            ));
+            m.request = Some(r.request.clone());
+            edges.push(m);
         }
         for p in &ti.loaded_real {
             edges.push(marker(format!("mock:actual {}", self.display(p))));
@@ -1459,6 +1471,8 @@ impl<'a> Fw<'a> {
                                 "{id}:{source} {spec} -> {}",
                                 turborepo_trace_core::fs::from_base(self.repo, req)
                             ),
+                            request: Some(spec.to_owned()),
+                            is_alias: true,
                             succ: r.succ,
                             links: r.links,
                             uncertainty: None,
@@ -1473,6 +1487,8 @@ impl<'a> Fw<'a> {
                         kind: RefKind::Require,
                         phase: Phase::Runtime,
                         spec: format!("{id}:haste_mock {name}"),
+                        request: Some(name.clone()),
+                        is_alias: false,
                         succ: vec![self.tracer.intern(&mock)],
                         links: Vec::new(),
                         uncertainty: None,
@@ -1756,18 +1772,22 @@ impl<'a> Fw<'a> {
                     {
                         continue;
                     }
-                    // A reference with several values (`a | b`: a table of module names, a
+                    // A reference with several values (a table of module names, a
                     // conditional) is mapped value by value: each one is a request the
-                    // runner's resolver sees on its own.
-                    let whole = e.spec.to_string();
+                    // runner's resolver sees on its own. Read exact literals from the
+                    // extraction when present so specifiers containing spaces, ` -> `,
+                    // or ` | ` are kept verbatim.
+                    let Some((specs, complete)) = edge_specs(a, i) else {
+                        continue;
+                    };
                     let unresolved = a.edges[i].succ.is_empty();
-                    let mut all_by_alias = true;
-                    for spec in whole.split(" | ") {
-                        if spec.is_empty() || spec.contains(' ') {
+                    let mut all_by_alias = complete && !specs.is_empty();
+                    for (spec, is_pattern) in specs {
+                        if spec.is_empty() || spec.contains('\n') {
                             all_by_alias = false;
                             continue;
                         }
-                        if spec.contains('*') {
+                        if is_pattern {
                             all_by_alias = false;
                             // A pattern (`'@shared/routes/' + name`, not a literal with a
                             // `*` in it) that nothing resolved, in a project with module
@@ -1776,7 +1796,6 @@ impl<'a> Fw<'a> {
                             if unresolved
                                 && !spec.starts_with(['.', '/'])
                                 && !spec.contains(':')
-                                && is_pattern_of(a, i, spec)
                                 && let Some((l, _)) = projects.iter().find(|(l, pi)| {
                                     !l.inputs.projects[*pi].resolution.aliases.is_empty()
                                 })
@@ -1794,11 +1813,10 @@ impl<'a> Fw<'a> {
                             }
                             continue;
                         }
-                        let spec = spec.to_string();
                         let mut resolved_by_alias = false;
                         for (l, pi) in projects.iter() {
                             let (es, o) = self.alias_edges(l, *pi, &spec, dir);
-                            resolved_by_alias |= es.iter().any(|x| x.spec.contains(" -> "));
+                            resolved_by_alias |= es.iter().any(|x| x.is_alias);
                             edges.extend(es);
                             obs.extend(o);
                             // A module a loader plugin of the runner compiles: what the plugin
@@ -1907,6 +1925,8 @@ impl<'a> Fw<'a> {
                         kind: RefKind::Require,
                         phase: Phase::Runtime,
                         spec: format!("{id}:require_actual {}", self.display(p)),
+                        request: None,
+                        is_alias: false,
                         succ: vec![self.tracer.intern(p)],
                         links: Vec::new(),
                         uncertainty: None,
@@ -1968,7 +1988,7 @@ impl<'a> Fw<'a> {
         let first = a.edges.len();
         let mut seen = std::collections::HashSet::new();
         for e in edges {
-            if !seen.insert((e.spec.clone(), e.succ.clone())) {
+            if !seen.insert((e.spec.clone(), e.request.clone(), e.succ.clone())) {
                 continue;
             }
             a.edges.push(AnalyzedEdge {
@@ -1992,6 +2012,7 @@ impl<'a> Fw<'a> {
                     },
                     span: Span::DUMMY,
                     spec: e.spec.into(),
+                    request: e.request.map(Into::into),
                     uncertainty: e.uncertainty,
                 },
                 succ: e.succ,
@@ -2019,6 +2040,7 @@ impl<'a> Fw<'a> {
                     flags: RefFlags::empty(),
                     span: Span::DUMMY,
                     spec: format!("framework: {}", u.detail).into(),
+                    request: None,
                     uncertainty: Some(u),
                 },
                 succ: Vec::new(),
@@ -2111,29 +2133,48 @@ impl Resolver<'_, '_> {
     }
 }
 
-/// Whether `text`, one value of the specifier of edge `edge` of `a` as
-/// displayed, is a pattern of the reference (a specifier known in part), not a
-/// literal that happens to contain `*` (a glob string a plugin of the runner
-/// expands).
-fn is_pattern_of(a: &FileAnalysis, edge: usize, text: &str) -> bool {
-    fn any(spec: &turborepo_trace_core::Specifier<'_>, text: &str) -> bool {
+/// The individual specifiers of `a.edges[edge]`, as `(text, is_pattern)`, and
+/// whether every alternative was a known specifier (false when an alternative
+/// is `Specifier::Unknown`). Returns `None` for file-level special-case edges
+/// (`ref_index == None`), which are not user import statements.
+fn edge_specs(a: &FileAnalysis, edge: usize) -> Option<(Vec<(String, bool)>, bool)> {
+    fn collect(
+        spec: &turborepo_trace_core::Specifier<'_>,
+        out: &mut Vec<(String, bool)>,
+        complete: &mut bool,
+    ) {
         match spec {
-            turborepo_trace_core::Specifier::Pattern(_) => spec.to_string() == text,
+            turborepo_trace_core::Specifier::Literal(s) => out.push((s.to_string(), false)),
+            turborepo_trace_core::Specifier::Pattern(_) => out.push((spec.to_string(), true)),
             turborepo_trace_core::Specifier::Alternatives(alts) => {
-                alts.iter().any(|s| any(s, text))
+                for alt in alts {
+                    collect(alt, out, complete);
+                }
             }
-            _ => false,
+            turborepo_trace_core::Specifier::Unknown => *complete = false,
         }
     }
-    let Some(ex) = a.extraction.as_ref() else {
-        return false;
-    };
-    a.groups
-        .iter()
-        .find(|g| g.edges.contains(&edge))
-        .and_then(|g| g.ref_index)
-        .and_then(|ri| ex.refs.get(ri as usize))
-        .is_some_and(|r| any(&r.spec, text))
+    let text = a.edges[edge].edge.spec.as_ref();
+    if let Some(g) = a.groups.iter().find(|g| g.edges.contains(&edge)) {
+        let ri = g.ref_index?;
+        if let Some(r) = a
+            .extraction
+            .as_ref()
+            .and_then(|ex| ex.refs.get(ri as usize))
+            && r.spec.to_string() == text
+        {
+            let mut out = Vec::new();
+            let mut complete = true;
+            collect(&r.spec, &mut out, &mut complete);
+            return Some((out, complete));
+        }
+        return Some((vec![(text.to_owned(), false)], true));
+    }
+    let specs = text
+        .split(" | ")
+        .map(|s| (s.to_owned(), s.contains('*')))
+        .collect();
+    Some((specs, true))
 }
 
 /// The working directories a test of `project` may run in: the framework's rule
@@ -2218,6 +2259,8 @@ fn marker(spec: String) -> FwEdge {
         kind: RefKind::Manifest,
         phase: Phase::Runtime,
         spec,
+        request: None,
+        is_alias: false,
         succ: Vec::new(),
         links: Vec::new(),
         uncertainty: None,

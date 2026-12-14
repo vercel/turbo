@@ -238,3 +238,178 @@ fn other_edits_of_the_config_select_its_tests() {
     write(r, "packages/b/vitest.config.ts", &inlined(STUB_BLOCK));
     assert_eq!(since(r, &[]), [B_PLAIN, B_SERVER]);
 }
+
+#[test]
+fn an_alias_with_an_arrow_in_its_request_selects_its_importing_tests() {
+    let d = repo();
+    let r = d.path();
+    let arrow_test = "packages/a/test/arrow.test.ts";
+    let label_test = "packages/a/test/label.test.ts";
+    let padded_test = "packages/a/test/padded.test.ts";
+    write(
+        r,
+        "packages/a/test/stubs/arrow-one.ts",
+        "export const value = 1;\n",
+    );
+    write(
+        r,
+        "packages/a/test/stubs/arrow-two.ts",
+        "export const value = 2;\n",
+    );
+    write(
+        r,
+        "packages/a/src/arrow.ts",
+        "import { value } from 'foo -> bar';\n\nexport const arrow = value;\n",
+    );
+    write(
+        r,
+        arrow_test,
+        "import { expect, test } from 'vitest';\nimport { arrow } from \
+         '../src/arrow';\n\ntest('arrow', () => expect(arrow).toBe(1));\n",
+    );
+    write(
+        r,
+        "packages/a/src/label.ts",
+        "import { value } from 'virtual:ns -> target';\n\nexport const label = value;\n",
+    );
+    write(
+        r,
+        label_test,
+        "import { expect, test } from 'vitest';\nimport { label } from \
+         '../src/label';\n\ntest('label', () => expect(label).toBe(1));\n",
+    );
+    write(
+        r,
+        "packages/a/src/padded.ts",
+        "import { value } from ' padded -> spec ';\n\nexport const padded = value;\n",
+    );
+    write(
+        r,
+        padded_test,
+        "import { expect, test } from 'vitest';\nimport { padded } from \
+         '../src/padded';\n\ntest('padded', () => expect(padded).toBe(1));\n",
+    );
+    let alias_entry = |find: &str, target: &str| {
+        format!(
+            "      '{find}': fileURLToPath(\n        new URL('{target}', import.meta.url),\n      \
+             ),\n"
+        )
+    };
+    let entries = |arrow: &str, label: &str, padded: &str| {
+        format!(
+            "{}{}{}",
+            alias_entry("foo -> bar", arrow),
+            alias_entry("virtual:ns -> target", label),
+            alias_entry(" padded -> spec ", padded),
+        )
+    };
+    write(
+        r,
+        "packages/a/vitest.config.ts",
+        &with_aliases(
+            &entries(
+                "./test/stubs/arrow-one.ts",
+                "./test/stubs/arrow-one.ts",
+                "./test/stubs/arrow-one.ts",
+            ),
+            "node",
+        ),
+    );
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "add arrow alias specifiers"]);
+
+    // Changing only the replacement of `'foo -> bar'` must select its importing
+    // test, not drop it by truncating at ` -> `.
+    write(
+        r,
+        "packages/a/vitest.config.ts",
+        &with_aliases(
+            &entries(
+                "./test/stubs/arrow-two.ts",
+                "./test/stubs/arrow-one.ts",
+                "./test/stubs/arrow-one.ts",
+            ),
+            "node",
+        ),
+    );
+    assert_eq!(since(r, &[]), [arrow_test]);
+
+    // Changing only the replacement of a colon-prefixed arrow specifier must
+    // select its importing test (not strip `virtual:ns ` as a framework label).
+    write(
+        r,
+        "packages/a/vitest.config.ts",
+        &with_aliases(
+            &entries(
+                "./test/stubs/arrow-one.ts",
+                "./test/stubs/arrow-two.ts",
+                "./test/stubs/arrow-one.ts",
+            ),
+            "node",
+        ),
+    );
+    assert_eq!(since(r, &[]), [label_test]);
+
+    // Changing only the replacement of a whitespace-padded arrow specifier must
+    // select its importing test (no trimming before matching).
+    write(
+        r,
+        "packages/a/vitest.config.ts",
+        &with_aliases(
+            &entries(
+                "./test/stubs/arrow-one.ts",
+                "./test/stubs/arrow-one.ts",
+                "./test/stubs/arrow-two.ts",
+            ),
+            "node",
+        ),
+    );
+    assert_eq!(since(r, &[]), [padded_test]);
+
+    // Editing the aliased target file itself must also select every test whose
+    // arrow-containing import resolves to it.
+    git(r, &["checkout", "-q", "."]);
+    write(
+        r,
+        "packages/a/test/stubs/arrow-one.ts",
+        "export const value = 99;\n",
+    );
+    assert_eq!(since(r, &[]), [arrow_test, label_test, padded_test]);
+
+    // Adding an alias whose target filename also contains ` -> ` and then
+    // removing it selects only the importing test.
+    git(r, &["checkout", "-q", "."]);
+    write(
+        r,
+        "packages/a/test/stubs/x -> y.ts",
+        "export const value = 3;\n",
+    );
+    write(
+        r,
+        "packages/a/vitest.config.ts",
+        &with_aliases(
+            &entries(
+                "./test/stubs/x -> y.ts",
+                "./test/stubs/arrow-one.ts",
+                "./test/stubs/arrow-one.ts",
+            ),
+            "node",
+        ),
+    );
+    assert_eq!(since(r, &[]), [arrow_test]);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "point arrow alias at arrow filename"]);
+    write(
+        r,
+        "packages/a/vitest.config.ts",
+        &with_aliases(
+            &format!(
+                "{}{}",
+                alias_entry("virtual:ns -> target", "./test/stubs/arrow-one.ts"),
+                alias_entry(" padded -> spec ", "./test/stubs/arrow-one.ts"),
+            ),
+            "node",
+        ),
+    );
+    assert_eq!(since(r, &[]), [arrow_test]);
+}

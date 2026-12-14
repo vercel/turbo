@@ -802,16 +802,38 @@ pub(crate) fn defer(
     deferred
 }
 
-/// The import specifier of a framework edge for an import that a module mapper
-/// or alias rewrites (`jest:moduleNameMapper <spec> -> <request>`,
-/// `vitest:resolve.alias ...`).
-pub fn aliased(spec: &str) -> Option<&str> {
-    let (label, rest) = spec.split_once(' ')?;
+fn is_alias_label(label: &str) -> bool {
     matches!(
         label,
-        "jest:moduleNameMapper" | "vitest:resolve.alias" | "jest:resolve.alias"
+        "jest:moduleNameMapper"
+            | "vitest:resolve.alias"
+            | "vitest:test.alias"
+            | "jest:resolve.alias"
     )
-    .then(|| rest.split(" -> ").next().unwrap_or(rest))
+}
+
+/// The import specifier of a framework edge for an import that a module mapper
+/// or alias rewrites (`jest:moduleNameMapper <spec> -> <request>`,
+/// `vitest:resolve.alias ...`). Returns `None` when the delimiter appears more
+/// than once so callers do not match a truncated specifier.
+pub fn aliased(spec: &str) -> Option<&str> {
+    let (label, rest) = spec.split_once(' ')?;
+    if !is_alias_label(label) {
+        return None;
+    }
+    let (req, rewritten) = rest.split_once(" -> ")?;
+    (!rewritten.contains(" -> ")).then_some(req)
+}
+
+/// The original import specifier of a framework alias edge, preferring the
+/// structured [`Edge::request`] over parsing [`Edge::specifier`].
+pub fn aliased_edge<'a>(e: &Edge<'a>) -> Option<&'a str> {
+    let spec = e.specifier?;
+    let (label, _) = spec.split_once(' ')?;
+    if !is_alias_label(label) {
+        return None;
+    }
+    e.request.or_else(|| aliased(spec))
 }
 
 fn names_of(names: &[String]) -> Vec<Cow<'static, str>> {
@@ -837,7 +859,7 @@ pub fn reading_of(shape: Option<&Shape>, e: &Edge<'_>) -> Reading<'static> {
     // The edge a module mapper adds next to an import's own edge (it has no span)
     // reads what the file's import of that specifier reads, when there is
     // exactly one.
-    if let (Some(shape), Some(orig)) = (shape, e.specifier.and_then(aliased)) {
+    if let (Some(shape), Some(orig)) = (shape, aliased_edge(e)) {
         if !shape.understood || shape.uses_all {
             return Reading::All(None);
         }

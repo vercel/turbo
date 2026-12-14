@@ -273,6 +273,7 @@ impl<'a> Tasks<'a> {
                 flags: RefFlags::empty(),
                 span: Span::DUMMY,
                 spec: spec.into(),
+                request: None,
                 uncertainty,
             },
             succ,
