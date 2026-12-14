@@ -54,6 +54,7 @@
 
 use std::{
     cell::RefCell,
+    collections::HashSet,
     io,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -735,10 +736,10 @@ pub fn walk_files(root: &Path, f: &mut dyn FnMut(&Path)) {
         return;
     }
     listed(root, "**");
-    walk(root, 0, false, f);
+    walk(root, 0, false, &mut Entered::new(), f);
 }
 
-fn walk(dir: &Path, depth: usize, linked: bool, f: &mut dyn FnMut(&Path)) {
+fn walk(dir: &Path, depth: usize, linked: bool, entered: &mut Entered, f: &mut dyn FnMut(&Path)) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -753,13 +754,44 @@ fn walk(dir: &Path, depth: usize, linked: bool, f: &mut dyn FnMut(&Path)) {
             asked(&e.path);
         }
         if e.dir {
-            if !skip_dir(&name_of(&e.path)) {
-                walk(&e.path, depth + 1, linked || e.link, f);
+            if !skip_dir(&name_of(&e.path)) && enters(&e, entered) {
+                walk(&e.path, depth + 1, linked || e.link, entered, f);
             }
         } else {
             f(&e.path);
         }
     }
+}
+
+/// The real directories a walk has entered ([`enters`]).
+type Entered = HashSet<PathBuf>;
+
+/// Whether a walk enters the directory of `e`. Every name of a tree is one
+/// directory, but a symbolic link is another name for a directory the walk may
+/// reach by more than one route: an acyclic graph of aliases is compact, and
+/// walking every route to it costs exponential time and retains every route's
+/// path. A link is entered only when the walk has not entered the real
+/// directory behind it, so the walk costs one traversal per real directory
+/// rather than one per route to it; entries are sorted, so the same route is
+/// the one on every machine. A plain name is its own real path, and is not
+/// walked again when a link route reached that directory first.
+fn enters(e: &Entry, entered: &mut Entered) -> bool {
+    if !e.link {
+        return !entered.contains(&e.path);
+    }
+    let Some(fs) = active() else {
+        let target = std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone());
+        return entered.insert(target);
+    };
+    let real = fs.canonicalize(&e.path);
+    if entered.insert(real.path.clone()) {
+        return true;
+    }
+    // A target already walked: what the walk found does not change with the
+    // rest of this route's names, but it does with where this link leads, which
+    // is what makes it a second route to that directory.
+    crossed(&real.links);
+    false
 }
 
 /// Calls `f` for every directory under `root` (including `root`), skipping
@@ -769,10 +801,16 @@ pub fn walk_dirs(root: &Path, f: &mut dyn FnMut(&Path)) {
         return;
     }
     listed(root, "**");
-    walk_dirs_inner(root, 0, false, f);
+    walk_dirs_inner(root, 0, false, &mut Entered::new(), f);
 }
 
-fn walk_dirs_inner(dir: &Path, depth: usize, linked: bool, f: &mut dyn FnMut(&Path)) {
+fn walk_dirs_inner(
+    dir: &Path,
+    depth: usize,
+    linked: bool,
+    entered: &mut Entered,
+    f: &mut dyn FnMut(&Path),
+) {
     if depth > MAX_DEPTH {
         return;
     }
@@ -787,8 +825,8 @@ fn walk_dirs_inner(dir: &Path, depth: usize, linked: bool, f: &mut dyn FnMut(&Pa
         if e.link {
             asked(&e.path);
         }
-        if e.dir && !skip_dir(&name_of(&e.path)) {
-            walk_dirs_inner(&e.path, depth + 1, linked || e.link, f);
+        if e.dir && !skip_dir(&name_of(&e.path)) && enters(&e, entered) {
+            walk_dirs_inner(&e.path, depth + 1, linked || e.link, entered, f);
         }
     }
 }
@@ -1423,6 +1461,44 @@ mod tests {
             log.links
         );
         assert_eq!(log.asked, [t.join("packages/link")]);
+    }
+
+    /// Two aliases per level make a compact acyclic graph whose route count
+    /// doubles per level. Each real directory is walked once, so the CSS file
+    /// at the end is reached by one route rather than one per route to it.
+    #[test]
+    fn a_walk_enters_each_link_target_once() {
+        const DEPTH: usize = 12;
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        let level = |i: usize| t.join(format!("src/l{i}"));
+        for i in 0..=DEPTH {
+            std::fs::create_dir_all(level(i)).unwrap();
+        }
+        touch(&t, &format!("src/l{DEPTH}/a.css"));
+        for i in 0..DEPTH {
+            for alias in ["x", "y"] {
+                turborepo_trace_core::os::symlink(format!("../l{}", i + 1), level(i).join(alias))
+                    .unwrap();
+            }
+        }
+        // (Through a cache, as in a graph build.)
+        let fs = Arc::new(DirCache::new());
+        let mut css = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&t.join("src"), &mut |p| {
+                if p.extension().is_some_and(|e| e == "css") {
+                    css.push(p.to_path_buf());
+                }
+            })
+        });
+        assert_eq!(css.len(), 1, "{css:?}");
+        // Every real directory is a directory of the walk once.
+        let mut dirs = Vec::new();
+        with_fs(&fs, || {
+            walk_dirs(&t.join("src"), &mut |d| dirs.push(d.to_path_buf()))
+        });
+        assert_eq!(dirs.len(), DEPTH + 2, "{dirs:?}");
     }
 
     #[test]
