@@ -1,14 +1,13 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{fs, path::Path};
 
-use common::{
+use serde_json::Value;
+
+use crate::common::{
     apply_lockfile_patch, git, git_commit_staged_if_changed, replace_turbo_json,
     run_turbo_with_env, setup,
 };
-use serde_json::Value;
 
 const TURBO_JSON_GLOBAL_DEPS: &str = r#"{
   "globalDependencies": ["config.txt"],
@@ -128,7 +127,7 @@ fn setup_global_inputs_fixture(dir: &Path, turbo_json: &str) {
 }
 
 fn setup_lockfile_fixture(dir: &Path, pm_name: &str) {
-    let repo_root = common::manifest_dir().join("../../");
+    let repo_root = crate::common::manifest_dir().join("../../");
     let base_fixture =
         repo_root.join("turborepo-tests/integration/fixtures/lockfile_aware_caching");
     let pm_overlay = repo_root.join(format!(
@@ -199,7 +198,7 @@ fn turbo_lock_without_setup_flag_keeps_hashes_and_flagged_runs_require_setup() {
                     "query { packages { items { tasks { items { fullName hash } } } } }",
                 ],
             ] {
-                let output = common::run_turbo(dir, args);
+                let output = crate::common::run_turbo(dir, args);
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 assert!(!output.status.success(), "{args:?}: {stderr}");
                 assert!(
@@ -233,7 +232,7 @@ fn turbo_lock_without_setup_flag_keeps_hashes_and_flagged_runs_require_setup() {
             );
         }
         assert_eq!(without_lock["tasks"], with_lock["tasks"]);
-        let output = common::run_turbo(dir, &["run", "build", "--force"]);
+        let output = crate::common::run_turbo(dir, &["run", "build", "--force"]);
         assert!(
             output.status.success(),
             "run failed with experimentalSetup={enabled:?}:\n{}\n{}",

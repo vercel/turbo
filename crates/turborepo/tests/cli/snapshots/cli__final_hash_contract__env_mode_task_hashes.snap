@@ -1,5 +1,5 @@
 ---
-source: crates/turborepo/tests/final_hash_contract.rs
+source: crates/turborepo/tests/cli/final_hash_contract.rs
 expression: contract
 ---
 [default]
