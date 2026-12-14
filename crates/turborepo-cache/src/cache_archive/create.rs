@@ -12,8 +12,7 @@ use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf, IntoUnix,
 };
 
-use super::{RestoreManifest, zstd_sink::ZstdSink};
-use crate::CacheError;
+use super::{Error, RestoreManifest, zstd_sink::ZstdSink};
 
 /// Most worker threads zstd uses to compress one cache archive.
 const MAX_ZSTD_WORKERS: usize = 4;
@@ -26,7 +25,7 @@ const MAX_ZSTD_WORKERS: usize = 4;
 /// number of workers, so machines with different core counts write identical
 /// archives. The worker count must never be 0: zstd treats 0 as
 /// single-threaded mode, whose output differs for large archives.
-fn archive_encoder<W: Write>(writer: W) -> Result<zstd::Encoder<'static, W>, CacheError> {
+fn archive_encoder<W: Write>(writer: W) -> Result<zstd::Encoder<'static, W>, Error> {
     let workers = std::thread::available_parallelism()
         .map_or(1, |cores| cores.get())
         .min(MAX_ZSTD_WORKERS);
@@ -36,7 +35,7 @@ fn archive_encoder<W: Write>(writer: W) -> Result<zstd::Encoder<'static, W>, Cac
 fn archive_encoder_with_workers<W: Write>(
     writer: W,
     workers: usize,
-) -> Result<zstd::Encoder<'static, W>, CacheError> {
+) -> Result<zstd::Encoder<'static, W>, Error> {
     let mut encoder = zstd::Encoder::new(writer, 0)?;
     encoder.multithread(u32::try_from(workers).unwrap_or(1))?;
     Ok(encoder)
@@ -54,7 +53,7 @@ struct ArchiveAnchor {
 
 #[cfg(unix)]
 impl ArchiveAnchor {
-    fn open(anchor: &AbsoluteSystemPath) -> Result<Self, CacheError> {
+    fn open(anchor: &AbsoluteSystemPath) -> Result<Self, Error> {
         Ok(Self {
             directory: fs::File::open(anchor.as_std_path())?,
             real_path: anchor.to_realpath()?,
@@ -70,7 +69,7 @@ struct WindowsArchiveAnchor {
 
 #[cfg(windows)]
 impl WindowsArchiveAnchor {
-    fn open(anchor: &AbsoluteSystemPath) -> Result<Self, CacheError> {
+    fn open(anchor: &AbsoluteSystemPath) -> Result<Self, Error> {
         Ok(Self {
             requested_path: anchor.to_owned(),
             real_path: anchor.to_realpath()?,
@@ -208,7 +207,7 @@ impl<'a> CacheWriter<'a> {
         header: &mut Header,
         path: impl AsRef<Path>,
         body: impl Read,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), Error> {
         Ok(self.builder.append_data(header, path, body)?)
     }
 
@@ -217,7 +216,7 @@ impl<'a> CacheWriter<'a> {
         header: &mut Header,
         path: impl AsRef<Path>,
         target: impl AsRef<Path>,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), Error> {
         Ok(self.builder.append_link(header, path, target)?)
     }
 
@@ -230,7 +229,7 @@ impl<'a> CacheWriter<'a> {
     ///
     /// After calling this method, the `Drop` implementation will not attempt
     /// to clean up the temp file since it has been successfully renamed.
-    pub fn finish(mut self) -> Result<(), CacheError> {
+    pub fn finish(mut self) -> Result<(), Error> {
         // Finish the tar archive - this writes the tar footer.
         self.builder.finish()?;
         // Compressed local archives are completed and flushed before the
@@ -261,7 +260,7 @@ impl<'a> CacheWriter<'a> {
     /// temporary file once it exceeds `memory_threshold` bytes. Large archives
     /// are compressed on a dedicated thread like [`CacheWriter::create`]'s.
     /// Get the archive with [`CacheWriter::finish_spooled`].
-    pub(crate) fn spooled(memory_threshold: usize) -> Result<CacheWriter<'static>, CacheError> {
+    pub(crate) fn spooled(memory_threshold: usize) -> Result<CacheWriter<'static>, Error> {
         let spool = BufWriter::new(tempfile::spooled_tempfile(memory_threshold));
         let zw = archive_encoder(spool)?;
         Ok(CacheWriter {
@@ -279,7 +278,7 @@ impl<'a> CacheWriter<'a> {
 
     /// Finishes an archive made by [`CacheWriter::spooled`] and returns the
     /// complete compressed archive, positioned at its end.
-    pub(crate) fn finish_spooled(mut self) -> Result<tempfile::SpooledTempFile, CacheError> {
+    pub(crate) fn finish_spooled(mut self) -> Result<tempfile::SpooledTempFile, Error> {
         self.builder.finish()?;
         let ArchiveSink::ZstdSpool(sink) = self.builder.get_mut() else {
             return Err(std::io::Error::other(
@@ -294,7 +293,7 @@ impl<'a> CacheWriter<'a> {
         Ok(spool)
     }
 
-    pub fn from_writer(writer: impl Write + 'a, use_compression: bool) -> Result<Self, CacheError> {
+    pub fn from_writer(writer: impl Write + 'a, use_compression: bool) -> Result<Self, Error> {
         if use_compression {
             let zw = archive_encoder(writer)?.auto_finish();
             Ok(CacheWriter {
@@ -330,7 +329,7 @@ impl<'a> CacheWriter<'a> {
     // Uses atomic write pattern: writes to a temporary file, then renames
     // to the final path on `finish()`. This ensures concurrent safety when
     // multiple processes may be writing to the same cache location.
-    pub fn create(path: &AbsoluteSystemPath) -> Result<Self, CacheError> {
+    pub fn create(path: &AbsoluteSystemPath) -> Result<Self, Error> {
         let temp_path = generate_temp_path(path);
 
         let mut options = OpenOptions::new();
@@ -373,10 +372,7 @@ impl<'a> CacheWriter<'a> {
     }
 
     #[cfg(unix)]
-    fn archive_anchor(
-        &mut self,
-        anchor: &AbsoluteSystemPath,
-    ) -> Result<&ArchiveAnchor, CacheError> {
+    fn archive_anchor(&mut self, anchor: &AbsoluteSystemPath) -> Result<&ArchiveAnchor, Error> {
         if self.anchor.is_none() {
             self.anchor = Some(ArchiveAnchor::open(anchor)?);
         }
@@ -390,7 +386,7 @@ impl<'a> CacheWriter<'a> {
     fn windows_archive_anchor(
         &mut self,
         anchor: &AbsoluteSystemPath,
-    ) -> Result<&WindowsArchiveAnchor, CacheError> {
+    ) -> Result<&WindowsArchiveAnchor, Error> {
         if self
             .windows_anchor
             .as_ref()
@@ -408,7 +404,7 @@ impl<'a> CacheWriter<'a> {
         &mut self,
         anchor: &AbsoluteSystemPath,
         files: &[AnchoredSystemPathBuf],
-    ) -> Result<RestoreManifest, CacheError> {
+    ) -> Result<RestoreManifest, Error> {
         let mut manifest = RestoreManifest::new();
         for file in files {
             let entry = self.add_file(anchor, file)?;
@@ -434,7 +430,7 @@ impl<'a> CacheWriter<'a> {
         &mut self,
         anchor: &AbsoluteSystemPath,
         file_path: &AnchoredSystemPath,
-    ) -> Result<ArchivedEntry, CacheError> {
+    ) -> Result<ArchivedEntry, Error> {
         #[cfg(unix)]
         let source = {
             self.archive_anchor(anchor)?;
@@ -480,7 +476,7 @@ impl<'a> CacheWriter<'a> {
         }
     }
 
-    fn create_header(file_info: &fs::Metadata) -> Result<Header, CacheError> {
+    fn create_header(file_info: &fs::Metadata) -> Result<Header, Error> {
         let mut header = Header::new_gnu();
 
         let mode: u32;
@@ -511,7 +507,7 @@ impl<'a> CacheWriter<'a> {
         } else {
             // Throw an error if trying to create a cache that contains a type we don't
             // support.
-            return Err(CacheError::CreateUnsupportedFileType(Backtrace::capture()));
+            return Err(Error::CreateUnsupportedFileType(Backtrace::capture()));
         }
 
         set_consistent_header_metadata(&mut header);
@@ -524,7 +520,7 @@ impl<'a> CacheWriter<'a> {
 fn archive_source(
     anchor: &AbsoluteSystemPath,
     file_path: &AnchoredSystemPath,
-) -> Result<ArchiveSource, CacheError> {
+) -> Result<ArchiveSource, Error> {
     let source_path = anchor.resolve(file_path);
     let path_info = source_path.symlink_metadata()?;
 
@@ -550,7 +546,7 @@ fn archive_source(
 fn archive_source(
     anchor: &WindowsArchiveAnchor,
     file_path: &AnchoredSystemPath,
-) -> Result<ArchiveSource, CacheError> {
+) -> Result<ArchiveSource, Error> {
     let source_path = anchor.requested_path.resolve(file_path);
     let path_info = source_path.symlink_metadata()?;
 
@@ -580,7 +576,7 @@ fn archive_source(
     anchor: &ArchiveAnchor,
     dir_stack: &mut Vec<OpenDir>,
     file_path: &AnchoredSystemPath,
-) -> Result<ArchiveSource, CacheError> {
+) -> Result<ArchiveSource, Error> {
     use std::os::unix::io::AsRawFd;
 
     let (parent, file_name) = open_parent_dir(anchor, dir_stack, file_path)?;
@@ -591,7 +587,7 @@ fn archive_source(
         let file = open_file_at(parent.as_raw_fd(), file_name)?;
         let file_info = file.metadata()?;
         if !file_info.is_file() {
-            return Err(CacheError::CreateUnsupportedFileType(Backtrace::capture()));
+            return Err(Error::CreateUnsupportedFileType(Backtrace::capture()));
         }
 
         let header = CacheWriter::create_header(&file_info)?;
@@ -619,7 +615,7 @@ fn open_parent_dir<'a, 'p>(
     anchor: &'a ArchiveAnchor,
     dir_stack: &'a mut Vec<OpenDir>,
     file_path: &'p AnchoredSystemPath,
-) -> Result<(&'a fs::File, &'p str), CacheError> {
+) -> Result<(&'a fs::File, &'p str), Error> {
     use std::os::unix::io::AsRawFd;
 
     let mut components = file_path
@@ -627,7 +623,7 @@ fn open_parent_dir<'a, 'p>(
         .map(|component| component.as_str())
         .collect::<Vec<_>>();
     let Some(file_name) = components.pop() else {
-        return Err(CacheError::InvalidFilePath(
+        return Err(Error::InvalidFilePath(
             file_path.to_string(),
             Backtrace::capture(),
         ));
@@ -671,13 +667,13 @@ fn open_dir_at_allowing_internal_symlink(
     parent_path: &AbsoluteSystemPath,
     parent_fd: i32,
     component: &str,
-) -> Result<(fs::File, AbsoluteSystemPathBuf), CacheError> {
+) -> Result<(fs::File, AbsoluteSystemPathBuf), Error> {
     match open_dir_at(parent_fd, component) {
         Ok(file) => {
             let path = parent_path.join_component(component);
             Ok((file, path))
         }
-        Err(CacheError::IO(err, _)) if err.kind() == std::io::ErrorKind::NotADirectory => {
+        Err(Error::IO(err, _)) if err.kind() == std::io::ErrorKind::NotADirectory => {
             let link_target = read_link_at(parent_fd, component)?;
             let target_path = if link_target.is_absolute() {
                 AbsoluteSystemPathBuf::new(link_target.as_str())?
@@ -687,12 +683,12 @@ fn open_dir_at_allowing_internal_symlink(
 
             let file = fs::File::open(target_path.as_std_path())?;
             if !file.metadata()?.is_dir() {
-                return Err(CacheError::CreateUnsupportedFileType(Backtrace::capture()));
+                return Err(Error::CreateUnsupportedFileType(Backtrace::capture()));
             }
 
             let real_target = file_realpath(&file)?;
             if !real_target.starts_with(real_anchor) {
-                return Err(CacheError::LinkOutsideOfDirectory(
+                return Err(Error::LinkOutsideOfDirectory(
                     link_target.to_string(),
                     Backtrace::capture(),
                 ));
@@ -705,14 +701,14 @@ fn open_dir_at_allowing_internal_symlink(
 }
 
 #[cfg(unix)]
-fn file_realpath(file: &fs::File) -> Result<AbsoluteSystemPathBuf, CacheError> {
+fn file_realpath(file: &fs::File) -> Result<AbsoluteSystemPathBuf, Error> {
     Ok(AbsoluteSystemPathBuf::try_from(turbopath::file_realpath(
         file,
     )?)?)
 }
 
 #[cfg(unix)]
-fn open_dir_at(parent_fd: i32, component: &str) -> Result<fs::File, CacheError> {
+fn open_dir_at(parent_fd: i32, component: &str) -> Result<fs::File, Error> {
     use std::os::unix::io::FromRawFd;
 
     let component = path_component_cstring(component)?;
@@ -727,7 +723,7 @@ fn open_dir_at(parent_fd: i32, component: &str) -> Result<fs::File, CacheError> 
 }
 
 #[cfg(unix)]
-fn open_file_at(parent_fd: i32, component: &str) -> Result<fs::File, CacheError> {
+fn open_file_at(parent_fd: i32, component: &str) -> Result<fs::File, Error> {
     use std::os::unix::io::FromRawFd;
 
     let component = path_component_cstring(component)?;
@@ -742,7 +738,7 @@ fn open_file_at(parent_fd: i32, component: &str) -> Result<fs::File, CacheError>
 }
 
 #[cfg(unix)]
-fn fstatat_no_follow(parent_fd: i32, component: &str) -> Result<libc::stat, CacheError> {
+fn fstatat_no_follow(parent_fd: i32, component: &str) -> Result<libc::stat, Error> {
     use std::mem::MaybeUninit;
 
     let component = path_component_cstring(component)?;
@@ -764,7 +760,7 @@ fn fstatat_no_follow(parent_fd: i32, component: &str) -> Result<libc::stat, Cach
 }
 
 #[cfg(unix)]
-fn read_link_at(parent_fd: i32, component: &str) -> Result<camino::Utf8PathBuf, CacheError> {
+fn read_link_at(parent_fd: i32, component: &str) -> Result<camino::Utf8PathBuf, Error> {
     use std::{os::unix::ffi::OsStringExt, path::PathBuf};
 
     let component = path_component_cstring(component)?;
@@ -794,7 +790,7 @@ fn read_link_at(parent_fd: i32, component: &str) -> Result<camino::Utf8PathBuf, 
 }
 
 #[cfg(unix)]
-fn path_component_cstring(component: &str) -> Result<std::ffi::CString, CacheError> {
+fn path_component_cstring(component: &str) -> Result<std::ffi::CString, Error> {
     std::ffi::CString::new(component).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -805,7 +801,7 @@ fn path_component_cstring(component: &str) -> Result<std::ffi::CString, CacheErr
 }
 
 #[cfg(unix)]
-fn create_header_from_stat(file_info: &libc::stat) -> Result<Header, CacheError> {
+fn create_header_from_stat(file_info: &libc::stat) -> Result<Header, Error> {
     let mut header = Header::new_gnu();
     header.set_mode(unix_mode_to_u32(file_info.st_mode));
 
@@ -820,10 +816,10 @@ fn create_header_from_stat(file_info: &libc::stat) -> Result<Header, CacheError>
         header.set_entry_type(EntryType::Regular);
         header.set_size(
             u64::try_from(file_info.st_size)
-                .map_err(|_| CacheError::CreateUnsupportedFileType(Backtrace::capture()))?,
+                .map_err(|_| Error::CreateUnsupportedFileType(Backtrace::capture()))?,
         );
     } else {
-        return Err(CacheError::CreateUnsupportedFileType(Backtrace::capture()));
+        return Err(Error::CreateUnsupportedFileType(Backtrace::capture()));
     }
 
     set_consistent_header_metadata(&mut header);
@@ -872,7 +868,7 @@ fn set_consistent_header_metadata(header: &mut Header) {
 #[cfg(not(unix))]
 fn open_regular_file_for_archive(
     source_path: &AbsoluteSystemPath,
-) -> Result<(fs::File, fs::Metadata), CacheError> {
+) -> Result<(fs::File, fs::Metadata), Error> {
     let mut options = OpenOptions::new();
     options.read(true);
     set_no_follow(&mut options);
@@ -880,7 +876,7 @@ fn open_regular_file_for_archive(
     let file = source_path.open_with_options(options)?;
     let file_info = file.metadata()?;
     if !file_info.is_file() {
-        return Err(CacheError::CreateUnsupportedFileType(Backtrace::capture()));
+        return Err(Error::CreateUnsupportedFileType(Backtrace::capture()));
     }
 
     Ok((file, file_info))
@@ -890,12 +886,12 @@ fn open_regular_file_for_archive(
 fn ensure_windows_handle_is_under_anchor(
     real_anchor: &AbsoluteSystemPath,
     file: &fs::File,
-) -> Result<(), CacheError> {
+) -> Result<(), Error> {
     let file_path = windows_final_path(file)?;
     if windows_path_is_under(file_path.as_path(), real_anchor.as_std_path()) {
         Ok(())
     } else {
-        Err(CacheError::LinkOutsideOfDirectory(
+        Err(Error::LinkOutsideOfDirectory(
             file_path.display().to_string(),
             Backtrace::capture(),
         ))
@@ -906,10 +902,10 @@ fn ensure_windows_handle_is_under_anchor(
 fn ensure_windows_parent_is_under_anchor(
     real_anchor: &AbsoluteSystemPath,
     source_path: &AbsoluteSystemPath,
-) -> Result<(), CacheError> {
-    let parent = source_path.parent().ok_or_else(|| {
-        CacheError::InvalidFilePath(source_path.to_string(), Backtrace::capture())
-    })?;
+) -> Result<(), Error> {
+    let parent = source_path
+        .parent()
+        .ok_or_else(|| Error::InvalidFilePath(source_path.to_string(), Backtrace::capture()))?;
     ensure_windows_path_is_under_anchor(real_anchor, parent)
 }
 
@@ -917,12 +913,12 @@ fn ensure_windows_parent_is_under_anchor(
 fn ensure_windows_path_is_under_anchor(
     real_anchor: &AbsoluteSystemPath,
     path: &AbsoluteSystemPath,
-) -> Result<(), CacheError> {
+) -> Result<(), Error> {
     let path = path.to_realpath()?;
     if windows_path_is_under(path.as_std_path(), real_anchor.as_std_path()) {
         Ok(())
     } else {
-        Err(CacheError::LinkOutsideOfDirectory(
+        Err(Error::LinkOutsideOfDirectory(
             path.to_string(),
             Backtrace::capture(),
         ))
@@ -930,7 +926,7 @@ fn ensure_windows_path_is_under_anchor(
 }
 
 #[cfg(windows)]
-fn windows_final_path(file: &fs::File) -> Result<std::path::PathBuf, CacheError> {
+fn windows_final_path(file: &fs::File) -> Result<std::path::PathBuf, Error> {
     Ok(turbopath::file_realpath(file)?)
 }
 
@@ -1063,7 +1059,7 @@ mod tests {
 
     #[cfg(windows)]
     fn create_fifo(_: &AbsoluteSystemPath, _: &CreateFileDefinition) -> Result<()> {
-        Err(CacheError::CreateUnsupportedFileType(Backtrace::capture()).into())
+        Err(Error::CreateUnsupportedFileType(Backtrace::capture()).into())
     }
 
     fn create_file(anchor: &AbsoluteSystemPath, file: &CreateFileDefinition) -> Result<()> {

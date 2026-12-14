@@ -2,15 +2,32 @@ use std::{backtrace::Backtrace, time::Duration};
 
 use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use tracing::{debug, info};
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 use turborepo_analytics::AnalyticsSender;
 use turborepo_api_client::{analytics, analytics::AnalyticsEvent};
 
 use crate::{
-    CacheError, CacheHitMetadata, CacheSource, LazyScmState,
+    CacheHitMetadata, CacheSource, LazyScmState,
     cache_archive::{CacheReader, CacheWriter, generate_temp_path},
 };
+
+/// Everything that can go wrong in the local cache: its directory, the archive
+/// it installs, and the `-meta.json` sidecar it writes beside each archive.
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("IO error: {0}")]
+    IO(#[from] std::io::Error, #[backtrace] Backtrace),
+    #[error("Invalid cache metadata file")]
+    InvalidMetadata(serde_json::Error, #[backtrace] Backtrace),
+    #[error("Failed to write cache metadata file")]
+    MetadataWriteFailure(serde_json::Error, #[backtrace] Backtrace),
+    #[error("Invalid file path: {0}")]
+    PathError(#[from] turbopath::PathError, #[backtrace] Backtrace),
+    #[error(transparent)]
+    Archive(#[from] crate::cache_archive::Error),
+}
 
 pub struct FSCache {
     cache_directory: AbsoluteSystemPathBuf,
@@ -47,9 +64,9 @@ struct CacheMetadata {
 }
 
 impl CacheMetadata {
-    fn read(path: &AbsoluteSystemPath) -> Result<CacheMetadata, CacheError> {
+    fn read(path: &AbsoluteSystemPath) -> Result<CacheMetadata, Error> {
         serde_json::from_str(&path.read_to_string_bounded(turbopath::MAX_CONFIG_FILE_BYTES)?)
-            .map_err(|e| CacheError::InvalidMetadata(e, Backtrace::capture()))
+            .map_err(|e| Error::InvalidMetadata(e, Backtrace::capture()))
     }
 }
 
@@ -67,7 +84,7 @@ impl FSCache {
         repo_root: &AbsoluteSystemPath,
         analytics_recorder: Option<AnalyticsSender>,
         scm_state: LazyScmState,
-    ) -> Result<Self, CacheError> {
+    ) -> Result<Self, Error> {
         debug!(
             "FSCache::new called with cache_dir={}, repo_root={}",
             cache_dir, repo_root
@@ -107,7 +124,7 @@ impl FSCache {
         &self,
         anchor: &AbsoluteSystemPath,
         hash: &str,
-    ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, CacheError> {
+    ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, Error> {
         match self.lookup(anchor, hash, u64::MAX)? {
             LocalLookup::Miss => Ok(None),
             LocalLookup::Unchanged(metadata, files) => Ok(Some((metadata, files))),
@@ -133,7 +150,7 @@ impl FSCache {
         anchor: &AbsoluteSystemPath,
         hash: &str,
         max_manifest_bytes: u64,
-    ) -> Result<LocalLookup, CacheError> {
+    ) -> Result<LocalLookup, Error> {
         let cache_path = self
             .cache_directory
             .join_component(&format!("{hash}.tar.zst"));
@@ -188,7 +205,7 @@ impl FSCache {
         anchor: &AbsoluteSystemPath,
         hash: &str,
         previous_manifest: Option<crate::cache_archive::RestoreManifest>,
-    ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, CacheError> {
+    ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, Error> {
         let cache_path = self
             .cache_directory
             .join_component(&format!("{hash}.tar.zst"));
@@ -198,11 +215,13 @@ impl FSCache {
 
         let mut cache_reader = match CacheReader::open(&cache_path) {
             Ok(reader) => reader,
-            Err(CacheError::IO(ref e, _)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(crate::cache_archive::Error::IO(ref e, _))
+                if e.kind() == std::io::ErrorKind::NotFound =>
+            {
                 self.log_fetch(analytics::CacheEvent::Miss, hash, 0);
                 return Ok(None);
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         };
 
         let (restored_files, new_manifest) =
@@ -232,7 +251,7 @@ impl FSCache {
     }
 
     #[tracing::instrument(skip_all)]
-    pub(crate) fn exists(&self, hash: &str) -> Result<Option<CacheHitMetadata>, CacheError> {
+    pub(crate) fn exists(&self, hash: &str) -> Result<Option<CacheHitMetadata>, Error> {
         let cache_dir = self.cache_directory.as_str();
         let mut buf = String::with_capacity(cache_dir.len() + 1 + hash.len() + "-meta.json".len());
         buf.push_str(cache_dir);
@@ -248,10 +267,7 @@ impl FSCache {
         buf.truncate(prefix_len);
         buf.push_str("-meta.json");
 
-        let meta = CacheMetadata::read(
-            &AbsoluteSystemPathBuf::try_from(buf.as_str())
-                .map_err(|_| CacheError::ConfigCacheInvalidBase)?,
-        );
+        let meta = CacheMetadata::read(&AbsoluteSystemPathBuf::try_from(buf.as_str())?);
 
         let (duration, sha, dirty_hash) = match meta {
             Ok(m) => (m.duration, m.sha, m.dirty_hash),
@@ -273,7 +289,7 @@ impl FSCache {
         hash: &str,
         manifest: &crate::cache_archive::RestoreManifest,
         duration: u64,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), Error> {
         // Write manifest alongside the archive so the first fetch() can
         // skip decompression when outputs are still on disk.
         let manifest_path = self
@@ -295,7 +311,7 @@ impl FSCache {
         };
 
         let meta_json = serde_json::to_string(&meta)
-            .map_err(|e| CacheError::InvalidMetadata(e, Backtrace::capture()))?;
+            .map_err(|e| Error::MetadataWriteFailure(e, Backtrace::capture()))?;
 
         // Write to a temporary file then atomically rename, at a name nothing
         // could have prepared and created exclusively, so a link a restored
@@ -320,7 +336,7 @@ impl FSCache {
         hash: &str,
         files: &[AnchoredSystemPathBuf],
         duration: u64,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), Error> {
         let cache_path = self
             .cache_directory
             .join_component(&format!("{hash}.tar.zst"));
@@ -345,7 +361,7 @@ impl FSCache {
         hash: &str,
         artifact: &crate::artifact_body::Artifact,
         duration: u64,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), Error> {
         let cache_path = self
             .cache_directory
             .join_component(&format!("{hash}.tar.zst"));
@@ -1010,6 +1026,33 @@ mod test {
         let meta_json: serde_json::Value = serde_json::from_str(&meta_path.read_to_string()?)?;
         assert_eq!(meta_json["sha"], serde_json::Value::Null);
         assert_eq!(meta_json["dirty_hash"], serde_json::Value::Null);
+
+        Ok(())
+    }
+
+    /// A local archive that cannot be read is the local store's failure, and it
+    /// keeps the message it had before the store named its own errors.
+    #[tokio::test]
+    async fn test_corrupt_local_archive_reports_an_archive_failure() -> Result<()> {
+        let repo_root = tempdir()?;
+        let repo_root_path = AbsoluteSystemPath::from_std_path(repo_root.path())?;
+        let cache = FSCache::new(
+            Utf8Path::new("cache"),
+            repo_root_path,
+            None,
+            LazyScmState::resolved(None),
+        )?;
+        repo_root_path
+            .join_component("cache")
+            .join_component("corrupt.tar.zst")
+            .create_with_contents("not a zstd archive")?;
+
+        let error = cache.fetch(repo_root_path, "corrupt").unwrap_err();
+        assert!(matches!(error, Error::Archive(_)));
+        assert!(
+            error.to_string().starts_with("IO error: "),
+            "an unreadable local archive keeps the archive reader's message: {error}"
+        );
 
         Ok(())
     }

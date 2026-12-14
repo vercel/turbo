@@ -8,6 +8,7 @@ use std::{
     },
 };
 
+use thiserror::Error;
 use tracing::{debug, warn};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
 use turborepo_analytics::AnalyticsSender;
@@ -18,11 +19,74 @@ use turborepo_api_client::{
 use turborepo_types::Credential;
 
 use crate::{
-    CacheError, CacheHitMetadata, CacheOpts, CacheSource, LazyScmState,
+    CacheHitMetadata, CacheOpts, CacheSource, LazyScmState,
     artifact_body::{ARTIFACT_MEMORY_THRESHOLD, Artifact, ArtifactBody},
+    cache_archive,
     signature_authentication::{ArtifactSignatureAuthenticator, SignatureError},
     upload_progress::{UploadProgress, UploadProgressQuery},
 };
+
+/// Everything that can go wrong while talking to the remote cache: the request
+/// itself, the response it answers with, the signature on the artifact, and the
+/// archive that arrives in it.
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("IO error: {0}")]
+    IO(#[from] std::io::Error, #[backtrace] Backtrace),
+    #[error("failed to contact remote cache: {0}")]
+    ApiClientError(Box<turborepo_api_client::Error>, #[backtrace] Backtrace),
+    #[error(
+        "artifact verification failed: Downloaded artifact is missing required x-artifact-tag \
+         header"
+    )]
+    ArtifactTagMissing(#[backtrace] Backtrace),
+    #[error("invalid artifact verification tag")]
+    InvalidTag(#[backtrace] Backtrace),
+    #[error("the cache artifact for {0} was too large to upload within the timeout")]
+    TimeoutError(String),
+    #[error("could not connect to the cache")]
+    ConnectError,
+    #[error("artifact signature error")]
+    SignatureError(#[from] SignatureError, #[backtrace] Backtrace),
+    #[error("invalid duration")]
+    InvalidDuration(#[backtrace] Backtrace),
+    #[error("Insufficient permissions to write to remote cache. Please verify that your role has write access for Remote Cache Artifact at https://vercel.com/docs/accounts/team-members-and-roles/access-roles/team-level-roles?resource=Remote+Cache+Artifact")]
+    ForbiddenRemoteCacheWrite,
+    #[error("Remote artifact cache is temporarily unavailable; retry after the outage cooldown")]
+    RemoteCacheUnavailable,
+    #[error("blocking cache archive task failed to complete: {0}")]
+    BlockingTask(#[from] tokio::task::JoinError),
+    #[error(transparent)]
+    Archive(#[from] cache_archive::Error),
+}
+
+impl Error {
+    /// Whether the remote cache itself is unavailable, as opposed to refusing
+    /// this particular request. The outage breaker opens only on these.
+    ///
+    /// Exhaustive on purpose: a new failure has to be classified here.
+    pub(crate) fn is_outage(&self) -> bool {
+        match self {
+            Error::ConnectError | Error::TimeoutError(_) => true,
+            Error::ApiClientError(err, _) => err.is_outage(),
+            Error::IO(_, _)
+            | Error::ArtifactTagMissing(_)
+            | Error::InvalidTag(_)
+            | Error::SignatureError(_, _)
+            | Error::InvalidDuration(_)
+            | Error::ForbiddenRemoteCacheWrite
+            | Error::RemoteCacheUnavailable
+            | Error::BlockingTask(_)
+            | Error::Archive(_) => false,
+        }
+    }
+}
+
+impl From<turborepo_api_client::Error> for Error {
+    fn from(value: turborepo_api_client::Error) -> Self {
+        Error::ApiClientError(Box::new(value), Backtrace::capture())
+    }
+}
 
 pub type UploadMap = HashMap<String, UploadProgressQuery<10, 100>>;
 
@@ -66,7 +130,7 @@ struct DownloadedArtifact {
     body: ArtifactBody,
 }
 
-type DownloadResult = Result<Option<DownloadedArtifact>, CacheError>;
+type DownloadResult = Result<Option<DownloadedArtifact>, Error>;
 
 /// A download queued ahead of the task that will restore it.
 struct PrefetchSlot {
@@ -109,7 +173,7 @@ impl HTTPCache {
         api_auth: APIAuth,
         analytics_recorder: Option<AnalyticsSender>,
         scm_state: LazyScmState,
-    ) -> Result<HTTPCache, CacheError> {
+    ) -> Result<HTTPCache, Error> {
         let remote_cache_opts = opts.remote_cache_opts.as_ref();
         let wants_signature = remote_cache_opts.is_some_and(|o| o.signature);
         let enforce_key_length =
@@ -164,7 +228,7 @@ impl HTTPCache {
             self.outage_breaker
                 .enter()
                 .unwrap()
-                .finish(&Err(&CacheError::ConnectError));
+                .finish(&Err(&Error::ConnectError));
         }
     }
 
@@ -298,7 +362,7 @@ impl HTTPCache {
         access: RemoteAccess,
         hash: &str,
         operation: F,
-    ) -> Result<T, CacheError>
+    ) -> Result<T, Error>
     where
         F: Fn(APIAuth) -> Fut,
         Fut: std::future::Future<Output = Result<T, turborepo_api_client::Error>>,
@@ -315,7 +379,7 @@ impl HTTPCache {
         hash: &str,
         operation: F,
         recover: R,
-    ) -> Result<T, CacheError>
+    ) -> Result<T, Error>
     where
         F: Fn(APIAuth) -> Fut,
         Fut: std::future::Future<Output = Result<T, turborepo_api_client::Error>>,
@@ -333,7 +397,7 @@ impl HTTPCache {
         hash: &str,
         operation: F,
         recover: R,
-    ) -> Result<T, CacheError>
+    ) -> Result<T, Error>
     where
         F: Fn(APIAuth) -> Fut,
         Fut: std::future::Future<Output = Result<T, turborepo_api_client::Error>>,
@@ -342,12 +406,12 @@ impl HTTPCache {
         E: std::fmt::Debug,
     {
         if self.is_disabled_for(access) {
-            return Err(CacheError::ForbiddenRemoteCacheWrite);
+            return Err(Error::ForbiddenRemoteCacheWrite);
         }
         let permit = self
             .outage_breaker
             .enter()
-            .ok_or(CacheError::RemoteCacheUnavailable)?;
+            .ok_or(Error::RemoteCacheUnavailable)?;
         let result = self
             .execute_with_token_refresh_inner(access, hash, operation, recover)
             .await;
@@ -361,7 +425,7 @@ impl HTTPCache {
         hash: &str,
         operation: F,
         recover: R,
-    ) -> Result<T, CacheError>
+    ) -> Result<T, Error>
     where
         F: Fn(APIAuth) -> Fut,
         Fut: std::future::Future<Output = Result<T, turborepo_api_client::Error>>,
@@ -370,7 +434,7 @@ impl HTTPCache {
         E: std::fmt::Debug,
     {
         if self.is_disabled_for(access) {
-            return Err(CacheError::ForbiddenRemoteCacheWrite);
+            return Err(Error::ForbiddenRemoteCacheWrite);
         }
         let api_auth = self
             .api_auth
@@ -393,13 +457,13 @@ impl HTTPCache {
                     match operation(refreshed_auth).await {
                         Err(err) if err.is_auth_rejection() => {
                             self.disable_after_forbidden_for(access);
-                            Err(CacheError::ForbiddenRemoteCacheWrite)
+                            Err(Error::ForbiddenRemoteCacheWrite)
                         }
                         result => result.map_err(|err| Self::convert_api_error(hash, err)),
                     }
                 } else {
                     self.disable_after_forbidden_for(access);
-                    Err(CacheError::ForbiddenRemoteCacheWrite)
+                    Err(Error::ForbiddenRemoteCacheWrite)
                 }
             }
             Err(e) => Err(Self::convert_api_error(hash, e)),
@@ -413,7 +477,7 @@ impl HTTPCache {
         hash: &str,
         files: &[AnchoredSystemPathBuf],
         duration: u64,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), Error> {
         // Spool the compressed artifact: small artifacts stay in memory while
         // large ones roll to an anonymous temporary file, so retained memory
         // is bounded regardless of artifact size. Building it reads and
@@ -435,7 +499,7 @@ impl HTTPCache {
         hash: &str,
         body: Arc<ArtifactBody>,
         duration: u64,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), Error> {
         let body_len = body.len();
 
         let tag = self
@@ -504,7 +568,7 @@ impl HTTPCache {
     pub async fn batch_exists(
         &self,
         hashes: &[String],
-    ) -> Result<HashMap<String, Option<CacheHitMetadata>>, CacheError> {
+    ) -> Result<HashMap<String, Option<CacheHitMetadata>>, Error> {
         let response = self
             .execute_with_token_refresh(RemoteAccess::Read, "batch", |api_auth| {
                 let client = &self.client;
@@ -535,7 +599,7 @@ impl HTTPCache {
     }
 
     #[tracing::instrument(skip_all)]
-    pub async fn exists(&self, hash: &str) -> Result<Option<CacheHitMetadata>, CacheError> {
+    pub async fn exists(&self, hash: &str) -> Result<Option<CacheHitMetadata>, Error> {
         let response = self
             .execute_with_token_refresh(RemoteAccess::Read, hash, |api_auth| {
                 let client = &self.client;
@@ -576,15 +640,15 @@ impl HTTPCache {
             .map(|s| s.to_string())
     }
 
-    fn get_duration_from_response(response: &Response) -> Result<u64, CacheError> {
+    fn get_duration_from_response(response: &Response) -> Result<u64, Error> {
         if let Some(duration_value) = response.headers().get("x-artifact-duration") {
             let duration = duration_value
                 .to_str()
-                .map_err(|_| CacheError::InvalidDuration(Backtrace::capture()))?;
+                .map_err(|_| Error::InvalidDuration(Backtrace::capture()))?;
 
             duration
                 .parse::<u64>()
-                .map_err(|_| CacheError::InvalidDuration(Backtrace::capture()))
+                .map_err(|_| Error::InvalidDuration(Backtrace::capture()))
         } else {
             Ok(0)
         }
@@ -611,7 +675,7 @@ impl HTTPCache {
         &self,
         anchor: &AbsoluteSystemPath,
         hash: &str,
-    ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, CacheError> {
+    ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>)>, Error> {
         Ok(self
             .fetch_with_archive(anchor, hash)
             .await?
@@ -628,7 +692,7 @@ impl HTTPCache {
         &self,
         anchor: &AbsoluteSystemPath,
         hash: &str,
-    ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>, Artifact)>, CacheError> {
+    ) -> Result<Option<(CacheHitMetadata, Vec<AnchoredSystemPathBuf>, Artifact)>, Error> {
         let Some(DownloadedArtifact {
             duration,
             sha,
@@ -785,11 +849,11 @@ impl HTTPCache {
             let tag = response
                 .headers()
                 .get("x-artifact-tag")
-                .ok_or(CacheError::ArtifactTagMissing(Backtrace::capture()))?;
+                .ok_or(Error::ArtifactTagMissing(Backtrace::capture()))?;
 
             Some(
                 tag.to_str()
-                    .map_err(|_| CacheError::InvalidTag(Backtrace::capture()))?
+                    .map_err(|_| Error::InvalidTag(Backtrace::capture()))?
                     .to_string(),
             )
         } else {
@@ -812,7 +876,7 @@ impl HTTPCache {
             let mut body_stream = response.bytes_stream();
             while let Some(chunk) = body_stream.next().await {
                 let chunk = chunk.map_err(|e| {
-                    CacheError::ApiClientError(
+                    Error::ApiClientError(
                         Box::new(turborepo_api_client::Error::ReqwestError(e)),
                         Backtrace::capture(),
                     )
@@ -845,7 +909,7 @@ impl HTTPCache {
             };
 
             if !is_valid {
-                return Err(CacheError::InvalidTag(Backtrace::capture()));
+                return Err(Error::InvalidTag(Backtrace::capture()));
             }
         }
 
@@ -863,15 +927,13 @@ impl HTTPCache {
         self.uploads.clone()
     }
 
-    fn convert_api_error(hash: &str, err: turborepo_api_client::Error) -> CacheError {
+    fn convert_api_error(hash: &str, err: turborepo_api_client::Error) -> Error {
         match err {
             turborepo_api_client::Error::ReqwestError(e) if e.is_timeout() => {
-                CacheError::TimeoutError(hash.to_string())
+                Error::TimeoutError(hash.to_string())
             }
-            turborepo_api_client::Error::ReqwestError(e) if e.is_connect() => {
-                CacheError::ConnectError
-            }
-            err if err.is_auth_rejection() => CacheError::ForbiddenRemoteCacheWrite,
+            turborepo_api_client::Error::ReqwestError(e) if e.is_connect() => Error::ConnectError,
+            err if err.is_auth_rejection() => Error::ForbiddenRemoteCacheWrite,
             e => e.into(),
         }
     }
@@ -892,7 +954,7 @@ mod test {
     use turborepo_vercel_api_mock::start_test_server;
 
     use crate::{
-        CacheError, CacheOpts, CacheSource, LazyScmState,
+        CacheOpts, CacheSource, LazyScmState,
         http::{APIAuth, HTTPCache},
         test_cases::{TestCase, get_test_cases, validate_analytics},
     };
@@ -1053,7 +1115,7 @@ mod test {
                     .await;
                 assert!(matches!(
                     result,
-                    Err(crate::CacheError::ForbiddenRemoteCacheWrite)
+                    Err(crate::http::Error::ForbiddenRemoteCacheWrite)
                 ));
                 put.assert_calls_async(if replace_token { 2 } else { 1 })
                     .await;
@@ -1065,7 +1127,7 @@ mod test {
             assert!(!cache.disable_writes_read_only());
             assert!(matches!(
                 cache.put(&repo_root_path, "later-upload", &[], 1).await,
-                Err(crate::CacheError::ForbiddenRemoteCacheWrite)
+                Err(crate::http::Error::ForbiddenRemoteCacheWrite)
             ));
         }
 
@@ -1128,17 +1190,17 @@ mod test {
             .await;
         assert!(matches!(
             result,
-            Err(crate::CacheError::ForbiddenRemoteCacheWrite)
+            Err(crate::http::Error::ForbiddenRemoteCacheWrite)
         ));
         assert!(matches!(
             cache.fetch(&repo_root_path, "hit").await,
-            Err(crate::CacheError::ForbiddenRemoteCacheWrite)
+            Err(crate::http::Error::ForbiddenRemoteCacheWrite)
         ));
         assert!(matches!(
             cache
                 .put(&repo_root_path, "after-read-denied", &[], 1)
                 .await,
-            Err(crate::CacheError::ForbiddenRemoteCacheWrite)
+            Err(crate::http::Error::ForbiddenRemoteCacheWrite)
         ));
         denied.assert_calls_async(1).await;
         put.assert_calls_async(match access {
@@ -1559,7 +1621,7 @@ mod test {
     fn test_transport_forbidden_is_a_forbidden_write() {
         let err = HTTPCache::convert_api_error("hash", transport_forbidden());
         assert!(
-            matches!(err, CacheError::ForbiddenRemoteCacheWrite),
+            matches!(err, super::Error::ForbiddenRemoteCacheWrite),
             "{err:?}"
         );
     }
@@ -1568,7 +1630,7 @@ mod test {
     fn test_unavailable_response_is_not_a_forbidden_write() {
         let err = HTTPCache::convert_api_error("hash", unavailable());
         assert!(
-            !matches!(err, CacheError::ForbiddenRemoteCacheWrite),
+            !matches!(err, super::Error::ForbiddenRemoteCacheWrite),
             "{err:?}"
         );
     }
@@ -1637,7 +1699,7 @@ mod test {
             "expired-token"
         );
         assert!(
-            !matches!(error, CacheError::ForbiddenRemoteCacheWrite),
+            !matches!(error, super::Error::ForbiddenRemoteCacheWrite),
             "{error:?}"
         );
     }
@@ -1755,7 +1817,7 @@ mod test {
         for result in futures::future::join_all(tasks).await {
             assert!(matches!(
                 result.unwrap(),
-                Err(crate::CacheError::ForbiddenRemoteCacheWrite)
+                Err(crate::http::Error::ForbiddenRemoteCacheWrite)
             ));
         }
         assert_eq!(recoveries.load(Ordering::SeqCst), 1);
@@ -1923,7 +1985,7 @@ mod test {
 
         assert!(matches!(
             error,
-            crate::CacheError::ForbiddenRemoteCacheWrite
+            crate::http::Error::ForbiddenRemoteCacheWrite
         ));
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(cache.is_disabled());
@@ -1951,7 +2013,7 @@ mod test {
             .unwrap_err();
         assert!(matches!(
             error,
-            crate::CacheError::ForbiddenRemoteCacheWrite
+            crate::http::Error::ForbiddenRemoteCacheWrite
         ));
         assert_eq!(later_attempts.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(
@@ -1978,7 +2040,7 @@ mod test {
             .await;
         assert!(matches!(
             result,
-            Err(crate::CacheError::ForbiddenRemoteCacheWrite)
+            Err(crate::http::Error::ForbiddenRemoteCacheWrite)
         ));
         assert!(cache.is_disabled());
     }
@@ -2005,14 +2067,14 @@ mod test {
             .await;
         assert!(matches!(
             result,
-            Err(crate::CacheError::ForbiddenRemoteCacheWrite)
+            Err(crate::http::Error::ForbiddenRemoteCacheWrite)
         ));
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(cache.is_disabled());
         assert_eq!(cache.api_auth.lock().unwrap().token.expose(), "new-token");
     }
 
-    async fn successful_read(cache: &HTTPCache) -> Result<&'static str, crate::CacheError> {
+    async fn successful_read(cache: &HTTPCache) -> Result<&'static str, crate::http::Error> {
         cache
             .execute_with_token_refresh_and_recovery(
                 "read-hash",
@@ -2050,7 +2112,7 @@ mod test {
             .await;
         assert!(matches!(
             result,
-            Err(crate::CacheError::ForbiddenRemoteCacheWrite)
+            Err(crate::http::Error::ForbiddenRemoteCacheWrite)
         ));
         // The upload is skipped without contacting the server.
         assert_eq!(attempts.load(Ordering::SeqCst), 0);
@@ -2077,7 +2139,7 @@ mod test {
             .await;
         assert!(matches!(
             result,
-            Err(crate::CacheError::ForbiddenRemoteCacheWrite)
+            Err(crate::http::Error::ForbiddenRemoteCacheWrite)
         ));
         assert_eq!(recoveries.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -2101,7 +2163,7 @@ mod test {
             .await;
         assert!(matches!(
             result,
-            Err(crate::CacheError::ForbiddenRemoteCacheWrite)
+            Err(crate::http::Error::ForbiddenRemoteCacheWrite)
         ));
         assert!(cache.uploads_disabled());
         assert!(!cache.is_disabled());
@@ -2218,7 +2280,7 @@ mod test {
                     |_| async { Ok::<_, ()>(None) },
                 )
                 .await,
-            Err(crate::CacheError::RemoteCacheUnavailable)
+            Err(crate::http::Error::RemoteCacheUnavailable)
         ));
         cache.outage_breaker.expire_for_test();
         assert!(
@@ -2254,7 +2316,7 @@ mod test {
             .await;
         assert!(matches!(
             result,
-            Err(crate::CacheError::ForbiddenRemoteCacheWrite)
+            Err(crate::http::Error::ForbiddenRemoteCacheWrite)
         ));
         assert!(cache.is_disabled());
         cache.outage_breaker.expire_for_test();
@@ -2266,7 +2328,7 @@ mod test {
                     |_| async { Ok::<_, ()>(None) },
                 )
                 .await,
-            Err(crate::CacheError::ForbiddenRemoteCacheWrite)
+            Err(crate::http::Error::ForbiddenRemoteCacheWrite)
         ));
     }
 
