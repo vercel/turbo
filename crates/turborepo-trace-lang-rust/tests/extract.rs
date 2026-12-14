@@ -408,6 +408,26 @@ fn reads_fixture() {
         refs(else_branch),
         ["fs_read crate_root fixtures/fallback.txt [] runtime"]
     );
+
+    // When the predicate is unknown (e.g. a Cargo feature), neither branch may
+    // collapse the constant to only the last branch's literal.
+    let unknown_branch = r#"
+cfg_if::cfg_if! {
+    if #[cfg(feature = "alt")] {
+        const FIXTURE: &str = "fixtures/alt.txt";
+    } else {
+        const FIXTURE: &str = "fixtures/default.txt";
+    }
+}
+#[test]
+fn reads_fixture() {
+    std::fs::read(FIXTURE);
+}
+"#;
+    assert_eq!(
+        refs(unknown_branch),
+        ["fs_read crate_root <unknown> [] runtime !computed_specifier"]
+    );
 }
 
 #[test]
@@ -428,18 +448,30 @@ fn copies_fixture() {
         "{got:?}"
     );
 
-    // Unmodeled copy helpers also invalidate temporary provenance so the
-    // subsequent read keeps conservative uncertainty.
-    let helper = r#"
+    // Unmodeled helper calls and subprocess invocations handed a temporary path
+    // invalidate temporary provenance so subsequent reads keep uncertainty.
+    for helper in [
+        r#"
 #[test]
-fn helper_copy() {
+fn helper_populate() {
     let dir = tempfile::tempdir().unwrap();
     let dst = dir.path().join("data.txt");
-    copy_dir("fixtures", dir.path());
+    setup_fixture("fixtures", dir.path());
     std::fs::read_to_string(&dst).unwrap();
 }
-"#;
-    assert_eq!(refs(helper).len(), 1);
+"#,
+        r#"
+#[test]
+fn command_populate() {
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("data.txt");
+    std::process::Command::new("cp").arg("fixtures/data.txt").arg(&dst).status().unwrap();
+    std::fs::read_to_string(&dst).unwrap();
+}
+"#,
+    ] {
+        assert_eq!(refs(helper).len(), 1, "{helper}");
+    }
 }
 
 #[test]

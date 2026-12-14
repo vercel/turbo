@@ -176,9 +176,11 @@ struct Scope {
     close: u8,
     /// Restore bindings shadowed by this block when its delimiter closes.
     shadowed: HashMap<String, Option<Ev>>,
-    /// True for non-lexical macro token groups such as `cfg_if! { ... }` and
-    /// its branch blocks, whose items belong to the enclosing scope.
-    transparent: bool,
+    /// Index in `Rec::scopes` of the nearest enclosing lexical
+    /// (non-transparent) scope, or `None` when inside only transparent
+    /// `cfg_if!` token groups at file top level. Maintained in O(1) on push
+    /// so binding declarations never scan the scope stack.
+    owner_scope: Option<usize>,
     cfg: Tri,
     test: bool,
     /// Only a test build has what is inside ([`AttrInfo::only_test`]).
@@ -630,10 +632,7 @@ impl<'a> Rec<'a> {
                 }
                 TokKind::Punct(c @ (b'{' | b'(' | b'[')) => {
                     let transparent = self.transparent_open.take_if(|o| *o == i).is_some();
-                    self.open(c, None);
-                    if transparent && let Some(s) = self.scopes.last_mut() {
-                        s.transparent = true;
-                    }
+                    self.open(c, None, transparent);
                 }
                 TokKind::Punct(c @ (b'}' | b')' | b']')) => {
                     // Pop to the matching opener within a few levels; a stray closer is
@@ -699,7 +698,7 @@ impl<'a> Rec<'a> {
         }
     }
 
-    fn open(&mut self, c: u8, mod_seg: Option<String>) {
+    fn open(&mut self, c: u8, mod_seg: Option<String>, transparent_macro: bool) {
         let close = match c {
             b'{' => b'}',
             b'(' => b')',
@@ -722,10 +721,21 @@ impl<'a> Rec<'a> {
             test |= p.test;
             only_test |= p.only_test;
         }
+        // Only a definitely-selected `cfg_if!` branch (`cfg == Tri::True`) or
+        // the `cfg_if!` outer token group is transparent to the enclosing scope;
+        // an unknown branch (`Tri::Unknown`, e.g. feature predicates or
+        // `--all-targets`) scopes its bindings so a later read stays conservative
+        // rather than collapsing to the last branch's literal.
+        let transparent = transparent_macro || (chain.is_some() && cfg == Tri::True);
+        let owner_scope = if transparent {
+            self.scopes.last().and_then(|s| s.owner_scope)
+        } else {
+            Some(self.scopes.len())
+        };
         self.scopes.push(Scope {
             close,
             shadowed: HashMap::new(),
-            transparent: chain.is_some(),
+            owner_scope,
             cfg,
             test,
             only_test,
@@ -745,10 +755,11 @@ impl<'a> Rec<'a> {
                 if let Some((k, Some(c))) = self.last_closed
                     && k + 1 == i
                 {
-                    self.open(b'{', None);
+                    let parent_cfg = self.scopes.last().map_or(Tri::True, |s| s.cfg);
+                    let else_cfg = parent_cfg.and(c);
+                    self.open(b'{', None, else_cfg == Tri::True);
                     if let Some(s) = self.scopes.last_mut() {
-                        s.cfg = s.cfg.and(c);
-                        s.transparent = true;
+                        s.cfg = else_cfg;
                     }
                     return Some(i + 2);
                 }
@@ -1036,7 +1047,7 @@ impl<'a> Rec<'a> {
                 .and_then(|p| p.paths.iter().find(|(_, c)| *c == Tri::True))
                 .map(|(p, _)| p.clone())
                 .unwrap_or(name);
-            self.open(b'{', Some(seg));
+            self.open(b'{', Some(seg), false);
             return Some(j + 1);
         }
         None
@@ -1176,9 +1187,12 @@ impl<'a> Rec<'a> {
         self.temporary.remove(&name);
         let previous = self.consts.remove(&name);
         if (previous.is_some() || value.is_some())
-            && let Some(scope) = self.scopes.iter_mut().rev().find(|s| !s.transparent)
+            && let Some(owner) = self.scopes.last().and_then(|s| s.owner_scope)
         {
-            scope.shadowed.entry(name.clone()).or_insert(previous);
+            self.scopes[owner]
+                .shadowed
+                .entry(name.clone())
+                .or_insert(previous);
         }
         let Some((ev, span)) = value else { return };
         if ev.anchor == Anchor::Temporary {
@@ -1509,10 +1523,9 @@ impl<'a> Rec<'a> {
         }
         let method = i > 0 && self.punct(i - 1, b'.');
         let entry = if method {
-            if !self.build_script {
-                return;
-            }
-            api::lookup(APIS, Some("cc::Build"), name, CallStyle::Call)
+            self.build_script
+                .then(|| api::lookup(APIS, Some("cc::Build"), name, CallStyle::Call))
+                .flatten()
         } else {
             let qual = self
                 .qualifier(i)
@@ -1526,7 +1539,21 @@ impl<'a> Rec<'a> {
                     .and_then(|(q, n)| api::lookup(APIS, Some(q), n, CallStyle::Call)),
             }
         };
-        let Some(e) = entry else { return };
+        let Some(e) = entry else {
+            // An unmodeled call handed a temporary-path binding (e.g. a helper
+            // that copies repository fixtures into `dir.path()`, or
+            // `Command::new("cp").arg(&dst)`) can populate the temporary
+            // directory from repository files, so drop temporary provenance.
+            if !self.temporary.is_empty() && !is_benign_temp_call(name, method) {
+                let close = self.matching(i + 1);
+                if (i + 2..close)
+                    .any(|k| self.ident(k).is_some_and(|id| self.temporary.contains(id)))
+                {
+                    self.temporary.clear();
+                }
+            }
+            return;
+        };
         let Some(flags) = self.flags() else { return };
         let open = i + 1;
         let close = self.matching(open);
@@ -2011,4 +2038,50 @@ fn expand_manifest_var(s: &str) -> Ev {
         };
     }
     Ev::str(s)
+}
+
+/// Whether an unmodeled call given a temporary-path binding cannot populate
+/// that directory from repository files on its own (nested tracked reads like
+/// `fs::write(&dst, fs::read("fixture")?)` are extracted separately).
+fn is_benign_temp_call(name: &str, method: bool) -> bool {
+    if method {
+        matches!(
+            name,
+            "path"
+                | "join"
+                | "as_path"
+                | "to_path_buf"
+                | "unwrap"
+                | "expect"
+                | "display"
+                | "exists"
+                | "is_file"
+                | "is_dir"
+                | "to_str"
+                | "to_string_lossy"
+                | "file_name"
+                | "extension"
+                | "strip_prefix"
+                | "starts_with"
+                | "ends_with"
+                | "clone"
+                | "as_ref"
+                | "into"
+                | "to_owned"
+                | "as_os_str"
+        )
+    } else {
+        matches!(
+            name,
+            "write"
+                | "create"
+                | "create_dir"
+                | "create_dir_all"
+                | "remove_file"
+                | "remove_dir"
+                | "remove_dir_all"
+                | "new"
+                | "from"
+        )
+    }
 }
