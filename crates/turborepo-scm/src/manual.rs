@@ -1009,12 +1009,13 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
             // skipping already-visited directories keeps nested targets
             // reachable even when an ancestor scan pruned their directory under
             // an earlier alias spelling.
-            let mut targets: Vec<PathBuf> = walk.pruned_aliases.keys().cloned().collect();
-            targets.sort();
+            let mut initial_targets: Vec<PathBuf> = walk.pruned_aliases.keys().cloned().collect();
+            initial_targets.sort();
+            let mut targets: std::collections::VecDeque<PathBuf> = initial_targets.into();
             let mut visited_physical: HashSet<PathBuf> = HashSet::new();
             let mut known_aliases: HashSet<PathBuf> =
                 walk.pruned_aliases.values().flatten().cloned().collect();
-            for target in targets {
+            while let Some(target) = targets.pop_front() {
                 let Some(walked_root) = walk.entered_path.get(&target).cloned() else {
                     continue;
                 };
@@ -1091,9 +1092,17 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                     walk.canonical.insert(path.clone(), child_phys.clone());
                                     if known_aliases.insert(path.clone()) {
                                         walk.pruned_aliases
-                                            .entry(child_phys)
+                                            .entry(child_phys.clone())
                                             .or_default()
                                             .push(path.clone());
+                                    }
+                                    // If the primary walk entered `child_phys`
+                                    // without scanning it for alias recovery,
+                                    // enqueue it now so files ignored at its
+                                    // real path can still be recovered via this
+                                    // newly registered alias.
+                                    if !visited_physical.contains(&child_phys) {
+                                        targets.push_back(child_phys);
                                     }
                                     // If this directory link was hidden at its
                                     // walked path (so the primary walk never
@@ -3332,6 +3341,55 @@ mod tests {
             before,
             hashed(),
             "retargeting hiddenlink from bdata to cdata must change package hashes"
+        );
+    }
+
+    /// An ignored link discovered during recovery (`adata/link -> ../bdata`)
+    /// pointing at a sibling directory the primary walk already entered must
+    /// still enqueue `bdata` for recovery so files ignored only at their real
+    /// path (`/bdata/x`) are recovered through `zalias/link/x`.
+    #[cfg(unix)]
+    #[test]
+    fn test_ignored_link_to_already_entered_sibling_recovers_ignored_file() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let adata = package.join_component("adata");
+        let bdata = package.join_component("bdata");
+        adata.create_dir_all().unwrap();
+        bdata.create_dir_all().unwrap();
+        let x = bdata.join_component("x");
+        x.create_with_contents("v1").unwrap();
+        std::os::unix::fs::symlink("../bdata", adata.join_component("link")).unwrap();
+        std::os::unix::fs::symlink("adata", package.join_component("zalias")).unwrap();
+        package
+            .join_component(".gitignore")
+            .create_with_contents("/adata/link/\n/bdata/x\n")
+            .unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git::<&str>(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &[],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        assert!(
+            before.contains_key(&RelativeUnixPathBuf::new("zalias/link/x").unwrap()),
+            "zalias/link/x must be recovered: {:?}",
+            before.keys().collect::<Vec<_>>()
+        );
+
+        x.create_with_contents("v2").unwrap();
+        assert_ne!(
+            before,
+            hashed(),
+            "editing bdata/x must invalidate package hashes via zalias/link/x"
         );
     }
 
