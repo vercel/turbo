@@ -1042,6 +1042,8 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
             let mut visited_physical: HashSet<PathBuf> = HashSet::new();
             let mut known_aliases: HashSet<PathBuf> =
                 walk.pruned_aliases.values().flatten().cloned().collect();
+            let mut skipped_ignored_dirs: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
+            let mut new_alias_targets: HashSet<PathBuf> = HashSet::new();
             while let Some(target) = targets.pop_front() {
                 let Some(walked_root) = walk.entered_path.get(&target).cloned() else {
                     continue;
@@ -1122,6 +1124,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                             .entry(child_phys.clone())
                                             .or_default()
                                             .push(path.clone());
+                                        new_alias_targets.insert(child_phys.clone());
                                     }
                                     // If the primary walk entered `child_phys`
                                     // without scanning it for alias recovery,
@@ -1175,6 +1178,11 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                     }
                                 }
                                 if !any_alias_visible {
+                                    skipped_ignored_dirs.push((
+                                        path,
+                                        physical_dir.clone(),
+                                        child_phys,
+                                    ));
                                     continue;
                                 }
                             }
@@ -1197,6 +1205,54 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                     for sub in subdirs.into_iter().rev() {
                         stack.push(sub);
                     }
+                }
+                // If scanning later targets revealed new aliases, reconsider
+                // ignored subdirectories skipped earlier whose ancestor
+                // received a new alias.
+                if targets.is_empty()
+                    && !new_alias_targets.is_empty()
+                    && !skipped_ignored_dirs.is_empty()
+                {
+                    let newly_aliased = std::mem::take(&mut new_alias_targets);
+                    let mut still_skipped = Vec::new();
+                    for (dir_path, parent_phys, child_phys) in
+                        std::mem::take(&mut skipped_ignored_dirs)
+                    {
+                        if visited_physical.contains(&child_phys) {
+                            continue;
+                        }
+                        if !parent_phys.ancestors().any(|a| newly_aliased.contains(a)) {
+                            still_skipped.push((dir_path, parent_phys, child_phys));
+                            continue;
+                        }
+                        let mut any_alias_visible = walk.pruned_aliases.contains_key(&child_phys);
+                        if !any_alias_visible {
+                            let exhausted = walk.for_each_alias(
+                                &dir_path,
+                                Some(&parent_phys),
+                                &mut remaining_probes,
+                                |aliased| {
+                                    if !ignore_checker.is_ignored(&aliased, true) {
+                                        any_alias_visible = true;
+                                        return ControlFlow::Break(());
+                                    }
+                                    ControlFlow::Continue(())
+                                },
+                            );
+                            if exhausted {
+                                return Err(alias_recovery_budget_exceeded(&full_package_path));
+                            }
+                        }
+                        if any_alias_visible {
+                            walk.entered_path
+                                .entry(child_phys.clone())
+                                .or_insert(dir_path);
+                            targets.push_back(child_phys);
+                        } else {
+                            still_skipped.push((dir_path, parent_phys, child_phys));
+                        }
+                    }
+                    skipped_ignored_dirs = still_skipped;
                 }
             }
 
@@ -3486,6 +3542,58 @@ mod tests {
             hashes.keys().any(|k| k.as_str().ends_with("leaf.txt")),
             "leaf.txt must still be hashed: {:?}",
             hashes.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// A subdirectory skipped because it was ignored under the aliases known
+    /// when its parent was scanned (`adata/inner/sub` ignored under `adata` and
+    /// `zfirst`) must be reconsidered when a later target discovers a new alias
+    /// to an ancestor (`bdata/link -> ../adata/inner`, visible via
+    /// `zsecond/link/sub/x.txt`).
+    #[cfg(unix)]
+    #[test]
+    fn test_skipped_descendant_reconsidered_when_later_target_reveals_new_alias() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let sub = package.join_components(&["adata", "inner", "sub"]);
+        let bdata = package.join_component("bdata");
+        sub.create_dir_all().unwrap();
+        bdata.create_dir_all().unwrap();
+        let x = sub.join_component("x.txt");
+        x.create_with_contents("v1").unwrap();
+        std::os::unix::fs::symlink("../adata/inner", bdata.join_component("link")).unwrap();
+        std::os::unix::fs::symlink("adata", package.join_component("zfirst")).unwrap();
+        std::os::unix::fs::symlink("bdata", package.join_component("zsecond")).unwrap();
+        package
+            .join_component(".gitignore")
+            .create_with_contents("/adata/inner/sub/\n/zfirst/inner/sub/\n/bdata/link/\n")
+            .unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git::<&str>(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &[],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        assert!(
+            before.contains_key(&RelativeUnixPathBuf::new("zsecond/link/sub/x.txt").unwrap()),
+            "zsecond/link/sub/x.txt must be recovered after bdata/link is discovered: {:?}",
+            before.keys().collect::<Vec<_>>()
+        );
+
+        x.create_with_contents("v2").unwrap();
+        assert_ne!(
+            before,
+            hashed(),
+            "editing adata/inner/sub/x.txt must invalidate package hashes via \
+             zsecond/link/sub/x.txt"
         );
     }
 
