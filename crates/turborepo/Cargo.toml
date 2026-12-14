@@ -14,6 +14,12 @@ rustls-tls = ["turborepo-cli/rustls-tls", "turborepo-lsp/rustls-tls"]
 pprof = ["turborepo-cli/pprof"]
 heap-dhat = ["dep:dhat", "turborepo-cli/heap-dhat"]
 
+# The families that moved compile as one program. `autotests` stays on, so each
+# remaining `tests/*.rs` file keeps its own target.
+[[test]]
+name = "cli"
+path = "tests/cli/main.rs"
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 [dev-dependencies]
 assert_cmd = { workspace = true }
