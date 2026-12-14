@@ -197,6 +197,13 @@ struct Scope {
     only_test: bool,
     /// For an inline module body: its directory segment.
     mod_seg: Option<String>,
+    /// Index in `Rec::scopes` of the nearest enclosing inline module
+    /// (`mod_seg.is_some()`), maintained in O(1) on push.
+    current_mod: Option<usize>,
+    /// Index in `Rec::scopes` of the parent inline module of `current_mod`
+    /// (`None` when `current_mod` is a top-level inline module), maintained in
+    /// O(1) on push.
+    parent_mod: Option<usize>,
     /// For a branch of a `cfg_if!`-style chain (`if #[cfg(a)] { … } else …`):
     /// the condition an `else` after it gets, `¬a ∧ ¬(earlier branches)`.
     chain: Option<Tri>,
@@ -464,16 +471,11 @@ impl<'a> Rec<'a> {
 
     /// Scope index of the parent module for a `super::` import from the current
     /// position (`None` when the parent module is the file root, or `Err(())`
-    /// when not inside any inline module).
+    /// when not inside any inline module), in O(1).
     fn super_module_owner(&self) -> Result<Option<usize>, ()> {
-        let current_mod = self
-            .scopes
-            .iter()
-            .rposition(|s| s.mod_seg.is_some())
-            .ok_or(())?;
-        Ok(self.scopes[..current_mod]
-            .iter()
-            .rposition(|s| s.mod_seg.is_some()))
+        let scope = self.scopes.last().ok_or(())?;
+        scope.current_mod.ok_or(())?;
+        Ok(scope.parent_mod)
     }
 
     fn tok(&self, i: usize) -> Option<&'a Tok> {
@@ -798,6 +800,15 @@ impl<'a> Rec<'a> {
             Some(self.scopes.len())
         };
         let min_const_gen = self.current_const_floor();
+        let (prev_mod, prev_parent_mod) = self
+            .scopes
+            .last()
+            .map_or((None, None), |s| (s.current_mod, s.parent_mod));
+        let (current_mod, parent_mod) = if mod_seg.is_some() {
+            (Some(self.scopes.len()), prev_mod)
+        } else {
+            (prev_mod, prev_parent_mod)
+        };
         self.scopes.push(Scope {
             close,
             shadowed: HashMap::new(),
@@ -808,6 +819,8 @@ impl<'a> Rec<'a> {
             test,
             only_test,
             mod_seg,
+            current_mod,
+            parent_mod,
             chain,
         });
     }
