@@ -428,14 +428,19 @@ impl GraphWorld<'_> {
         // What one of the file's own references with that specifier resolves to (also
         // through a test runner's alias: `<runner>:<source> <spec> -> <request>`).
         let aliased = |label: &str| {
-            let (left, _) = label.split_once(" -> ")?;
-            let (head, s) = left.rsplit_once(' ')?;
+            let (left, rewritten) = label.split_once(" -> ")?;
+            if rewritten.contains(" -> ") {
+                return None;
+            }
+            let (head, s) = left.split_once(' ')?;
             (head.contains(':') && s == spec).then_some(())
         };
         let mut out: Vec<u32> = Vec::new();
         for e in self.g.out_edges(NodeId(file)) {
             let named = e.specifier == Some(spec)
-                || (e.span.is_none() && e.specifier.and_then(aliased).is_some());
+                || (e.span.is_none()
+                    && (e.request == Some(spec)
+                        || (e.request.is_none() && e.specifier.and_then(aliased).is_some())));
             if named
                 && !reads_only(e.attr.kind())
                 && let Some(t) = e.to

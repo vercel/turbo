@@ -151,8 +151,11 @@ fn loads_module(k: q::RefKind) -> bool {
 /// <spec> -> <request>`, see `fw::alias_edges`): such an edge belongs to every
 /// reference of the file with that specifier.
 fn aliased_spec(label: &str) -> Option<&str> {
-    let (left, _) = label.split_once(" -> ")?;
-    let (head, spec) = left.rsplit_once(' ')?;
+    let (left, rewritten) = label.split_once(" -> ")?;
+    if rewritten.contains(" -> ") {
+        return None;
+    }
+    let (head, spec) = left.split_once(' ')?;
     head.contains(':').then_some(spec)
 }
 
@@ -193,7 +196,10 @@ impl<'a> ModuleEdges<'a> {
             };
             by_spec.entry(spec).or_default().push(e.to);
             if (!spanless_alias || e.span.is_none())
-                && let Some(alias) = aliased_spec(spec)
+                && let Some(alias) = e
+                    .request
+                    .filter(|&r| r != spec)
+                    .or_else(|| aliased_spec(spec))
             {
                 by_spec.entry(alias).or_default().push(e.to);
             }

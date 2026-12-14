@@ -4103,6 +4103,12 @@ pub(crate) fn assemble(
     let spec_of = |e: &turborepo_trace_core::AnalyzedEdge| -> String {
         crate::paths::without_repo(repo_str, &e.edge.spec).into_owned()
     };
+    let request_of = |e: &turborepo_trace_core::AnalyzedEdge| -> Option<String> {
+        e.edge
+            .request
+            .as_deref()
+            .map(|r| crate::paths::without_repo(repo_str, r).into_owned())
+    };
     // `key_seen`: the key sets an earlier file of the chunk named, by identity.
     type KeySeen = std::collections::HashSet<usize>;
     let key_norms = KeyNorms::new();
@@ -4206,6 +4212,7 @@ pub(crate) fn assemble(
                             attr,
                             span,
                             spec: spec_of(e),
+                            request: request_of(e),
                             target: t,
                         });
                     }
@@ -4231,6 +4238,7 @@ pub(crate) fn assemble(
                         attr,
                         span,
                         spec: spec_of(e),
+                        request: request_of(e),
                         target: TargetRec::None,
                     });
                 }
@@ -4240,6 +4248,7 @@ pub(crate) fn assemble(
                         attr,
                         span,
                         spec: spec_of(e),
+                        request: request_of(e),
                         target: tcx.classify(&path, &links, &mut acc),
                     });
                 }

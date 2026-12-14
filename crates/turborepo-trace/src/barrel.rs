@@ -1021,11 +1021,11 @@ impl<'a> ModuleSource for DiskSource<'a> {
 
     fn reading<'s>(&'s self, path: &str, e: &turborepo_trace_graph::Edge<'_>) -> Reading<'s> {
         use turborepo_trace_graph::RefKind;
-        let Some(spec) = e.specifier else {
+        if e.specifier.is_none() {
             return Reading::All(None);
-        };
+        }
         let _t = T_READING.enter();
-        let alias = turborepo_trace_graph::barrel::aliased(spec);
+        let alias = turborepo_trace_graph::barrel::aliased_edge(e);
         // The relation keys an import by where it starts; the edge is that import when
         // it is written as one.
         if alias.is_none()

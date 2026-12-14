@@ -77,6 +77,11 @@ pub struct Edge<'a> {
     pub span: Option<Span>,
     /// The specifier as written, if recorded.
     pub specifier: Option<&'a str>,
+    /// The original module request when [`Edge::specifier`] is a human-readable
+    /// label (such as `<runner>:<source> <spec> -> <rewritten>` or
+    /// `<runner>:<role> <request>`). `None` when [`Edge::specifier`] itself is
+    /// the raw specifier or the edge carries no module request.
+    pub request: Option<&'a str>,
 }
 
 impl Edge<'_> {
