@@ -1118,6 +1118,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                 walk.pruned_aliases.values().flatten().cloned().collect();
             let mut skipped_ignored_dirs: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::new();
             let mut new_alias_targets: HashSet<PathBuf> = HashSet::new();
+            let mut recovery_entered_links: HashMap<PathBuf, PathBuf> = HashMap::new();
             while let Some(target) = targets.pop_front() {
                 let Some(walked_root) = walk.entered_path.get(&target).cloned() else {
                     continue;
@@ -1187,12 +1188,50 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                             let already_entered = visited_physical.contains(&child_phys)
                                 || (is_symlink && walk.entered_path.contains_key(&child_phys));
                             if already_entered {
-                                // A non-self-contained symlink pointing at an
-                                // already-visited directory can still expose an
-                                // alternate spelling if the primary spelling is
-                                // ignored. Skip self-links back to an ancestor.
-                                if is_symlink && !physical_dir.starts_with(&child_phys) {
-                                    walk.canonical.insert(path.clone(), child_phys.clone());
+                                // Hash any enclosing directory symlink entered
+                                // during recovery (or the primary walk) whose
+                                // descendant was just pruned here so retargeting
+                                // that enclosing link invalidates hashes.
+                                let mut ancestor = path.parent();
+                                while let Some(dir) = ancestor {
+                                    if let Some(link_parent_phys) =
+                                        recovery_entered_links.remove(dir)
+                                    {
+                                        let link_hashed = AbsoluteSystemPath::from_std_path(dir)
+                                            .ok()
+                                            .and_then(|abs| full_package_path.anchor(abs).ok())
+                                            .is_some_and(|rel| hashes.contains_key(&rel.to_unix()));
+                                        if !link_hashed && dropped_set.insert(dir.to_owned()) {
+                                            dropped_with_phys.push((
+                                                dir.to_owned(),
+                                                Some(link_parent_phys),
+                                                true,
+                                            ));
+                                        }
+                                    }
+                                    if walk.entered_links.remove(dir) {
+                                        insert_dir_link(
+                                            &mut hashes,
+                                            AbsoluteSystemPath::from_std_path(dir)?,
+                                        )?;
+                                    }
+                                    if dir == walk.walk_root {
+                                        break;
+                                    }
+                                    ancestor = dir.parent();
+                                }
+
+                                // A non-self-contained symlink (or ordinary
+                                // directory reached beneath a symlink) pointing
+                                // at an already-visited directory can still
+                                // expose an alternate spelling if the primary
+                                // spelling is ignored. Skip self-links back to
+                                // an ancestor.
+                                let is_alias_spelling = is_symlink
+                                    || path.strip_prefix(&walk.walk_root).ok().is_none_or(|rel| {
+                                        walk.canonical_walk_root.join(rel) != child_phys
+                                    });
+                                if is_alias_spelling && !physical_dir.starts_with(&child_phys) {
                                     if known_aliases.insert(path.clone()) {
                                         walk.pruned_aliases
                                             .entry(child_phys.clone())
@@ -1205,7 +1244,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                     // enqueue it now so files ignored at its
                                     // real path can still be recovered via this
                                     // newly registered alias.
-                                    if !visited_physical.contains(&child_phys) {
+                                    if is_symlink && !visited_physical.contains(&child_phys) {
                                         targets.push_back(child_phys);
                                     }
                                     // If this directory link was hidden at its
@@ -1213,16 +1252,18 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                     // hashed its symlink blob), recover and
                                     // hash a visible alias so retargeting the
                                     // link invalidates the package hashes.
-                                    let link_hashed = AbsoluteSystemPath::from_std_path(&path)
-                                        .ok()
-                                        .and_then(|abs| full_package_path.anchor(abs).ok())
-                                        .is_some_and(|rel| hashes.contains_key(&rel.to_unix()));
-                                    if !link_hashed && dropped_set.insert(path.clone()) {
-                                        dropped_with_phys.push((
-                                            path,
-                                            Some(physical_dir.clone()),
-                                            true,
-                                        ));
+                                    if is_symlink {
+                                        let link_hashed = AbsoluteSystemPath::from_std_path(&path)
+                                            .ok()
+                                            .and_then(|abs| full_package_path.anchor(abs).ok())
+                                            .is_some_and(|rel| hashes.contains_key(&rel.to_unix()));
+                                        if !link_hashed && dropped_set.insert(path.clone()) {
+                                            dropped_with_phys.push((
+                                                path,
+                                                Some(physical_dir.clone()),
+                                                true,
+                                            ));
+                                        }
                                     }
                                 }
                                 continue;
@@ -1261,6 +1302,10 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                 }
                             }
                             visited_physical.insert(child_phys.clone());
+                            if is_symlink {
+                                walk.canonical.insert(path.clone(), child_phys.clone());
+                                recovery_entered_links.insert(path.clone(), physical_dir.clone());
+                            }
                             subdirs.push((path, child_phys));
                         } else if meta.is_file() {
                             let Ok(abs) = AbsoluteSystemPath::from_std_path(&path) else {
@@ -3958,6 +4003,70 @@ mod tests {
             before,
             hashed(),
             "editing adata/file.txt must invalidate hashes via zalias/file.txt"
+        );
+    }
+
+    /// A directory symlink first entered during recovery (`outer/link ->
+    /// ../data/p`) whose child (`q`) was already scanned earlier must still
+    /// have its visible alias (`zalias/link`) hashed as a `dirlink` so
+    /// retargeting `outer/link -> ../data/r` invalidates package hashes.
+    #[cfg(unix)]
+    #[test]
+    fn test_recovery_entered_link_with_already_visited_child_retarget_invalidates_hashes() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let pq = package.join_components(&["data", "p", "q"]);
+        let rq = package.join_components(&["data", "r", "q"]);
+        let outer = package.join_component("outer");
+        pq.create_dir_all().unwrap();
+        rq.create_dir_all().unwrap();
+        outer.create_dir_all().unwrap();
+        pq.join_component("f.txt")
+            .create_with_contents("one")
+            .unwrap();
+        rq.join_component("f.txt")
+            .create_with_contents("two")
+            .unwrap();
+        // Give `data/p/q` and `data/r/q` duplicate aliases so both `q` targets
+        // are scanned during recovery before `outer`.
+        std::os::unix::fs::symlink("data/p/q", package.join_component("a0_pq1")).unwrap();
+        std::os::unix::fs::symlink("data/p/q", package.join_component("a1_pq2")).unwrap();
+        std::os::unix::fs::symlink("data/r/q", package.join_component("a2_rq1")).unwrap();
+        std::os::unix::fs::symlink("data/r/q", package.join_component("a3_rq2")).unwrap();
+        let link = outer.join_component("link");
+        std::os::unix::fs::symlink("../data/p", &link).unwrap();
+        std::os::unix::fs::symlink("outer", package.join_component("zalias")).unwrap();
+        package
+            .join_component(".gitignore")
+            .create_with_contents("/data/\n/outer/link/\n")
+            .unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git::<&str>(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &[],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        assert!(
+            before.contains_key(&RelativeUnixPathBuf::new("zalias/link").unwrap()),
+            "visible alias zalias/link of recovery-entered link must be hashed: {:?}",
+            before.keys().collect::<Vec<_>>()
+        );
+
+        std::fs::remove_file(link.as_std_path()).unwrap();
+        std::os::unix::fs::symlink("../data/r", &link).unwrap();
+        assert_ne!(
+            before,
+            hashed(),
+            "retargeting recovery-only link outer/link from ../data/p to ../data/r must change \
+             package hashes"
         );
     }
 
