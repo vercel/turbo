@@ -326,7 +326,12 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 tasks_set.extend(workspace_tasks);
             }
 
-            tasks_set.into_iter().map(Spanned::new).collect()
+            tasks_set
+                .into_iter()
+                .flat_map(|task| task.resolve_packages(package_graph))
+                .unique()
+                .map(Spanned::new)
+                .collect()
         } else {
             self.tasks.clone()
         };
@@ -569,13 +574,33 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 )));
             }
 
-            let task_definition = self.task_definition_cached(
+            let mut task_definition = self.task_definition_cached(
                 turbo_json_loader,
                 &task_id,
                 &task_id.as_non_workspace_task_name(),
                 &mut turbo_json_chain_cache,
                 &mut task_def_memo,
             )?;
+
+            // Expand authored references once. Traversal, lazy loading and
+            // downstream consumers all use the same concrete graph IDs.
+            resolve_task_references(package_graph, &mut task_definition.task_dependencies);
+            if let Some(with) = &mut task_definition.with {
+                resolve_task_references(package_graph, with);
+            }
+            if let Some(from) = task_definition
+                .inputs
+                .dependency_outputs
+                .as_mut()
+                .and_then(|inputs| inputs.from.as_mut())
+            {
+                *from = std::mem::take(from)
+                    .into_iter()
+                    .flat_map(|selector| TaskName::from(selector).resolve_packages(package_graph))
+                    .map(String::from)
+                    .unique()
+                    .collect();
+            }
 
             visited.insert(task_id.as_inner().clone());
 
@@ -755,6 +780,21 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         )
         .to_unix())
     }
+}
+
+fn resolve_task_references(graph: &PackageGraph, tasks: &mut Vec<Spanned<TaskName<'static>>>) {
+    if !tasks.iter().any(|task| task.is_package_task()) {
+        return;
+    }
+    *tasks = std::mem::take(tasks)
+        .into_iter()
+        .flat_map(|task| {
+            let (name, span) = task.split();
+            name.resolve_packages(graph)
+                .map(move |resolved| span.to(resolved))
+        })
+        .unique_by(|task| task.as_inner().clone())
+        .collect();
 }
 
 fn validate_dependency_outputs_inputs(

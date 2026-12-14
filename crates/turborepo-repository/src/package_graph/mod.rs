@@ -1176,6 +1176,38 @@ impl PackageGraph {
         self.package_view(package)?.toolchain()
     }
 
+    /// Both public spellings of one concrete graph node. The root namespace
+    /// is always addressed as `//`, never via a toolchain selector.
+    pub fn package_selectors<'a>(&'a self, package: &'a PackageName) -> Option<(&'a str, String)> {
+        let identity = package.as_str();
+        let owner = self.knowledge.scope(identity)?.toolchain();
+        let name = self.knowledge.manifest_name(identity);
+        Some((name, format!("{owner}:{name}")))
+    }
+
+    /// Resolve an exact user selector to concrete graph identities. A bare
+    /// name includes every toolchain; a qualified name always selects one.
+    pub fn resolve_package_selector(&self, selector: &str) -> Vec<PackageName> {
+        if selector == ROOT_PKG_NAME {
+            return vec![PackageName::Root];
+        }
+        let mut matches = Vec::new();
+        if let Some(ids) = self.knowledge.qualified_scopes.get(selector) {
+            matches.extend(ids.iter().cloned().map(PackageName::Other));
+        }
+        if self.knowledge.scope(selector).is_some() {
+            matches.push(PackageName::from(selector));
+        } else if let Some((owner, name)) = selector.split_once(':')
+            && let Some(scope) = self.knowledge.scope(name)
+            && scope.toolchain().as_str() == owner
+            && self.knowledge.manifest_name(name) == name
+        {
+            matches.push(PackageName::from(name));
+        }
+        matches.sort_unstable();
+        matches
+    }
+
     /// The owning, not-yet-loaded toolchain for a scope that this graph
     /// carries as inventory-only metadata.
     ///
@@ -4865,14 +4897,12 @@ checksum = "reg-b-1.0.0"
         );
     }
 
-    /// A crate and a JS package sharing a name is a hard error, like any
-    /// other duplicate package name.
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_cargo_js_name_collision_hard_errors() {
+    async fn cargo_and_javascript_keep_separate_dependency_graphs() {
         let (_tmp, root) = canonical_tempdir();
         write_cargo_workspace_fixture(&root);
 
-        let result = PackageGraph::builder(
+        let graph = PackageGraph::builder(
             &root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
@@ -4881,20 +4911,49 @@ checksum = "reg-b-1.0.0"
             let mut map = HashMap::new();
             map.insert(
                 root.join_components(&["js-app", "package.json"]),
-                PackageJson::from_value(json!({ "name": "app" })).unwrap(),
+                PackageJson::from_value(json!({ "name": "app", "dependencies": {"lib-a": "*"} }))
+                    .unwrap(),
+            );
+            map.insert(
+                root.join_components(&["js-lib", "package.json"]),
+                PackageJson::from_value(json!({ "name": "lib-a", "version": "1.0.0" })).unwrap(),
             );
             map
         }))
         .with_lockfile(Some(Box::new(MockLockfile {})))
         .with_cargo()
         .build()
-        .await;
-
-        let err = result.expect_err("cross-toolchain name collision must error");
-        assert!(
-            err.to_string().contains("app"),
-            "error should name the colliding package: {err}"
+        .await
+        .unwrap();
+        let app = PackageName::from("rust:app");
+        let context = graph.package_task_context(&app).unwrap();
+        assert_eq!(
+            context.native_tasks().get("build").unwrap().display(),
+            Some("cargo build --package=app --locked")
         );
+        assert_eq!(
+            graph
+                .filtering_relationships()
+                .transitive_dependencies(&PackageName::from("javascript:app"))
+                .unwrap(),
+            [PackageName::from("javascript:lib-a")]
+        );
+        assert_eq!(
+            graph
+                .filtering_relationships()
+                .transitive_dependencies(&app)
+                .unwrap(),
+            [PackageName::from("lib-b"), PackageName::from("rust:lib-a")]
+        );
+        assert!(graph.package_resolution_states().contains_key("rust:app"));
+        let plan = graph
+            .prune_plan(
+                &crate::prune_knowledge::CARGO_PRUNE_DOMAIN,
+                &["rust:app".into()],
+            )
+            .unwrap()
+            .unwrap();
+        assert!(plan.extra_packages.contains(&"rust:lib-a".to_owned()));
     }
 
     #[tokio::test]

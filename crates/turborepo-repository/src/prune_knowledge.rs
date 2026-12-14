@@ -1,7 +1,12 @@
 //! Immutable, generation-owned knowledge used to plan and finalize native
 //! prune output.
 
-use std::{borrow::Cow, collections::BTreeMap, fmt::Debug, sync::Arc};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    fmt::Debug,
+    sync::Arc,
+};
 
 use turbopath::AbsoluteSystemPath;
 
@@ -61,6 +66,55 @@ pub trait PruneDomain: Debug + Send + Sync {
     fn finalize(&self, pruned_root: &AbsoluteSystemPath) -> Vec<String> {
         let _ = pruned_root;
         Vec::new()
+    }
+}
+
+/// Prune implementations consume native lockfile names, but callers select and
+/// copy packages using graph identities.
+#[derive(Debug)]
+struct QualifiedDomain {
+    inner: Arc<dyn PruneDomain>,
+    identities: HashMap<String, String>,
+    native_names: HashMap<String, String>,
+}
+
+pub(crate) fn qualified_domain(
+    inner: Arc<dyn PruneDomain>,
+    identities: &HashMap<String, String>,
+) -> Arc<dyn PruneDomain> {
+    Arc::new(QualifiedDomain {
+        inner,
+        identities: identities.clone(),
+        native_names: identities
+            .iter()
+            .map(|(name, id)| (id.clone(), name.clone()))
+            .collect(),
+    })
+}
+
+impl PruneDomain for QualifiedDomain {
+    fn id(&self) -> &PruneDomainId {
+        self.inner.id()
+    }
+
+    fn plan(&self, kept_packages: &[String]) -> Result<Option<PrunePlan>, Error> {
+        let native = kept_packages
+            .iter()
+            .map(|id| self.native_names.get(id).unwrap_or(id).clone())
+            .collect::<Vec<_>>();
+        let mut plan = self.inner.plan(&native)?;
+        if let Some(plan) = &mut plan {
+            for name in &mut plan.extra_packages {
+                if let Some(id) = self.identities.get(name) {
+                    name.clone_from(id);
+                }
+            }
+        }
+        Ok(plan)
+    }
+
+    fn finalize(&self, pruned_root: &AbsoluteSystemPath) -> Vec<String> {
+        self.inner.finalize(pruned_root)
     }
 }
 

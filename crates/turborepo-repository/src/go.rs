@@ -5501,7 +5501,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn contribution_reports_cross_language_identity_collisions_with_both_manifests() {
+    async fn go_module_and_javascript_package_can_share_a_name() {
         let tempdir = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
         write_observation_file(&root, GO_WORK, "go 1.22\n");
@@ -5531,7 +5531,7 @@ mod tests {
             PackageJson::from_value(serde_json::json!({ "name": "js-pkg" })).unwrap(),
         )]);
 
-        let error = PackageGraph::builder(&root, PackageJson::default())
+        let graph = PackageGraph::builder(&root, PackageJson::default())
             .with_package_discovery(move || {
                 let response = response.clone();
                 async move { Ok(response) }
@@ -5546,20 +5546,21 @@ mod tests {
             .with_contributor(std::sync::Arc::new(contributor))
             .build()
             .await
-            .expect_err("one identity cannot name both a Go module and a JavaScript package");
-        let message = error.to_string().replace('\\', "/");
-        assert!(
-            message.contains("Failed to add workspace \"js-pkg\""),
-            "{message}"
+            .unwrap();
+        assert_eq!(
+            graph.package_toolchain(&PackageName::from("javascript:js-pkg")),
+            Some(&ToolchainId::JAVASCRIPT)
         );
-        assert!(message.contains("apps/api/go.mod"), "{message}");
-        assert!(
-            message.contains("packages/js-pkg/package.json"),
-            "{message}"
+        assert_eq!(
+            graph.package_toolchain(&PackageName::from("go:js-pkg")),
+            Some(&ToolchainId::GO)
         );
-        assert!(
-            message.contains("Rename one package or module"),
-            "{message}"
+        assert_eq!(
+            graph
+                .filtering_relationships()
+                .transitive_dependencies(&PackageName::from(GO_WORKSPACE_NAME))
+                .unwrap(),
+            [PackageName::from("go:js-pkg")]
         );
     }
 

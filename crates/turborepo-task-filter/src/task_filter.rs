@@ -401,8 +401,7 @@ fn find_matching_packages(
     if !selector.name_pattern.is_empty()
         && let Ok(matcher) = turborepo_scope::simple_glob::SimpleGlob::new(&selector.name_pattern)
     {
-        use turborepo_scope::simple_glob::Match;
-        packages.retain(|name| matcher.is_match(name.as_ref()));
+        packages.retain(matcher.package_matcher(pkg_dep_graph));
     }
 
     packages
@@ -1086,6 +1085,76 @@ mod tests {
                 true
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn task_filters_match_bare_and_toolchain_qualified_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        root.join_component("Cargo.toml")
+            .create_with_contents(
+                r#"[workspace]
+members = ["crates/*"]
+[workspace.metadata]
+name = "acme""#,
+            )
+            .unwrap();
+        for name in ["app", "lib"] {
+            let manifest = root.join_components(&["crates", name, "Cargo.toml"]);
+            manifest.ensure_dir().unwrap();
+            manifest
+                .create_with_contents(&format!(
+                    r#"[package]
+name = "{name}"
+version = "0.1.0""#
+                ))
+                .unwrap();
+        }
+        let graph = PackageGraph::builder(root, PackageJson::default())
+            .with_package_discovery(MockDiscovery)
+            .with_package_jsons(Some(HashMap::from([(
+                root.join_components(&["js", "package.json"]),
+                PackageJson {
+                    name: Some(turborepo_errors::Spanned::new("app".to_string())),
+                    ..Default::default()
+                },
+            )])))
+            .with_cargo()
+            .build_lazy()
+            .await
+            .unwrap();
+        let tasks = ["javascript:app", "rust:app", "lib"]
+            .map(|pkg| (TaskId::new(pkg, "build"), command_def()));
+        for (pattern, expected) in [
+            ("app", &["javascript:app", "rust:app"][..]),
+            ("ap*", &["javascript:app", "rust:app"]),
+            ("javascript:app", &["javascript:app"]),
+            ("javascript:*", &["javascript:app"]),
+            ("rust:app", &["rust:app"]),
+            ("rust:lib", &["lib"]),
+            ("rust:*", &["rust:app", "lib"]),
+            ("app{crates/*}", &["rust:app"]),
+            ("rust:*{js}", &[]),
+        ] {
+            let filtered = super::filter_engine_to_tasks(
+                make_engine(&tasks, &[]),
+                &[pattern.parse().unwrap()],
+                None,
+                graph.graph(),
+                &fixed_changed_files(&[]),
+                root,
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                filtered
+                    .task_ids()
+                    .map(|task| task.package())
+                    .collect::<HashSet<_>>(),
+                expected.iter().copied().collect(),
+                "{pattern}"
+            );
+        }
     }
 
     #[tokio::test]
