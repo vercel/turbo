@@ -409,17 +409,7 @@ fn test_prune_vlt() {
     );
 }
 
-fn prune_vlt_with_shared_names(target: &str) -> tempfile::TempDir {
-    let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path();
-    setup_vlt_prune(dir);
-    // The root links devtool by range, while app uses workspace:*. The
-    // omitted Rust lib must not cause the retained JS lib to be stripped.
-    let manifest = dir.join("package.json");
-    let mut root: serde_json::Value =
-        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
-    root["devDependencies"] = serde_json::json!({"devtool": "^1.0.0", "lib": "workspace:*"});
-    fs::write(manifest, root.to_string()).unwrap();
+fn add_rust_members(dir: &Path, names: &[&str]) {
     fs::write(
         dir.join("Cargo.toml"),
         r#"[workspace]
@@ -431,7 +421,7 @@ name = "rust-workspace"
     )
     .unwrap();
     let mut lock = String::from("version = 4\n");
-    for name in ["lib", "devtool"] {
+    for name in names {
         let member = dir.join("crates").join(name);
         fs::create_dir_all(member.join("src")).unwrap();
         fs::write(member.join("src/lib.rs"), "").unwrap();
@@ -440,6 +430,98 @@ name = "rust-workspace"
         lock.push_str(&format!("[[package]]\n{package}"));
     }
     fs::write(dir.join("Cargo.lock"), lock).unwrap();
+}
+
+#[test]
+fn shared_names_keep_only_required_javascript_peers() {
+    for production in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        setup_task_aware_prune(dir, None);
+        add_rust_members(dir, &["peer", "optional-peer"]);
+        fs::write(
+            dir.join("turbo.json"),
+            r#"{"futureFlags":{"experimentalCargoWorkspaces":true},"tasks":{}}"#,
+        )
+        .unwrap();
+        let mut args = vec!["prune", "tool"];
+        if production {
+            args.push("--production");
+        }
+        let output = run_turbo(dir, &args);
+        assert!(output.status.success(), "{}", combined_output(&output));
+        let out = dir.join("out");
+        assert!(out.join("packages/peer/package.json").is_file());
+        assert!(!out.join("packages/optional-peer").exists());
+        assert!(!out.join("crates").exists());
+    }
+}
+
+#[test]
+fn shared_names_inherit_the_declaring_toolchains_config() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup_task_aware_prune(dir, Some(true));
+    add_rust_members(dir, &["config"]);
+    fs::remove_file(dir.join("packages/unrelated/turbo.json")).unwrap();
+    fs::write(
+        dir.join("turbo.json"),
+        serde_json::json!({
+            "futureFlags": {"experimentalCargoWorkspaces": true, "affectedUsingTaskInputs": true},
+            "tasks": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/config/turbo.json"),
+        r#"{"extends":["//"],"tasks":{"build":{"env":["INHERITED"]}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("packages/web/turbo.json"),
+        r#"{"extends":["//","config"]}"#,
+    )
+    .unwrap();
+    let output = run_turbo(dir, &["run", "web#build", "--dry=json"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        summary["tasks"][0]["resolvedTaskDefinition"]["env"],
+        serde_json::json!(["INHERITED"])
+    );
+    // The qualified spelling must still work after pruning removes the Rust
+    // namesake and the config package returns to its unqualified graph ID.
+    fs::write(
+        dir.join("packages/web/turbo.json"),
+        r#"{"extends":["//","javascript:config"]}"#,
+    )
+    .unwrap();
+    let output = run_turbo(dir, &["prune", "web"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    assert!(dir.join("out/packages/config/turbo.json").is_file());
+    assert!(!dir.join("out/crates/config").exists());
+    let output = run_turbo(&dir.join("out"), &["run", "web#build", "--dry=json"]);
+    assert!(output.status.success(), "{}", combined_output(&output));
+    let pruned: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        pruned["tasks"][0]["resolvedTaskDefinition"]["env"],
+        serde_json::json!(["INHERITED"])
+    );
+}
+
+fn prune_vlt_with_shared_names(target: &str) -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    setup_vlt_prune(dir);
+    // The root links devtool by range, while app uses workspace:*. The
+    // omitted Rust lib must not cause the retained JS lib to be stripped.
+    let manifest = dir.join("package.json");
+    let mut root: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    root["devDependencies"] = serde_json::json!({"devtool": "^1.0.0", "lib": "workspace:*"});
+    fs::write(manifest, root.to_string()).unwrap();
+    add_rust_members(dir, &["lib", "devtool"]);
     fs::write(
         dir.join("turbo.json"),
         serde_json::json!({

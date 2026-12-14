@@ -15,7 +15,7 @@ use turborepo_turbo_json::{
 use turborepo_types::{TaskArgs, TaskCommandOverride, TaskDefinition};
 use wax::Program;
 
-use super::EngineBuilder;
+use super::{EngineBuilder, inheritance::resolve_extends};
 use crate::{
     BuilderError, CyclicExtends, MissingPackageTaskError, MissingRootTaskInTurboJsonError,
     MissingTurboJsonExtends, TaskDefinitionFromProcessed, TaskDefinitionResult, TurboJsonLoader,
@@ -148,8 +148,8 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         let result = Self::has_task_definition_in_run_inner(
             loader,
             workspace,
-            task_name,
-            task_id,
+            None,
+            !task_name.is_package_task() || workspace.as_str() == task_id.package(),
             &TaskKeys::new(task_id, None),
             &mut HashSet::new(),
         )?;
@@ -168,8 +168,8 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         let result = Self::has_task_definition_in_run_inner(
             loader,
             workspace,
-            task_name,
-            task_id,
+            Some(package_graph),
+            !task_name.is_package_task() || workspace == &package,
             &TaskKeys::new(task_id, selectors.as_ref()),
             &mut HashSet::new(),
         )?;
@@ -185,8 +185,8 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
     fn has_task_definition_in_run_inner(
         loader: &L,
         workspace: &PackageName,
-        task_name: &TaskName<'static>,
-        task_id: &TaskId,
+        graph: Option<&PackageGraph>,
+        check_base_task: bool,
         keys: &TaskKeys,
         visited: &mut HashSet<PackageName>,
     ) -> Result<TaskDefinitionResult, BuilderError> {
@@ -212,16 +212,16 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             return Self::has_task_definition_in_run_inner(
                 loader,
                 &PackageName::Root,
-                task_name,
-                task_id,
+                graph,
+                check_base_task,
                 keys,
                 visited,
             );
         };
 
-        let check_base_task = !task_name.is_package_task()
-            || matches!(workspace, PackageName::Root)
-            || workspace.as_str() == task_id.package();
+        // A package-qualified request can inherit an unscoped task from
+        // every config in its own chain, but not from unrelated repo probes.
+        let check_base_task = check_base_task || matches!(workspace, PackageName::Root);
         if let Some((definition, _)) = keys.matches(turbo_json, check_base_task).next_back() {
             return Ok(if is_exclusion(definition) {
                 TaskDefinitionResult::excluded()
@@ -233,12 +233,12 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         // Check the extends chain for the task definition
         // Track if any package in the chain excluded this task
         for extend in turbo_json.extends.as_inner().iter() {
-            let extend_package = PackageName::from(extend.as_str());
+            let extend_package = resolve_extends(graph, workspace, extend)?;
             let result = Self::has_task_definition_in_run_inner(
                 loader,
                 &extend_package,
-                task_name,
-                task_id,
+                graph,
+                check_base_task,
                 keys,
                 visited,
             )?;
@@ -259,8 +259,8 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             return Self::has_task_definition_in_run_inner(
                 loader,
                 &PackageName::Root,
-                task_name,
-                task_id,
+                graph,
+                check_base_task,
                 keys,
                 visited,
             );
@@ -785,7 +785,8 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                 // Add the new turbo.json we are extending from
                 let (extends, span) = turbo_json.extends.clone().split();
                 for extend_package in extends {
-                    let extend_package_name = PackageName::from(extend_package);
+                    let extend_package_name =
+                        resolve_extends(Some(self.package_graph), package_name, &extend_package)?;
                     read_stack.push((
                         ReadReq::Request(span.clone().to(extend_package_name)),
                         path.clone(),

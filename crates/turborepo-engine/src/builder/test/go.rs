@@ -173,24 +173,62 @@ fn go_build_definition_is_invariant_across_task_entrypoints() {
     }
 }
 
-#[test]
-fn package_definitions_layer_by_selector_not_internal_id() {
-    let tmp = TempDir::new().unwrap();
-    let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+fn shared_api_graph(root: &AbsoluteSystemPathBuf) -> PackageGraph {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let graph = runtime
+    runtime
         .block_on(
-            PackageGraph::builder(&root, PackageJson::default())
+            PackageGraph::builder(root, PackageJson::default())
                 .with_package_discovery(super::MockDiscovery)
                 .with_lockfile(Some(Box::new(super::MockLockfile)))
                 .with_package_jsons(Some(package_jsons! { root, "api" => [] }))
                 .with_contributor(Arc::new(GoObservation { root: root.clone() }))
                 .build(),
         )
+        .unwrap()
+}
+
+#[test]
+fn shared_output_selector_matches_only_reachable_producers() {
+    let tmp = TempDir::new().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+    let graph = shared_api_graph(&root);
+    let loader = TestTurboJsonLoader::new(HashMap::from([(
+        PackageName::Root,
+        turbo_json(json!({"tasks": {
+            "api#generate": {"outputs": ["generated/**"]},
+            "lib#check": {
+                "dependsOn": ["javascript:api#generate"],
+                "inputs": [{"mode": "dependencyOutputs", "from": ["api#generate"]}]
+            }
+        }})),
+    )]));
+    let engine = EngineBuilder::new(&root, &graph, &loader, false)
+        .with_workspaces(vec![PackageName::from("lib")])
+        .with_tasks([Spanned::new(TaskName::from("check"))])
+        .build()
         .unwrap();
+    let task = TaskId::new("lib", "check");
+    let inputs = engine
+        .task_definition(&task)
+        .unwrap()
+        .inputs
+        .dependency_outputs
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        engine.dependency_output_producers(&task, inputs.from.as_deref()),
+        [TaskId::new("javascript:api", "generate")]
+    );
+}
+
+#[test]
+fn package_definitions_layer_by_selector_not_internal_id() {
+    let tmp = TempDir::new().unwrap();
+    let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+    let graph = shared_api_graph(&root);
     let loader = TestTurboJsonLoader::new(HashMap::from([(
         PackageName::Root,
         turbo_json(json!({

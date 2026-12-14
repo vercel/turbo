@@ -296,8 +296,9 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             let mut tasks_set = HashSet::new();
 
             // Collect tasks from root and its extends chain
-            let root_tasks =
-                TaskInheritanceResolver::new(turbo_json_loader).resolve(&PackageName::Root)?;
+            let root_tasks = TaskInheritanceResolver::new(turbo_json_loader)
+                .with_graph(package_graph)
+                .resolve(&PackageName::Root)?;
             tasks_set.extend(root_tasks);
 
             // Collect tasks from each workspace and its extends chain.
@@ -321,6 +322,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                         HashSet::new()
                     };
                 let workspace_tasks = TaskInheritanceResolver::new(turbo_json_loader)
+                    .with_graph(package_graph)
                     .with_implicit_tasks(implicit_tasks)
                     .resolve(workspace)?;
                 tasks_set.extend(workspace_tasks);
@@ -588,19 +590,6 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             if let Some(with) = &mut task_definition.with {
                 resolve_task_references(package_graph, with);
             }
-            if let Some(from) = task_definition
-                .inputs
-                .dependency_outputs
-                .as_mut()
-                .and_then(|inputs| inputs.from.as_mut())
-            {
-                *from = std::mem::take(from)
-                    .into_iter()
-                    .flat_map(|selector| TaskName::from(selector).resolve_packages(package_graph))
-                    .map(String::from)
-                    .unique()
-                    .collect();
-            }
 
             visited.insert(task_id.as_inner().clone());
 
@@ -729,7 +718,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         // execution. See #2559.
         graph::validate_graph(engine.task_graph_mut())?;
 
-        let engine = engine.seal();
+        let mut engine = engine.seal();
         let owners: HashSet<ToolchainId> =
             unloaded.iter().map(|(_, owner)| owner.clone()).collect();
         // Task edges into inventory-only scopes are intentionally absent until
@@ -737,7 +726,7 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         // once the graph is complete; the run builder rebuilds after satisfying
         // these demands.
         if owners.is_empty() {
-            validate_dependency_outputs_inputs(&engine)?;
+            resolve_dependency_outputs_inputs(&mut engine, package_graph)?;
         }
         Ok(BuiltWithDemands {
             engine,
@@ -797,9 +786,11 @@ fn resolve_task_references(graph: &PackageGraph, tasks: &mut Vec<Spanned<TaskNam
         .collect();
 }
 
-fn validate_dependency_outputs_inputs(
-    engine: &Engine<Built, TaskDefinition>,
+fn resolve_dependency_outputs_inputs(
+    engine: &mut Engine<Built, TaskDefinition>,
+    graph: &PackageGraph,
 ) -> Result<(), BuilderError> {
+    let mut updates = Vec::new();
     for task_id in engine.task_ids() {
         let Some(task_definition) = engine.task_definition(task_id) else {
             continue;
@@ -810,9 +801,21 @@ fn validate_dependency_outputs_inputs(
 
         let selected = if let Some(from) = dependency_outputs.from.as_ref() {
             let mut selected = Vec::new();
+            let mut resolved = Vec::new();
             for selector in from {
-                let matches = engine.dependency_output_producers_for_selector(task_id, selector);
-                if matches.is_empty()
+                // One authored selector needs one match across all toolchains,
+                // not a dependency on every package sharing the name.
+                let before = selected.len();
+                for candidate in TaskName::from(selector.as_str()).resolve_packages(graph) {
+                    let candidate = candidate.to_string();
+                    let matches =
+                        engine.dependency_output_producers_for_selector(task_id, &candidate);
+                    if !matches.is_empty() || !selector.contains('#') {
+                        resolved.push(candidate);
+                    }
+                    selected.extend(matches);
+                }
+                if selected.len() == before
                     && !selector_allows_empty_match(engine, task_id, task_definition, selector)
                 {
                     return Err(structured_input_error(format!(
@@ -821,7 +824,9 @@ fn validate_dependency_outputs_inputs(
                          dependsOn or remove it from dependencyOutputs.from."
                     )));
                 }
-                selected.extend(matches);
+            }
+            if &resolved != from {
+                updates.push((task_id.clone(), resolved));
             }
             selected.sort();
             selected.dedup();
@@ -860,6 +865,15 @@ fn validate_dependency_outputs_inputs(
         }
     }
 
+    // Runtime hashing reads concrete selectors from the finished definitions.
+    for (task_id, resolved) in updates {
+        if let Some(inputs) = engine
+            .task_definition_mut(&task_id)
+            .and_then(|def| def.inputs.dependency_outputs.as_mut())
+        {
+            inputs.from = Some(resolved);
+        }
+    }
     Ok(())
 }
 
