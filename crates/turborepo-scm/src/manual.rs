@@ -1000,8 +1000,8 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
         if !walk.pruned_aliases.is_empty() {
             let mut remaining_probes = MAX_ALIAS_RECOVERY_PROBES;
             let mut dropped_set: HashSet<PathBuf> = dropped.iter().cloned().collect();
-            let mut dropped_with_phys: Vec<(PathBuf, Option<PathBuf>)> =
-                dropped.into_iter().map(|p| (p, None)).collect();
+            let mut dropped_with_phys: Vec<(PathBuf, Option<PathBuf>, bool)> =
+                dropped.into_iter().map(|p| (p, None, false)).collect();
 
             // Scan each physical directory that has pruned aliases at most once
             // to discover files hidden by `.gitignore` only at their real path
@@ -1080,7 +1080,9 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                             } else {
                                 physical_dir.join(&file_name)
                             };
-                            if visited_physical.contains(&child_phys) {
+                            let already_entered = visited_physical.contains(&child_phys)
+                                || (is_symlink && walk.entered_path.contains_key(&child_phys));
+                            if already_entered {
                                 // A non-self-contained symlink pointing at an
                                 // already-visited directory can still expose an
                                 // alternate spelling if the primary spelling is
@@ -1091,7 +1093,23 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                         walk.pruned_aliases
                                             .entry(child_phys)
                                             .or_default()
-                                            .push(path);
+                                            .push(path.clone());
+                                    }
+                                    // If this directory link was hidden at its
+                                    // walked path (so the primary walk never
+                                    // hashed its symlink blob), recover and
+                                    // hash a visible alias so retargeting the
+                                    // link invalidates the package hashes.
+                                    let link_hashed = AbsoluteSystemPath::from_std_path(&path)
+                                        .ok()
+                                        .and_then(|abs| full_package_path.anchor(abs).ok())
+                                        .is_some_and(|rel| hashes.contains_key(&rel.to_unix()));
+                                    if !link_hashed && dropped_set.insert(path.clone()) {
+                                        dropped_with_phys.push((
+                                            path,
+                                            Some(physical_dir.clone()),
+                                            true,
+                                        ));
                                     }
                                 }
                                 continue;
@@ -1136,7 +1154,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                 continue;
                             }
                             if dropped_set.insert(path.clone()) {
-                                dropped_with_phys.push((path, Some(physical_dir.clone())));
+                                dropped_with_phys.push((path, Some(physical_dir.clone()), false));
                             }
                         }
                     }
@@ -1146,7 +1164,7 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                 }
             }
 
-            for (path, physical_parent) in dropped_with_phys {
+            for (path, physical_parent, is_dir) in dropped_with_phys {
                 let mut err: Option<Error> = None;
                 let exhausted = walk.for_each_alias(
                     &path,
@@ -1164,12 +1182,12 @@ pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
                                 return ControlFlow::Break(());
                             }
                         }
-                        if ignore_checker.is_ignored(abs.as_std_path(), false) {
+                        if ignore_checker.is_ignored(abs.as_std_path(), is_dir) {
                             return ControlFlow::Continue(());
                         }
                         match insert_discovered(&mut hashes, abs) {
                             Ok(true) => {
-                                if attrs.is_some() {
+                                if !is_dir && attrs.is_some() {
                                     hashed_files.push(aliased);
                                 }
                                 ControlFlow::Break(())
@@ -3257,6 +3275,64 @@ mod tests {
                 "PermissionDenied on a visible recovered subdirectory must propagate as an error"
             );
         }
+    }
+
+    /// A directory symlink hidden by `.gitignore` at its walked path
+    /// (`/adata/hiddenlink/`) while visible under a pruned alias
+    /// (`zalias/hiddenlink`) must have its visible symlink blob hashed so
+    /// retargeting the link invalidates the package hashes.
+    #[cfg(unix)]
+    #[test]
+    fn test_hidden_directory_link_retarget_invalidates_hashes_through_pruned_alias() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let bdata = package.join_components(&["adata", "bdata"]);
+        let cdata = package.join_components(&["adata", "cdata"]);
+        bdata.create_dir_all().unwrap();
+        cdata.create_dir_all().unwrap();
+        bdata
+            .join_component("file.txt")
+            .create_with_contents("one")
+            .unwrap();
+        cdata
+            .join_component("file.txt")
+            .create_with_contents("two")
+            .unwrap();
+        let hiddenlink = package.join_components(&["adata", "hiddenlink"]);
+        std::os::unix::fs::symlink("bdata", &hiddenlink).unwrap();
+        std::os::unix::fs::symlink("adata", package.join_component("zalias")).unwrap();
+        package
+            .join_component(".gitignore")
+            .create_with_contents("/adata/hiddenlink/\n")
+            .unwrap();
+
+        let hashed = || {
+            get_package_file_hashes_without_git::<&str>(
+                &turbo_root,
+                &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+                &[],
+                true,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+
+        let before = hashed();
+        assert!(
+            before.contains_key(&RelativeUnixPathBuf::new("zalias/hiddenlink").unwrap()),
+            "visible alias of hidden directory link must be hashed: {:?}",
+            before.keys().collect::<Vec<_>>()
+        );
+
+        std::fs::remove_file(hiddenlink.as_std_path()).unwrap();
+        std::os::unix::fs::symlink("cdata", &hiddenlink).unwrap();
+
+        assert_ne!(
+            before,
+            hashed(),
+            "retargeting hiddenlink from bdata to cdata must change package hashes"
+        );
     }
 
     /// A nested pruned alias target (`zbuild -> mdata/build`) must still be
