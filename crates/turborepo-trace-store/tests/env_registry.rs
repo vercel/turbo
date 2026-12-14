@@ -219,6 +219,50 @@ fn a_chain_of_assignments_shared_by_many_files_resolves_once() {
     assert!(elapsed[1] < Duration::from_secs(10), "{elapsed:?}");
 }
 
+/// Assignments of the chain's variables to each other, closing the cycle: no
+/// variable has a complete value, so the step budget is what stops evaluation.
+fn cycle_files() -> String {
+    let mut s = String::new();
+    for i in 1..8 {
+        s.push_str(&format!(
+            "process.env.CHAIN_A{i} = process.env.CHAIN_A{};\n",
+            i + 1
+        ));
+    }
+    s.push_str("process.env.CHAIN_A8 = process.env.CHAIN_A1;\n");
+    s
+}
+
+#[test]
+fn an_exhausted_step_budget_keeps_the_files_that_assign_the_variable() {
+    let t = tempfile::tempdir().unwrap();
+    let r = std::fs::canonicalize(t.path()).unwrap();
+    write(&r, ".gitignore", ".turbotrace\n");
+    write(&r, "package.json", r#"{"name":"root","version":"1.0.0"}"#);
+    write(&r, "fixtures/prices.json", "{}\n");
+    write(&r, "test/reader.ts", CHAIN_READER);
+    for i in 0..6 {
+        write(&r, &format!("test/setup{i}.ts"), &cycle_files());
+    }
+    // Last of the variable's assignment files, so a budget spent inside the first
+    // one is what leaves it out of the reader's inputs.
+    write(
+        &r,
+        "test/zz-direct.ts",
+        "process.env.CHAIN_A1 = require('node:path').join(__dirname, '../fixtures/prices.json');\n",
+    );
+    let g = graph(&r);
+    let (patch, stats) = g.env_patch(&[]);
+    assert_eq!((stats.uses, stats.resolved), (1, 0), "{stats:?}");
+    let p = Patched::new(&g, patch);
+    let assignments = (0..6)
+        .map(|i| format!("test/setup{i}.ts"))
+        .chain(["test/zz-direct.ts".to_owned()]);
+    for f in assignments {
+        assert!(depends_on(&p, "test/reader.ts", &f), "{f} is an input");
+    }
+}
+
 #[test]
 fn declared_values_and_known_variables() {
     let t = repo();

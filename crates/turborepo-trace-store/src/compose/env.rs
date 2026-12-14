@@ -810,13 +810,20 @@ impl<'g> Eval<'g> {
             };
         };
         self.visiting.push(name.to_owned());
+        // The budget bounds evaluation, not the record of the files that assign the
+        // variable: a site past it still gives the use a config input, and only the
+        // value stays unknown.
+        let mut spent = false;
         for s in sites.iter() {
-            if let Err(e) = self.step() {
-                failed.get_or_insert(e);
-                break;
-            }
             if !self.sites.contains(&s.node) {
                 self.sites.push(s.node);
+            }
+            if !spent && let Err(e) = self.step() {
+                failed.get_or_insert(e);
+                spent = true;
+            }
+            if spent {
+                continue;
             }
             let cx = Cx {
                 node: s.node,
