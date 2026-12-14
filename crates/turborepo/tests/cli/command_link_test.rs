@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::{combined_output, mock_turbo_config, turbo_command};
+use crate::common::{combined_output, mock_turbo_config, turbo_command};
 
 fn run_turbo_with_config(args: &[&str]) -> std::process::Output {
     let tempdir = tempfile::tempdir().unwrap();

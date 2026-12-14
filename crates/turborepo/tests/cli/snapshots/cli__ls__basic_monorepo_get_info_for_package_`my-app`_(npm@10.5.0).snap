@@ -1,5 +1,5 @@
 ---
-source: crates/turborepo/tests/ls.rs
+source: crates/turborepo/tests/cli/ls.rs
 expression: query_output
 ---
 {

@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{fs, net::TcpListener, path::Path};
 
-use common::{mock_turbo_config, turbo_command};
+use crate::common::{mock_turbo_config, turbo_command};
 
 fn run_logout(config_dir: &Path) -> std::process::Output {
     let tempdir = tempfile::tempdir().unwrap();

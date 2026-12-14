@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::{run_turbo, setup};
+use crate::common::{run_turbo, setup};
 
 #[test]
 fn test_bin_shows_turbo_path() {

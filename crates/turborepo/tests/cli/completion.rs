@@ -1,7 +1,5 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 #[test]
 fn completion_requests_work_outside_a_repository() {
     let dir = tempfile::tempdir().unwrap();
@@ -12,11 +10,11 @@ fn completion_requests_work_outside_a_repository() {
             ("turbo run --dry", "--dry-run"),
             ("turbo --cwd \"folder with spaces\" da", "daemon"),
         ] {
-            let output = common::run_turbo(
+            let output = crate::common::run_turbo(
                 dir.path(),
                 &["__complete_word__", "--shell", shell, "--line", line],
             );
-            let combined = common::combined_output(&output);
+            let combined = crate::common::combined_output(&output);
             assert!(output.status.success(), "{shell}: {line}: {combined}");
             assert!(
                 String::from_utf8_lossy(&output.stdout).contains(candidate),
@@ -32,13 +30,13 @@ fn completion_requests_accept_the_shim_prefix() {
     let dir = tempfile::tempdir().unwrap();
     for shell in ["bash", "zsh", "fish", "powershell", "nu", "elvish"] {
         let request = ["__complete_word__", "--shell", shell, "--line", "turbo da"];
-        let direct = common::run_turbo(dir.path(), &request);
+        let direct = crate::common::run_turbo(dir.path(), &request);
         let forwarded: Vec<_> = std::iter::once("--skip-infer").chain(request).collect();
-        let forwarded = common::run_turbo(dir.path(), &forwarded);
+        let forwarded = crate::common::run_turbo(dir.path(), &forwarded);
         assert!(
             forwarded.status.success(),
             "{shell}: {}",
-            common::combined_output(&forwarded)
+            crate::common::combined_output(&forwarded)
         );
         assert_eq!(forwarded.stdout, direct.stdout, "{shell}");
         assert!(forwarded.stderr.is_empty(), "{shell}");
@@ -62,8 +60,8 @@ fn elvish_word_requests_preserve_cursor_words() {
                 .chain(["__complete_word__", "--shell", "elvish", "--words"])
                 .chain(words.iter().copied())
                 .collect();
-            let output = common::run_turbo(dir.path(), &args);
-            let combined = common::combined_output(&output);
+            let output = crate::common::run_turbo(dir.path(), &args);
+            let combined = crate::common::combined_output(&output);
             assert!(output.status.success(), "{args:?}: {combined}");
             assert!(
                 String::from_utf8_lossy(&output.stdout)
@@ -93,12 +91,12 @@ fn completion_marker_in_task_arguments_does_not_become_a_request() {
                 "turbo da",
             ])
             .collect();
-        let output = common::run_turbo(dir.path(), &args);
+        let output = crate::common::run_turbo(dir.path(), &args);
         assert!(!output.status.success());
         assert!(
             output.stdout.is_empty(),
             "forwarded arguments produced completions: {}",
-            common::combined_output(&output)
+            crate::common::combined_output(&output)
         );
     }
 }
@@ -107,11 +105,11 @@ fn completion_marker_in_task_arguments_does_not_become_a_request() {
 #[test]
 fn generated_bash_script_completes_commands() {
     let dir = tempfile::tempdir().unwrap();
-    let output = common::run_turbo(dir.path(), &["completion", "bash"]);
+    let output = crate::common::run_turbo(dir.path(), &["completion", "bash"]);
     assert!(
         output.status.success(),
         "{}",
-        common::combined_output(&output)
+        crate::common::combined_output(&output)
     );
     let script = dir.path().join("completion.bash");
     std::fs::write(&script, output.stdout).unwrap();
@@ -144,6 +142,6 @@ _usage_complete_turbo || exit 1
     assert!(
         output.status.success(),
         "{}",
-        common::combined_output(&output)
+        crate::common::combined_output(&output)
     );
 }
