@@ -514,9 +514,44 @@ fn macro_populate() {
     std::fs::read_to_string(&dst).unwrap();
 }
 "#,
+        r#"
+#[test]
+fn converted_alias_escape() {
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("data.txt").display().to_string();
+    std::process::Command::new("cp").arg("fixtures/data.txt").arg(&dst).status().unwrap();
+    std::fs::read(dir.path().join("data.txt")).unwrap();
+}
+"#,
     ] {
         assert_eq!(refs(helper).len(), 1, "{helper}");
     }
+}
+
+#[test]
+fn use_imports_shadow_outer_constants_instead_of_resolving_unrelated_values() {
+    let src = r#"
+const FILE: &str = "unused.txt";
+mod common {
+    pub const FILE: &str = "fixtures/data.txt";
+}
+#[test]
+fn reads_imported() {
+    use common::FILE;
+    std::fs::read(FILE);
+}
+#[test]
+fn reads_outer() {
+    std::fs::read(FILE);
+}
+"#;
+    assert_eq!(
+        refs(src),
+        [
+            "fs_read crate_root <unknown> [] runtime !computed_specifier",
+            "fs_read crate_root unused.txt [] runtime",
+        ]
+    );
 }
 
 #[test]

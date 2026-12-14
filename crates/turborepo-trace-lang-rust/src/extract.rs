@@ -1133,6 +1133,20 @@ impl<'a> Rec<'a> {
                         leaf = true;
                     }
                 }
+                TokKind::Punct(b'*') => {
+                    if self.flags().is_some() {
+                        let owner = self.scopes.last().and_then(|s| s.owner_scope);
+                        for (name, previous) in self.consts.drain() {
+                            if let Some(owner) = owner {
+                                self.scopes[owner]
+                                    .shadowed
+                                    .entry(name)
+                                    .or_insert(Some(previous));
+                            }
+                        }
+                    }
+                    leaf = false;
+                }
                 TokKind::Punct(b'{') => marks.push(path.len()),
                 TokKind::Punct(b',') => {
                     if leaf {
@@ -1150,7 +1164,6 @@ impl<'a> Rec<'a> {
                     alias = None;
                     path.truncate(marks.pop().unwrap_or(0));
                 }
-                TokKind::Punct(b'*') => leaf = false,
                 _ => {}
             }
             j += 1;
@@ -1171,6 +1184,17 @@ impl<'a> Rec<'a> {
             return;
         };
         let local = alias.unwrap_or_else(|| name.clone());
+        if self.flags().is_some() {
+            self.temporary.remove(&local);
+            if let Some(previous) = self.consts.remove(&local)
+                && let Some(owner) = self.scopes.last().and_then(|s| s.owner_scope)
+            {
+                self.scopes[owner]
+                    .shadowed
+                    .entry(local.clone())
+                    .or_insert(Some(previous));
+            }
+        }
         let parent = path.len().checked_sub(2).map(|k| path[k].as_str());
         if matches!(parent, Some("fs" | "fs_err"))
             && api::lookup(APIS, Some("fs"), &name, CallStyle::Call).is_some()
@@ -1201,7 +1225,7 @@ impl<'a> Rec<'a> {
         };
         // The old binding is in scope in the initializer, but never after
         // the declaration, even if we cannot evaluate its replacement.
-        let value = self.initializer(i, at);
+        let (value, escapes_temp) = self.initializer(i, at);
         self.temporary.remove(&name);
         let previous = self.consts.remove(&name);
         if (previous.is_some() || value.is_some())
@@ -1212,7 +1236,12 @@ impl<'a> Rec<'a> {
                 .entry(name.clone())
                 .or_insert(previous);
         }
-        let Some((ev, span)) = value else { return };
+        let Some((ev, span)) = value else {
+            if escapes_temp {
+                self.temporary.clear();
+            }
+            return;
+        };
         if ev.anchor == Anchor::Temporary {
             if self.keyword(i, "let")
                 && at == i + 1
@@ -1221,8 +1250,16 @@ impl<'a> Rec<'a> {
                 && ev.val.as_str().is_some()
             {
                 self.temporary.insert(name);
+            } else if escapes_temp {
+                self.temporary.clear();
             }
             return;
+        }
+        if escapes_temp {
+            // A binding derived from a temporary path (such as `.display().to_string()`)
+            // could not be tracked as `Anchor::Temporary`; drop temporary provenance
+            // so later reads cannot miss fixture writes through the escaped alias.
+            self.temporary.clear();
         }
         if matches!(
             ev.anchor,
@@ -1247,7 +1284,7 @@ impl<'a> Rec<'a> {
         }
     }
 
-    fn initializer(&self, i: usize, at: usize) -> Option<(Ev, Span)> {
+    fn initializer(&self, i: usize, at: usize) -> (Option<(Ev, Span)>, bool) {
         let lim = (i + MAX_ARG_TOKENS).min(self.toks.len());
         let mut depth = 0usize;
         let mut eq = None;
@@ -1257,7 +1294,7 @@ impl<'a> Rec<'a> {
                 TokKind::Punct(b'(' | b'[' | b'{') => depth += 1,
                 TokKind::Punct(b')' | b']' | b'}') => {
                     if depth == 0 {
-                        return None;
+                        return (None, false);
                     }
                     depth -= 1;
                 }
@@ -1270,7 +1307,7 @@ impl<'a> Rec<'a> {
             }
         }
         let (Some(eq), Some(end)) = (eq, end) else {
-            return None;
+            return (None, false);
         };
         // `==`, `=>`, `<=`, ... are not the binding `=`.
         if self
@@ -1278,11 +1315,30 @@ impl<'a> Rec<'a> {
             .get(eq + 1)
             .is_some_and(|t| matches!(t.kind, TokKind::Punct(b'=' | b'>')))
         {
-            return None;
+            return (None, false);
         }
+        let escapes_temp = !self.temporary.is_empty()
+            && (eq + 1..end).any(|j| self.ident(j).is_some_and(|id| self.temporary.contains(id)))
+            && !(eq + 1..end).any(|j| {
+                matches!(
+                    self.ident(j),
+                    Some(
+                        "read"
+                            | "read_to_string"
+                            | "read_dir"
+                            | "metadata"
+                            | "open"
+                            | "open_buffered"
+                            | "exists"
+                            | "is_file"
+                            | "is_dir"
+                    )
+                )
+            });
         let mut k = eq + 1;
         let ev = self.expr(&mut k, end, 0);
-        (k == end && eq + 1 < end).then(|| (ev, self.span(eq + 1, end - 1)))
+        let value = (k == end && eq + 1 < end).then(|| (ev, self.span(eq + 1, end - 1)));
+        (value, escapes_temp)
     }
 
     // ---- macros and calls ----
@@ -2129,14 +2185,12 @@ fn is_benign_temp_macro(name: &str) -> bool {
             | "debug_assert"
             | "debug_assert_eq"
             | "debug_assert_ne"
-            | "format"
             | "println"
             | "eprintln"
             | "print"
             | "eprint"
             | "dbg"
             | "matches"
-            | "vec"
             | "cfg_if"
     )
 }
