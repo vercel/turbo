@@ -630,20 +630,21 @@ impl Parity {
         };
         let old_rel = self.rel(path.as_std_path());
         // Only the old tracer's `@types/<name>` fallback reaches a types
-        // package: the specifier a file writes never names one.
-        if old_rel.contains("/node_modules/@types/") {
+        // package: the specifier a file writes never names one, and the engine
+        // has no such fallback so it leaves the import unresolved.
+        if is_types_package(&old_rel) && new.len() == 1 && new.contains("unresolved") {
             return Some(Cause::TypesPackage);
         }
-        if is_declaration(&old_rel) {
+        if is_declaration(&old_rel) && self.declaration_matches_engine(&old_rel, new, spec) {
             return Some(Cause::DeclarationFile);
         }
         // Both answers inside one package: an entry point the package's
         // `exports` maps differently per module system.
         if let Some(package) = package_root(&old_rel)
-            && new
-                .iter()
-                .filter(|t| !t.contains(':'))
-                .all(|t| package_root(t).as_deref() == Some(package.as_str()))
+            && !new.is_empty()
+            && new.iter().all(|t| {
+                is_resolved_file(t) && package_root(t).as_deref() == Some(package.as_str())
+            })
         {
             return Some(Cause::ModuleSystem);
         }
@@ -654,16 +655,94 @@ impl Parity {
         }
         None
     }
+
+    /// Whether `new` is a valid runtime counterpart for a declaration `old_rel`
+    /// answered by the old tracer.
+    fn declaration_matches_engine(
+        &self,
+        old_rel: &str,
+        new: &BTreeSet<String>,
+        spec: &str,
+    ) -> bool {
+        if new.is_empty() || !new.iter().all(|t| is_resolved_file(t)) {
+            return false;
+        }
+        if !new.iter().any(|t| !is_declaration(t)) {
+            return false;
+        }
+        if new.iter().all(|t| same_stem_runtime(old_rel, t)) {
+            return true;
+        }
+        if spec.starts_with('.') || spec.starts_with('/') {
+            return false;
+        }
+        if let Some(package) = package_root(old_rel) {
+            return new
+                .iter()
+                .all(|t| package_root(t).as_deref() == Some(package.as_str()));
+        }
+        let Some(old_pkg) = enclosing_package(&self.root, old_rel) else {
+            return false;
+        };
+        new.iter().all(|t| {
+            package_root(t).is_none() && enclosing_package(&self.root, t).as_ref() == Some(&old_pkg)
+        })
+    }
 }
 
 fn canonical(path: &Path) -> PathBuf {
     dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn is_types_package(path: &str) -> bool {
+    path.starts_with("node_modules/@types/") || path.contains("/node_modules/@types/")
+}
+
+fn is_resolved_file(target: &str) -> bool {
+    !matches!(target, "unresolved" | "many")
+        && !target.starts_with("builtin:")
+        && !target.starts_with("external:")
+}
+
 fn is_declaration(path: &str) -> bool {
+    strip_declaration_ext(path).is_some()
+}
+
+fn strip_declaration_ext(path: &str) -> Option<&str> {
     [".d.ts", ".d.mts", ".d.cts", ".d.tsx"]
         .iter()
-        .any(|ext| path.ends_with(ext))
+        .find_map(|ext| path.strip_suffix(ext))
+}
+
+fn strip_runtime_ext(path: &str) -> Option<&str> {
+    if is_declaration(path) {
+        return None;
+    }
+    [".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"]
+        .iter()
+        .find_map(|ext| path.strip_suffix(ext))
+}
+
+fn same_stem_runtime(old_decl: &str, new_target: &str) -> bool {
+    match (
+        strip_declaration_ext(old_decl),
+        strip_runtime_ext(new_target),
+    ) {
+        (Some(old_stem), Some(new_stem)) => old_stem == new_stem,
+        _ => false,
+    }
+}
+
+fn enclosing_package(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut dir = root.join(rel).parent()?.to_path_buf();
+    loop {
+        if dir.join("package.json").is_file() {
+            return Some(dir);
+        }
+        if dir == root || !dir.pop() {
+            return None;
+        }
+    }
 }
 
 /// The package a resolved path belongs to: everything up to and including the
@@ -999,9 +1078,106 @@ fn the_types_package_fallback_belongs_to_the_old_tracer() {
         fixture.old("src/index.ts", "vscode"),
         fixture.file("node_modules/@types/vscode/index.d.ts")
     );
+    let engine_targets = fixture.engine("src/index.ts", Category::Static, "vscode");
+    assert_eq!(engine_targets, BTreeSet::from(["unresolved".to_string()]));
+    let old_outcome = fixture
+        .parity
+        .old_outcome(&fixture.root.join("src/index.ts"), "vscode");
     assert_eq!(
-        fixture.engine("src/index.ts", Category::Static, "vscode"),
-        BTreeSet::from(["unresolved".to_string()])
+        fixture.parity.resolution_cause(
+            &fixture.root.join("src/index.ts"),
+            &old_outcome,
+            &engine_targets,
+            "vscode",
+        ),
+        Some(Cause::TypesPackage),
+        "hoisted @types package directly under the comparison root must classify as TypesPackage"
+    );
+}
+
+#[test]
+fn declaration_differences_validate_the_engine_answer() {
+    let mut fixture = Fixture::new(&[
+        ("package.json", r#"{"name":"app","version":"1.0.0"}"#),
+        ("src/x.d.ts", "export declare const x: 1;"),
+        ("src/x.js", "export const x = 1;"),
+        ("src/other.js", "export const other = 2;"),
+        (
+            "node_modules/unrelated/package.json",
+            r#"{"name":"unrelated","version":"1.0.0","main":"./index.js"}"#,
+        ),
+        ("node_modules/unrelated/index.js", "module.exports = 1;"),
+        (
+            "node_modules/pkg/package.json",
+            r#"{"name":"pkg","version":"1.0.0","main":"./index.js","types":"./typings/index.d.ts"}"#,
+        ),
+        ("node_modules/pkg/typings/index.d.ts", "export type P = 1;"),
+        ("node_modules/pkg/index.js", "module.exports = 1;"),
+        ("src/index.ts", "import './x.js';"),
+    ]);
+
+    let importer = fixture.root.join("src/index.ts");
+    let local_decl = ResolvedImport::File(absolute(&fixture.root.join("src/x.d.ts")).to_owned());
+    let pkg_decl = ResolvedImport::File(
+        absolute(&fixture.root.join("node_modules/pkg/typings/index.d.ts")).to_owned(),
+    );
+
+    assert_eq!(
+        fixture.parity.resolution_cause(
+            &importer,
+            &local_decl,
+            &BTreeSet::from(["src/x.js".to_string()]),
+            "./x.js",
+        ),
+        Some(Cause::DeclarationFile)
+    );
+    assert_eq!(
+        fixture.parity.resolution_cause(
+            &importer,
+            &pkg_decl,
+            &BTreeSet::from(["node_modules/pkg/index.js".to_string()]),
+            "pkg",
+        ),
+        Some(Cause::DeclarationFile)
+    );
+
+    // An unrelated package, an unresolved target, or a different local file
+    // must never be accepted as a declaration-vs-runtime policy difference.
+    assert_eq!(
+        fixture.parity.resolution_cause(
+            &importer,
+            &local_decl,
+            &BTreeSet::from(["node_modules/unrelated/index.js".to_string()]),
+            "./x.js",
+        ),
+        None
+    );
+    assert_eq!(
+        fixture.parity.resolution_cause(
+            &importer,
+            &local_decl,
+            &BTreeSet::from(["unresolved".to_string()]),
+            "./x.js",
+        ),
+        None
+    );
+    assert_eq!(
+        fixture.parity.resolution_cause(
+            &importer,
+            &local_decl,
+            &BTreeSet::from(["src/other.js".to_string()]),
+            "./x.js",
+        ),
+        None
+    );
+    assert_eq!(
+        fixture.parity.resolution_cause(
+            &importer,
+            &pkg_decl,
+            &BTreeSet::from(["node_modules/unrelated/index.js".to_string()]),
+            "pkg",
+        ),
+        None
     );
 }
 
