@@ -756,6 +756,78 @@ impl<'g> Eval<'g> {
         Ok(())
     }
 
+    /// The files whose assignments a use reads, following the variables an
+    /// assignment names instead of evaluating it. The budget stops evaluation.
+    /// A skipped expression still reads the assignments of the variables it
+    /// names, so an edit to one of those files must re-run the use.
+    fn assignment_files(&self, roots: &[String]) -> Vec<u32> {
+        let mut queue: Vec<String> = roots.to_vec();
+        let mut seen: HashSet<String> = queue.iter().cloned().collect();
+        let mut found: Vec<u32> = Vec::new();
+        let mut named: Vec<String> = Vec::new();
+        while let Some(name) = queue.pop() {
+            let Some(sites) = self.sets.get(&name) else {
+                continue;
+            };
+            for s in sites.iter() {
+                if !found.contains(&s.node) {
+                    found.push(s.node);
+                }
+                self.named_vars(&s.value.alts, &s.value.calls, s.node, &mut named, 0);
+                for n in named.drain(..) {
+                    if seen.insert(n.clone()) {
+                        queue.push(n);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// The variables `alts` name, with the arguments of the calls they make and
+    /// the summaries of the helpers those calls reach.
+    fn named_vars(
+        &self,
+        alts: &[EnvAlt],
+        calls: &[EnvCall],
+        node: u32,
+        out: &mut Vec<String>,
+        depth: u32,
+    ) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        for a in alts {
+            let EnvAlt::Term(t) = a else { continue };
+            for p in &t.parts {
+                match p {
+                    EnvPart::Var(EnvName::Name(n)) => out.push(n.clone()),
+                    EnvPart::Call(i) => {
+                        let Some(call) = calls.get(*i as usize) else {
+                            continue;
+                        };
+                        for arg in &call.args {
+                            self.named_vars(&arg.value, calls, node, out, depth + 1);
+                            if let Some(r) = &arg.returns {
+                                self.named_vars(r, calls, node, out, depth + 1);
+                            }
+                        }
+                        for e in GraphView::out_edges(self.g, NodeId(node)) {
+                            if e.specifier == Some(call.module.as_str())
+                                && let Some(t) = e.to
+                                && GraphView::lang(self.g, t) == Some("js")
+                                && let Some(h) = self.helpers.get(&(t.0, call.export.as_str()))
+                            {
+                                self.named_vars(&h.alts, &h.calls, t.0, out, depth + 1);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     /// [`Eval::variable`] without the memo.
     fn evaluate(&mut self, name: &str, depth: u32) -> Result<Vec<Conc>, String> {
         let mut out = self.own(name);
@@ -1714,6 +1786,16 @@ impl Graph {
             for &s in &ev.sites {
                 if s != u.node {
                     patch.input(from, self.path_of(s as usize));
+                }
+            }
+            // A budget spent before the walk finished leaves the assignments the use
+            // reads unknown, so the files whose assignment the walk never reached are
+            // inputs too.
+            if ev.steps > MAX_STEPS {
+                for s in ev.assignment_files(&ev.vars) {
+                    if s != u.node && !ev.sites.contains(&s) {
+                        patch.input(from, self.path_of(s as usize));
+                    }
                 }
             }
             // The records of the use: resolved ones go; one that stays and is fed by the

@@ -264,6 +264,39 @@ fn an_exhausted_step_budget_keeps_the_files_that_assign_the_variable() {
 }
 
 #[test]
+fn a_spent_budget_keeps_the_files_a_skipped_expression_reads() {
+    let t = tempfile::tempdir().unwrap();
+    let r = std::fs::canonicalize(t.path()).unwrap();
+    write(&r, ".gitignore", ".turbotrace\n");
+    write(&r, "package.json", r#"{"name":"root","version":"1.0.0"}"#);
+    write(&r, "fixtures/prices.json", "{}\n");
+    write(&r, "test/reader.ts", CHAIN_READER);
+    for i in 0..12 {
+        write(&r, &format!("test/cycle{i:02}.ts"), &cycle_files());
+    }
+    // The budget is spent on the cycle files above, so the last assignment of
+    // `CHAIN_A1` is never evaluated: the variable it names is only reachable by
+    // reading the expression it is written in.
+    write(
+        &r,
+        "test/zz-late.ts",
+        "process.env.CHAIN_A1 = process.env.CHAIN_LATE;\n",
+    );
+    write(
+        &r,
+        "test/zz-value.ts",
+        "process.env.CHAIN_LATE = require('node:path').join(__dirname, \
+         '../fixtures/prices.json');\n",
+    );
+    let g = graph(&r);
+    let (patch, stats) = g.env_patch(&[]);
+    assert_eq!((stats.uses, stats.resolved), (1, 0), "{stats:?}");
+    let p = Patched::new(&g, patch);
+    assert!(depends_on(&p, "test/reader.ts", "test/zz-late.ts"));
+    assert!(depends_on(&p, "test/reader.ts", "test/zz-value.ts"));
+}
+
+#[test]
 fn declared_values_and_known_variables() {
     let t = repo();
     let r = std::fs::canonicalize(t.path()).unwrap();
