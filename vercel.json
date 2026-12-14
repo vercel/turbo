@@ -9,7 +9,35 @@
   "ci": {
     "bootstrapping": {
       "installCommand": "bash scripts/vercel-ci-install-tools.sh",
-      "installEnv": {}
-    }
+      "installEnv": {
+        "TURBO_SCM_BASE": {
+          "constant": {
+            "value": "7a942589db3bd6f9458c51cd3dbf000121465052"
+          }
+        },
+        "TURBO_SCM_HEAD": {
+          "constant": {
+            "value": "HEAD"
+          }
+        }
+      }
+    },
+    "tasks": [
+      {
+        "name": "turborepo-crates#test",
+        "env": {
+          "TURBO_SCM_BASE": {
+            "constant": {
+              "value": "7a942589db3bd6f9458c51cd3dbf000121465052"
+            }
+          },
+          "TURBO_SCM_HEAD": {
+            "constant": {
+              "value": "HEAD"
+            }
+          }
+        }
+      }
+    ]
   }
 }
