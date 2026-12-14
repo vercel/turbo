@@ -181,6 +181,10 @@ struct Scope {
     /// `cfg_if!` token groups at file top level. Maintained in O(1) on push
     /// so binding declarations never scan the scope stack.
     owner_scope: Option<usize>,
+    /// True for an unknown `cfg_if!` branch (`cfg == Tri::Unknown`): closing it
+    /// must invalidate any binding it declared in the enclosing scope instead
+    /// of restoring a shadowed outer literal.
+    invalidates_outer: bool,
     cfg: Tri,
     test: bool,
     /// Only a test build has what is inside ([`AttrInfo::only_test`]).
@@ -640,12 +644,23 @@ impl<'a> Rec<'a> {
                     if let Some(k) = self.scopes.iter().rev().take(4).position(|s| s.close == c) {
                         let keep = self.scopes.len() - 1 - k;
                         let chain = self.scopes.get(keep).and_then(|s| s.chain);
-                        for scope in self.scopes.drain(keep..).rev() {
-                            for (name, previous) in scope.shadowed {
-                                if let Some(value) = previous {
-                                    self.consts.insert(name, value);
-                                } else {
+                        let drained: Vec<_> = self.scopes.drain(keep..).collect();
+                        let enclosing_owner = self.scopes.last().and_then(|s| s.owner_scope);
+                        for scope in drained.into_iter().rev() {
+                            if scope.invalidates_outer {
+                                for (name, previous) in scope.shadowed {
                                     self.consts.remove(&name);
+                                    if let Some(owner) = enclosing_owner {
+                                        self.scopes[owner].shadowed.entry(name).or_insert(previous);
+                                    }
+                                }
+                            } else {
+                                for (name, previous) in scope.shadowed {
+                                    if let Some(value) = previous {
+                                        self.consts.insert(name, value);
+                                    } else {
+                                        self.consts.remove(&name);
+                                    }
                                 }
                             }
                         }
@@ -727,6 +742,7 @@ impl<'a> Rec<'a> {
         // `--all-targets`) scopes its bindings so a later read stays conservative
         // rather than collapsing to the last branch's literal.
         let transparent = transparent_macro || (chain.is_some() && cfg == Tri::True);
+        let invalidates_outer = chain.is_some() && cfg == Tri::Unknown;
         let owner_scope = if transparent {
             self.scopes.last().and_then(|s| s.owner_scope)
         } else {
@@ -736,6 +752,7 @@ impl<'a> Rec<'a> {
             close,
             shadowed: HashMap::new(),
             owner_scope,
+            invalidates_outer,
             cfg,
             test,
             only_test,
@@ -760,6 +777,7 @@ impl<'a> Rec<'a> {
                     self.open(b'{', None, else_cfg == Tri::True);
                     if let Some(s) = self.scopes.last_mut() {
                         s.cfg = else_cfg;
+                        s.invalidates_outer = else_cfg == Tri::Unknown;
                     }
                     return Some(i + 2);
                 }
@@ -1279,6 +1297,16 @@ impl<'a> Rec<'a> {
 
     fn macro_call<'s>(&mut self, i: usize, name: &str, open: usize, out: &mut RefSink<'s>) {
         let close = self.matching(open);
+        // Unmodeled macros given a temporary-path binding (e.g. `duct::cmd!`
+        // running `cp`) can populate the temporary directory from repository
+        // files, so drop temporary provenance unless the macro is known pure.
+        if !self.temporary.is_empty()
+            && !is_benign_temp_macro(name)
+            && (open + 1..close)
+                .any(|k| self.ident(k).is_some_and(|id| self.temporary.contains(id)))
+        {
+            self.temporary.clear();
+        }
         let span = self.span(i, close.min(self.toks.len().saturating_sub(1)));
         match name {
             "include" | "include_str" | "include_bytes" | "doctest" => {
@@ -1522,15 +1550,16 @@ impl<'a> Rec<'a> {
             return;
         }
         let method = i > 0 && self.punct(i - 1, b'.');
+        let qual = (!method).then(|| {
+            self.qualifier(i)
+                .map(|q| self.qual_alias.get(q).map_or(q, String::as_str))
+        });
         let entry = if method {
             self.build_script
                 .then(|| api::lookup(APIS, Some("cc::Build"), name, CallStyle::Call))
                 .flatten()
         } else {
-            let qual = self
-                .qualifier(i)
-                .map(|q| self.qual_alias.get(q).map_or(q, String::as_str));
-            match qual {
+            match qual.flatten() {
                 Some(q) => api::lookup(APIS, Some(q), name, CallStyle::Call)
                     .or_else(|| api::lookup(LOADERS, Some(q), name, CallStyle::Call)),
                 None => self
@@ -1542,9 +1571,10 @@ impl<'a> Rec<'a> {
         let Some(e) = entry else {
             // An unmodeled call handed a temporary-path binding (e.g. a helper
             // that copies repository fixtures into `dir.path()`, or
+            // `Fixture::new("fixtures", dir.path())`, or
             // `Command::new("cp").arg(&dst)`) can populate the temporary
             // directory from repository files, so drop temporary provenance.
-            if !self.temporary.is_empty() && !is_benign_temp_call(name, method) {
+            if !self.temporary.is_empty() && !is_benign_temp_call(qual.flatten(), name, method) {
                 let close = self.matching(i + 1);
                 if (i + 2..close)
                     .any(|k| self.ident(k).is_some_and(|id| self.temporary.contains(id)))
@@ -2043,7 +2073,7 @@ fn expand_manifest_var(s: &str) -> Ev {
 /// Whether an unmodeled call given a temporary-path binding cannot populate
 /// that directory from repository files on its own (nested tracked reads like
 /// `fs::write(&dst, fs::read("fixture")?)` are extracted separately).
-fn is_benign_temp_call(name: &str, method: bool) -> bool {
+fn is_benign_temp_call(qual: Option<&str>, name: &str, method: bool) -> bool {
     if method {
         matches!(
             name,
@@ -2072,16 +2102,41 @@ fn is_benign_temp_call(name: &str, method: bool) -> bool {
         )
     } else {
         matches!(
-            name,
-            "write"
-                | "create"
-                | "create_dir"
-                | "create_dir_all"
-                | "remove_file"
-                | "remove_dir"
-                | "remove_dir_all"
-                | "new"
-                | "from"
+            (qual, name),
+            (
+                Some("fs" | "fs_err"),
+                "write"
+                    | "create_dir"
+                    | "create_dir_all"
+                    | "remove_file"
+                    | "remove_dir"
+                    | "remove_dir_all"
+            ) | (Some("File"), "create")
+                | (Some("Path"), "new")
+                | (Some("PathBuf"), "from")
         )
     }
+}
+
+/// Macros that only inspect, format, or assert on arguments without populating
+/// temporary directories from repository files.
+fn is_benign_temp_macro(name: &str) -> bool {
+    matches!(
+        name,
+        "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "format"
+            | "println"
+            | "eprintln"
+            | "print"
+            | "eprint"
+            | "dbg"
+            | "matches"
+            | "vec"
+            | "cfg_if"
+    )
 }

@@ -428,6 +428,32 @@ fn reads_fixture() {
         refs(unknown_branch),
         ["fs_read crate_root <unknown> [] runtime !computed_specifier"]
     );
+
+    // An unknown `cfg_if!` branch shadowing an outer constant must invalidate
+    // the outer literal in the enclosing scope instead of restoring it.
+    let shadowed_unknown = r#"
+const FILE: &str = "unused.txt";
+#[test]
+fn reads_shadowed() {
+    cfg_if::cfg_if! {
+        if #[cfg(feature = "alt")] {
+            const FILE: &str = "fixtures/alt.txt";
+        }
+    }
+    std::fs::read(FILE);
+}
+#[test]
+fn reads_outer() {
+    std::fs::read(FILE);
+}
+"#;
+    assert_eq!(
+        refs(shadowed_unknown),
+        [
+            "fs_read crate_root <unknown> [] runtime !computed_specifier",
+            "fs_read crate_root unused.txt [] runtime",
+        ]
+    );
 }
 
 #[test]
@@ -448,8 +474,9 @@ fn copies_fixture() {
         "{got:?}"
     );
 
-    // Unmodeled helper calls and subprocess invocations handed a temporary path
-    // invalidate temporary provenance so subsequent reads keep uncertainty.
+    // Unmodeled helpers, constructors, macros, aliased symlink calls, and
+    // subprocess invocations handed a temporary path invalidate temporary
+    // provenance so subsequent reads keep uncertainty.
     for helper in [
         r#"
 #[test]
@@ -466,6 +493,24 @@ fn command_populate() {
     let dir = tempfile::tempdir().unwrap();
     let dst = dir.path().join("data.txt");
     std::process::Command::new("cp").arg("fixtures/data.txt").arg(&dst).status().unwrap();
+    std::fs::read_to_string(&dst).unwrap();
+}
+"#,
+        r#"
+#[test]
+fn constructor_populate() {
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("data.txt");
+    Fixture::new("fixtures/basic", dir.path());
+    std::fs::read(&dst).unwrap();
+}
+"#,
+        r#"
+#[test]
+fn macro_populate() {
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("data.txt");
+    duct::cmd!("cp", "fixtures/data.txt", &dst).run().unwrap();
     std::fs::read_to_string(&dst).unwrap();
 }
 "#,
