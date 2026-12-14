@@ -409,7 +409,7 @@ fn test_prune_vlt() {
     );
 }
 
-fn prune_vlt_with_shared_names() -> tempfile::TempDir {
+fn prune_vlt_with_shared_names(target: &str) -> tempfile::TempDir {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     setup_vlt_prune(dir);
@@ -455,14 +455,42 @@ name = "rust-workspace"
         .to_string(),
     )
     .unwrap();
-    let output = run_turbo(dir, &["prune", "app", "--production"]);
+    let output = run_turbo(dir, &["prune", target, "--production"]);
     assert!(output.status.success(), "{}", combined_output(&output));
     temp
 }
 
 #[test]
+fn test_prune_vlt_shared_names_resolves_targets_before_selecting_dependencies() {
+    for (target, js, rust) in [
+        ("lib", true, true),
+        ("javascript:lib", true, false),
+        ("rust:lib", false, true),
+        ("javascript:app", true, false),
+    ] {
+        let temp = prune_vlt_with_shared_names(target);
+        let out = temp.path().join("out");
+        assert_eq!(
+            out.join("packages/lib/package.json").is_file(),
+            js,
+            "{target}"
+        );
+        assert_eq!(
+            out.join("crates/lib/Cargo.toml").is_file(),
+            rust,
+            "{target}"
+        );
+        assert_eq!(
+            out.join("packages/app/package.json").is_file(),
+            target == "javascript:app",
+            "{target}"
+        );
+    }
+}
+
+#[test]
 fn test_prune_vlt_shared_names_retains_only_matching_task_keys() {
-    let temp = prune_vlt_with_shared_names();
+    let temp = prune_vlt_with_shared_names("app");
     let config: serde_json::Value =
         serde_json::from_slice(&fs::read(temp.path().join("out/turbo.json")).unwrap()).unwrap();
     assert_eq!(
@@ -477,7 +505,7 @@ fn test_prune_vlt_shared_names_retains_only_matching_task_keys() {
 
 #[test]
 fn test_prune_vlt_shared_names_removes_omitted_dev_workspace() {
-    let temp = prune_vlt_with_shared_names();
+    let temp = prune_vlt_with_shared_names("app");
     let out = temp.path().join("out");
     assert_eq!(ls_dir(&out.join("packages")), ["app", "lib"]);
     let root: serde_json::Value =
