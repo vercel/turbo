@@ -1,4 +1,4 @@
-use std::{backtrace::Backtrace, time::Duration};
+use std::{backtrace::Backtrace, sync::Arc, time::Duration};
 
 use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
@@ -9,12 +9,16 @@ use turborepo_analytics::AnalyticsSender;
 use turborepo_api_client::{analytics, analytics::AnalyticsEvent};
 
 use crate::{
-    CacheHitMetadata, CacheSource, LazyScmState,
+    CacheError, CacheHitMetadata, CacheSource, LazyScmState,
+    artifact_body::{Artifact, ArtifactBody},
     cache_archive::{CacheReader, CacheWriter},
     format::{
         EntryFileKind, EntryPaths, generate_temp_path, is_temp_file_name, parse_entry_file_name,
     },
+    store::{ArtifactStore, StoreAvailability, StoreFuture, StoreGet},
 };
+
+const MAX_IN_PLACE_MANIFEST_BYTES: u64 = 256 * 1024;
 
 /// Everything that can go wrong in the local cache: its directory, the archive
 /// it installs, and the `-meta.json` sidecar it writes beside each archive.
@@ -32,8 +36,9 @@ pub enum Error {
     Archive(#[from] crate::cache_archive::Error),
 }
 
+#[derive(Clone)]
 pub struct FSCache {
-    cache_directory: AbsoluteSystemPathBuf,
+    cache_directory: Arc<AbsoluteSystemPathBuf>,
     analytics_recorder: Option<AnalyticsSender>,
     scm_state: LazyScmState,
 }
@@ -93,14 +98,14 @@ impl FSCache {
         cache_directory.create_dir_all()?;
 
         Ok(FSCache {
-            cache_directory,
+            cache_directory: Arc::new(cache_directory),
             analytics_recorder,
             scm_state,
         })
     }
 
     pub(crate) fn cache_directory(&self) -> &AbsoluteSystemPath {
-        &self.cache_directory
+        self.cache_directory.as_ref()
     }
 
     fn log_fetch(&self, event: analytics::CacheEvent, hash: &str, duration: u64) {
@@ -352,7 +357,130 @@ impl FSCache {
     }
 
     pub fn evict(&self, max_age: Option<Duration>, max_size: Option<u64>) -> (u64, u64) {
-        evict_cache_dir(&self.cache_directory, max_age, max_size)
+        evict_cache_dir(self.cache_directory.as_ref(), max_age, max_size)
+    }
+}
+
+impl ArtifactStore for FSCache {
+    fn name(&self) -> &'static str {
+        "local"
+    }
+
+    fn availability(&self) -> StoreAvailability {
+        StoreAvailability::ReadWrite
+    }
+
+    fn exists<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> StoreFuture<'a, Result<Option<CacheHitMetadata>, CacheError>> {
+        Box::pin(std::future::ready(
+            self.exists(key).map_err(CacheError::from),
+        ))
+    }
+
+    fn get<'a>(
+        &'a self,
+        anchor: &'a AbsoluteSystemPath,
+        key: &'a str,
+    ) -> StoreFuture<'a, Result<Option<StoreGet>, CacheError>> {
+        match self.lookup(anchor, key, MAX_IN_PLACE_MANIFEST_BYTES) {
+            Ok(LocalLookup::Miss) => Box::pin(std::future::ready(Ok(None))),
+            Ok(LocalLookup::Unchanged(metadata, files)) => {
+                Box::pin(std::future::ready(Ok(Some(StoreGet::Restored {
+                    metadata,
+                    files,
+                    artifact: None,
+                }))))
+            }
+            Ok(LocalLookup::Restore(previous_manifest)) => {
+                let paths = EntryPaths::new(self.cache_directory.as_ref(), key);
+                let file = match paths.archive().open() {
+                    Ok(file) => file,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        self.log_fetch(analytics::CacheEvent::Miss, key, 0);
+                        return Box::pin(std::future::ready(Ok(None)));
+                    }
+                    Err(err) => {
+                        return Box::pin(std::future::ready(Err(Error::IO(
+                            err,
+                            Backtrace::capture(),
+                        )
+                        .into())));
+                    }
+                };
+                let meta = match CacheMetadata::read(&paths.meta()) {
+                    Ok(meta) => meta,
+                    Err(err) => return Box::pin(std::future::ready(Err(err.into()))),
+                };
+                Box::pin(std::future::ready(Ok(Some(StoreGet::Archive {
+                    metadata: CacheHitMetadata {
+                        time_saved: meta.duration,
+                        source: CacheSource::Local,
+                        sha: meta.sha,
+                        dirty_hash: meta.dirty_hash,
+                    },
+                    body: Arc::new(ArtifactBody::OnDisk(file)),
+                    previous_manifest,
+                }))))
+            }
+            Ok(LocalLookup::ManifestTooLarge) => {
+                let fs = self.clone();
+                let anchor = anchor.to_owned();
+                let key = key.to_owned();
+                Box::pin(async move {
+                    let result =
+                        tokio::task::spawn_blocking(move || fs.fetch(&anchor, &key)).await??;
+                    Ok(result.map(|(metadata, files)| StoreGet::Restored {
+                        metadata,
+                        files,
+                        artifact: None,
+                    }))
+                })
+            }
+            Err(err) => Box::pin(std::future::ready(Err(err.into()))),
+        }
+    }
+
+    fn on_archive_restored(&self, key: &str, artifact: &Artifact, metadata: &CacheHitMetadata) {
+        let paths = EntryPaths::new(self.cache_directory.as_ref(), key);
+        let _ = artifact.manifest().write_atomic(&paths.manifest());
+        self.log_fetch(analytics::CacheEvent::Hit, key, metadata.time_saved);
+    }
+
+    fn put<'a>(
+        &'a self,
+        key: &'a str,
+        artifact: &'a Arc<Artifact>,
+        duration: u64,
+    ) -> StoreFuture<'a, Result<(), CacheError>> {
+        let fs = self.clone();
+        let key = key.to_owned();
+        let artifact = Arc::clone(artifact);
+        Box::pin(async move {
+            fs.scm_state.get_resolved().await;
+            tokio::task::spawn_blocking(move || fs.put_archive(&key, &artifact, duration))
+                .await??;
+            Ok(())
+        })
+    }
+
+    fn put_files<'a>(
+        &'a self,
+        anchor: &'a AbsoluteSystemPath,
+        key: &'a str,
+        files: &'a [AnchoredSystemPathBuf],
+        duration: u64,
+    ) -> StoreFuture<'a, Result<(), CacheError>> {
+        let fs = self.clone();
+        let anchor = anchor.to_owned();
+        let key = key.to_owned();
+        let files = files.to_vec();
+        Box::pin(async move {
+            fs.scm_state.get_resolved().await;
+            tokio::task::spawn_blocking(move || fs.put(&anchor, &key, &files, duration)).await??;
+            Ok(())
+        })
     }
 }
 

@@ -211,8 +211,8 @@ impl AsyncCache {
         // Batching only helps share a remote query. Without a remote cache the
         // batch is a sequence of local lookups, and joining it would only add
         // the batch collection window to every dry run.
-        if !self.real_cache.may_read_remote() {
-            return Ok(self.real_cache.local_exists(key));
+        if !self.real_cache.has_batched_reader() {
+            return self.real_cache.exists(key).await;
         }
         let (sender, receiver) = oneshot::channel();
         self.dry_run_sender
