@@ -106,18 +106,9 @@ impl Drop for Permit<'_> {
 }
 
 fn is_outage(error: &CacheError) -> bool {
-    use turborepo_api_client::Error;
     match error {
         CacheError::ConnectError | CacheError::TimeoutError(_) => true,
-        CacheError::ApiClientError(err, _) => match err.as_ref() {
-            Error::ReqwestError(err) => {
-                err.is_connect()
-                    || err.is_timeout()
-                    || err.status().is_some_and(|status| status.is_server_error())
-            }
-            Error::TooManyFailures(err) => err.is_connect() || err.is_timeout(),
-            _ => false,
-        },
+        CacheError::ApiClientError(err, _) => err.is_outage(),
         _ => false,
     }
 }

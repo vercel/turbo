@@ -319,6 +319,12 @@ fn apply_configured_read_only(status: RemoteCacheStatus, remote_write: bool) -> 
 }
 
 fn map_api_error_to_status(err: turborepo_api_client::Error) -> RemoteCacheStatus {
+    use RemoteCacheUnavailableReason::AuthenticationFailed;
+
+    if err.is_auth_rejection() {
+        return RemoteCacheStatus::Unavailable(AuthenticationFailed);
+    }
+
     match &err {
         turborepo_api_client::Error::SavedVercelCredentialDestination => {
             RemoteCacheStatus::Unavailable(
@@ -330,12 +336,11 @@ fn map_api_error_to_status(err: turborepo_api_client::Error) -> RemoteCacheStatu
         }
         turborepo_api_client::Error::ReqwestError(e) => {
             if let Some(status) = e.status() {
-                if status == reqwest::StatusCode::UNAUTHORIZED
-                    || status == reqwest::StatusCode::FORBIDDEN
-                {
-                    return RemoteCacheStatus::Unavailable(
-                        RemoteCacheUnavailableReason::AuthenticationFailed,
-                    );
+                // A bare 401 is reported as an authentication failure here, but
+                // it is not a rejection: the cache turns a rejection into a
+                // permanent disable, which a missing header must not cause.
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    return RemoteCacheStatus::Unavailable(AuthenticationFailed);
                 }
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     return RemoteCacheStatus::Unavailable(
@@ -349,12 +354,6 @@ fn map_api_error_to_status(err: turborepo_api_client::Error) -> RemoteCacheStatu
                 }
             }
             RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::CouldNotConnect)
-        }
-        turborepo_api_client::Error::InvalidToken { .. } => {
-            RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::AuthenticationFailed)
-        }
-        turborepo_api_client::Error::ForbiddenToken { .. } => {
-            RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::AuthenticationFailed)
         }
         turborepo_api_client::Error::CacheDisabled { status, .. } => {
             use turborepo_vercel_api::CachingStatus;
