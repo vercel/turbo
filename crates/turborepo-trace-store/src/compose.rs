@@ -1880,6 +1880,33 @@ impl Graph {
         (node.shard != NONE)
             .then(|| &self.shards[node.shard as usize].get().files[node.file as usize])
     }
+
+    /// Exact literal module requests extracted from `n`, including every
+    /// individual branch of a `Specifier::Alternatives` reference without
+    /// splitting literals that happen to contain `" | "` or `" -> "`.
+    pub fn extracted_requests(&self, n: NodeId) -> impl Iterator<Item = &str> + '_ {
+        self.file(n)
+            .and_then(|f| f.extraction.as_ref())
+            .into_iter()
+            .flat_map(|ex| ex.refs.iter())
+            .filter(|r| {
+                matches!(
+                    turborepo_trace_core::RefKind::ALL.get(r.kind as usize),
+                    Some(
+                        turborepo_trace_core::RefKind::Import
+                            | turborepo_trace_core::RefKind::Require
+                            | turborepo_trace_core::RefKind::DynamicImport
+                            | turborepo_trace_core::RefKind::ReExport
+                    )
+                )
+            })
+            .flat_map(|r| {
+                r.spec.iter().filter_map(|tok| match tok {
+                    shard::ArchivedSpecTok::Literal(s) => Some(s.as_str()),
+                    _ => None,
+                })
+            })
+    }
 }
 
 /// The node path of a shard file: its repo path, or a pseudo-file's id.

@@ -301,6 +301,11 @@ fn reaching(
                     .or_insert_with(|| changed.affects(request)),
                 Request::Ambiguous => true,
                 Request::None => false,
+            }) || g.extracted_requests(v).any(|request| {
+                !request.is_empty()
+                    && *memo
+                        .entry(request)
+                        .or_insert_with(|| changed.affects(request))
             });
             if hit {
                 affected.push(v);

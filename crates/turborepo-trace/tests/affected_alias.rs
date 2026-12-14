@@ -469,3 +469,54 @@ fn an_alias_with_an_arrow_in_its_request_selects_its_importing_tests() {
     );
     assert_eq!(since(r, &[]), [pipe_test]);
 }
+
+#[test]
+fn removing_an_alias_for_one_branch_of_a_conditional_import_selects_its_tests() {
+    let d = repo();
+    let r = d.path();
+    let alt_test = "packages/a/test/alt.test.ts";
+    write(
+        r,
+        "packages/a/test/stubs/override.ts",
+        "export const branch = 'override';\n",
+    );
+    write(
+        r,
+        "packages/a/src/branch-a.ts",
+        "export const branch = 'a';\n",
+    );
+    write(
+        r,
+        "packages/a/src/branch-b.ts",
+        "export const branch = 'b';\n",
+    );
+    write(
+        r,
+        "packages/a/src/alt.ts",
+        "export async function pick(flag: boolean) {\n  return import(flag ? './branch-a' : \
+         './branch-b');\n}\n",
+    );
+    write(
+        r,
+        alt_test,
+        "import { expect, test } from 'vitest';\nimport { pick } from \
+         '../src/alt';\n\ntest('alt', async () => expect((await pick(true)).branch).toBe('a'));\n",
+    );
+    let alias_entry = "      './branch-a': fileURLToPath(\n        new \
+                       URL('./test/stubs/override.ts', import.meta.url),\n      ),\n";
+    write(
+        r,
+        "packages/a/vitest.config.ts",
+        &with_aliases(alias_entry, "node"),
+    );
+    git(r, &["add", "-A"]);
+    git(
+        r,
+        &["commit", "-qm", "alias one branch of conditional import"],
+    );
+
+    // Removing the alias leaves both default targets resolving normally and no
+    // alias edge in the head graph; the importing test must still be selected.
+    write(r, "packages/a/vitest.config.ts", &with_aliases("", "node"));
+    assert_eq!(since(r, &[]), [alt_test]);
+}
