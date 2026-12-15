@@ -3063,6 +3063,20 @@ impl Module {
         self.taint_members(&asked, &BTreeMap::new(), oracle)
     }
 
+    /// For each top-level binding, the `(stmt_index, ref_index)` value
+    /// references to it across the module.
+    fn binding_refs(&self) -> Vec<Vec<(u32, u32)>> {
+        let mut deps: Vec<Vec<(u32, u32)>> = vec![Vec::new(); self.bindings.len()];
+        for (i, s) in self.stmts.iter().enumerate() {
+            for (r_idx, r) in s.refs.iter().enumerate() {
+                if r.value {
+                    deps[r.binding as usize].push((i as u32, r_idx as u32));
+                }
+            }
+        }
+        deps
+    }
+
     /// [`Module::taint`] with member-level changes: `members` maps a changed
     /// name to its changed members ([`Changed::members`]); an import of
     /// such a name is tainted only in the statements that read a changed
@@ -3128,24 +3142,34 @@ impl Module {
                 (Some(changed), Some(used)) => used.iter().any(|m| changed.contains(m)),
                 _ => true,
             };
+        let deps = self.binding_refs();
         let mut stmt_tainted = vec![false; self.stmts.len()];
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for (i, s) in self.stmts.iter().enumerate() {
-                if stmt_tainted[i]
-                    || !s
-                        .refs
-                        .iter()
-                        .any(|r| r.value && tainted[r.binding as usize] && reads(r, &only))
+        let mut worklist: Vec<u32> = Vec::new();
+        for (b, &is_tainted) in tainted.iter().enumerate() {
+            if !is_tainted {
+                continue;
+            }
+            for &(stmt_i, ref_i) in &deps[b] {
+                if !stmt_tainted[stmt_i as usize]
+                    && reads(&self.stmts[stmt_i as usize].refs[ref_i as usize], &only)
                 {
-                    continue;
+                    stmt_tainted[stmt_i as usize] = true;
+                    worklist.push(stmt_i);
                 }
-                stmt_tainted[i] = true;
-                changed = true;
-                for &b in &s.declares {
-                    if self.bindings[b as usize].import.is_none() {
-                        tainted[b as usize] = true;
+            }
+        }
+        let mut cursor = 0;
+        while cursor < worklist.len() {
+            let i = worklist[cursor] as usize;
+            cursor += 1;
+            for &b in &self.stmts[i].declares {
+                if self.bindings[b as usize].import.is_none() && !tainted[b as usize] {
+                    tainted[b as usize] = true;
+                    for &(next_stmt, _) in &deps[b as usize] {
+                        if !stmt_tainted[next_stmt as usize] {
+                            stmt_tainted[next_stmt as usize] = true;
+                            worklist.push(next_stmt);
+                        }
                     }
                 }
             }
@@ -4567,5 +4591,25 @@ mod tests {
             .err(),
             Some("`import =`")
         );
+    }
+
+    #[test]
+    fn taint_follows_reverse_ordered_chain_linearly() {
+        use std::fmt::Write as _;
+
+        let mut src = String::from("import { x } from './a';\nexport const unrelated = 1;\n");
+        let chain = 2000;
+        for c in 0..chain {
+            if c == 0 {
+                let _ = writeln!(src, "export function c0() {{ return c1(); }}");
+            } else if c + 1 < chain {
+                let _ = writeln!(src, "function c{c}() {{ return c{}(); }}", c + 1);
+            } else {
+                let _ = writeln!(src, "function c{c}() {{ return x; }}");
+            }
+        }
+        let t = taint(&src, "import", &["x"]).expect("taint");
+        assert_eq!(t.exports, vec!["c0".to_owned()]);
+        assert_eq!(t.evaluation, None);
     }
 }
