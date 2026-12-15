@@ -382,6 +382,15 @@ struct Bind<'a> {
     cx: Cx<'a>,
 }
 
+/// The call whose helper summary is being followed while collecting variable
+/// names, with the context its arguments were written in.
+#[derive(Clone, Copy)]
+struct NameFrame<'a> {
+    call: &'a EnvCall,
+    calls: &'a [EnvCall],
+    node: u32,
+}
+
 /// What a variable means by convention when the repository does not assign it.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Known {
@@ -781,7 +790,14 @@ impl<'g> Eval<'g> {
                 if !found.contains(&s.node) {
                     found.push(s.node);
                 }
-                self.named_vars(&s.value.alts, &s.value.calls, s.node, None, &mut named, 0);
+                self.named_vars(
+                    &s.value.alts,
+                    &s.value.calls,
+                    s.node,
+                    &mut Vec::new(),
+                    &mut named,
+                    0,
+                );
                 // A cross-file evaluator answers for the expressions the file's own
                 // facts cannot read: what its answer names is read too.
                 if let Some(at) = s.at
@@ -792,7 +808,7 @@ impl<'g> Eval<'g> {
                             found.push(f.0);
                         }
                     }
-                    self.named_vars(&answer.alts, &[], s.node, None, &mut named, 0);
+                    self.named_vars(&answer.alts, &[], s.node, &mut Vec::new(), &mut named, 0);
                 }
                 for n in named.drain(..) {
                     if seen.insert(n.clone()) {
@@ -805,15 +821,15 @@ impl<'g> Eval<'g> {
     }
 
     /// The variables `alts` name, with the arguments of the calls they make and
-    /// the summaries of the helpers those calls reach. `bind` is the call a
-    /// helper summary is being read for, which names the variable an
+    /// the summaries of the helpers those calls reach. `bindings` is the stack
+    /// of helper calls being expanded; its top frame names the variable an
     /// argument passes.
-    fn named_vars(
-        &self,
-        alts: &[EnvAlt],
-        calls: &[EnvCall],
+    fn named_vars<'a>(
+        &'a self,
+        alts: &'a [EnvAlt],
+        calls: &'a [EnvCall],
         node: u32,
-        bind: Option<&EnvCall>,
+        bindings: &mut Vec<NameFrame<'a>>,
         out: &mut Vec<String>,
         depth: u32,
     ) {
@@ -827,36 +843,124 @@ impl<'g> Eval<'g> {
                     EnvPart::Var(EnvName::Name(n)) => out.push(n.clone()),
                     // In a helper summary: the variable the call's argument `i` names.
                     EnvPart::Var(EnvName::Arg(i)) => {
-                        let Some(arg) = bind.and_then(|c| c.args.get(*i as usize)) else {
-                            continue;
-                        };
-                        for a in &arg.value {
-                            if let EnvAlt::Term(t) = a
-                                && let [EnvPart::Lit(s)] = t.parts.as_slice()
-                            {
-                                out.push(s.clone());
-                            }
-                        }
+                        self.arg_name_vars(*i, bindings, out, depth + 1);
+                    }
+                    // In a helper summary: argument `i`'s value, forwarded.
+                    EnvPart::Arg(i) | EnvPart::ArgCall(i) => {
+                        self.arg_value_vars(*i, bindings, out, depth + 1);
                     }
                     EnvPart::Call(i) => {
-                        let Some(call) = calls.get(*i as usize) else {
-                            continue;
-                        };
-                        for arg in &call.args {
-                            self.named_vars(&arg.value, calls, node, bind, out, depth + 1);
-                            if let Some(r) = &arg.returns {
-                                self.named_vars(r, calls, node, bind, out, depth + 1);
-                            }
-                        }
-                        for e in GraphView::out_edges(self.g, NodeId(node)) {
-                            if e.specifier == Some(call.module.as_str())
-                                && let Some(t) = e.to
-                                && GraphView::lang(self.g, t) == Some("js")
-                                && let Some(h) = self.helpers.get(&(t.0, call.export.as_str()))
-                            {
-                                self.named_vars(&h.alts, &h.calls, t.0, Some(call), out, depth + 1);
-                            }
-                        }
+                        self.call_vars(*i, calls, node, bindings, out, depth + 1);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The variable names the value of argument `i` supplies, in a helper
+    /// summary whose invocation is the top binding frame.
+    fn arg_name_vars<'a>(
+        &'a self,
+        i: u32,
+        bindings: &mut Vec<NameFrame<'a>>,
+        out: &mut Vec<String>,
+        depth: u32,
+    ) {
+        let Some(frame) = bindings.pop() else {
+            return;
+        };
+        if let Some(arg) = frame.call.args.get(i as usize) {
+            self.name_exprs(&arg.value, frame.calls, frame.node, bindings, out, depth);
+            if let Some(returns) = &arg.returns {
+                self.name_exprs(returns, frame.calls, frame.node, bindings, out, depth);
+            }
+        }
+        bindings.push(frame);
+    }
+
+    /// The variables the value of argument `i` reads, in a helper summary
+    /// whose invocation is the top binding frame.
+    fn arg_value_vars<'a>(
+        &'a self,
+        i: u32,
+        bindings: &mut Vec<NameFrame<'a>>,
+        out: &mut Vec<String>,
+        depth: u32,
+    ) {
+        let Some(frame) = bindings.pop() else {
+            return;
+        };
+        if let Some(arg) = frame.call.args.get(i as usize) {
+            self.named_vars(&arg.value, frame.calls, frame.node, bindings, out, depth);
+            if let Some(returns) = &arg.returns {
+                self.named_vars(returns, frame.calls, frame.node, bindings, out, depth);
+            }
+        }
+        bindings.push(frame);
+    }
+
+    /// The variables a call's arguments and its helper summary read.
+    fn call_vars<'a>(
+        &'a self,
+        i: u32,
+        calls: &'a [EnvCall],
+        node: u32,
+        bindings: &mut Vec<NameFrame<'a>>,
+        out: &mut Vec<String>,
+        depth: u32,
+    ) {
+        let Some(call) = calls.get(i as usize) else {
+            return;
+        };
+        for arg in &call.args {
+            self.named_vars(&arg.value, calls, node, bindings, out, depth);
+            if let Some(returns) = &arg.returns {
+                self.named_vars(returns, calls, node, bindings, out, depth);
+            }
+        }
+        for e in GraphView::out_edges(self.g, NodeId(node)) {
+            if e.specifier == Some(call.module.as_str())
+                && let Some(target) = e.to
+                && GraphView::lang(self.g, target) == Some("js")
+                && let Some(helper) = self.helpers.get(&(target.0, call.export.as_str()))
+            {
+                bindings.push(NameFrame { call, calls, node });
+                self.named_vars(&helper.alts, &helper.calls, target.0, bindings, out, depth);
+                bindings.pop();
+            }
+        }
+    }
+
+    /// The variable names an expression can supply where a variable name is
+    /// expected (`process.env[arg]`). A literal string is a name itself, and a
+    /// forwarded helper argument resolves through the enclosing call frames.
+    fn name_exprs<'a>(
+        &'a self,
+        alts: &'a [EnvAlt],
+        calls: &'a [EnvCall],
+        node: u32,
+        bindings: &mut Vec<NameFrame<'a>>,
+        out: &mut Vec<String>,
+        depth: u32,
+    ) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        for a in alts {
+            let EnvAlt::Term(t) = a else { continue };
+            if let [EnvPart::Lit(s)] = t.parts.as_slice() {
+                out.push(s.clone());
+                continue;
+            }
+            for p in &t.parts {
+                match p {
+                    EnvPart::Var(EnvName::Name(n)) => out.push(n.clone()),
+                    EnvPart::Var(EnvName::Arg(i)) | EnvPart::Arg(i) | EnvPart::ArgCall(i) => {
+                        self.arg_name_vars(*i, bindings, out, depth + 1);
+                    }
+                    EnvPart::Call(i) => {
+                        self.call_vars(*i, calls, node, bindings, out, depth + 1);
                     }
                     _ => {}
                 }
@@ -1829,7 +1933,14 @@ impl Graph {
             // inputs too, starting from the variables of the use's own expression.
             if ev.steps > MAX_STEPS {
                 let mut roots = ev.vars.clone();
-                ev.named_vars(&u.value.alts, &u.value.calls, u.node, None, &mut roots, 0);
+                ev.named_vars(
+                    &u.value.alts,
+                    &u.value.calls,
+                    u.node,
+                    &mut Vec::new(),
+                    &mut roots,
+                    0,
+                );
                 for s in ev.assignment_files(&roots) {
                     if s != u.node && !ev.sites.contains(&s) {
                         patch.input(from, self.path_of(s as usize));

@@ -405,6 +405,50 @@ fn a_spent_budget_recovers_a_variable_a_nested_helper_binds() {
 }
 
 #[test]
+fn a_spent_budget_recovers_a_variable_a_cross_file_nested_helper_binds() {
+    let t = tempfile::tempdir().unwrap();
+    let r = std::fs::canonicalize(t.path()).unwrap();
+    write(&r, ".gitignore", ".turbotrace\n");
+    write(&r, "package.json", r#"{"name":"root","version":"1.0.0"}"#);
+    write(&r, "fixtures/prices.json", "{}\n");
+    // `pathFor` and `getEnv` live in separate modules, so the wrapper's summary
+    // forwards its argument through the imported helper instead of inlining it.
+    write(
+        &r,
+        "test/getenv.ts",
+        "export function getEnv(key: string): string | undefined {\n  return \
+         process.env[key];\n}\n",
+    );
+    write(
+        &r,
+        "test/helper.ts",
+        "import { getEnv } from './getenv';\nexport function pathFor(key: string): string | \
+         undefined {\n  return process.env['GLOBAL_PATH'] || getEnv(key);\n}\n",
+    );
+    write(
+        &r,
+        "test/reader.ts",
+        "import { readFileSync } from 'node:fs';\nimport { getEnv } from './getenv';\nimport { \
+         pathFor } from './helper';\nexport const prices = \
+         JSON.parse(readFileSync(getEnv('CHAIN_A1') || pathFor('CHAIN_INDEP'), 'utf8'));\n",
+    );
+    for i in 0..12 {
+        write(&r, &format!("test/cycle{i:02}.ts"), &cycle_files());
+    }
+    write(
+        &r,
+        "test/zz-indep.ts",
+        "process.env.CHAIN_INDEP = require('node:path').join(__dirname, \
+         '../fixtures/prices.json');\n",
+    );
+    let g = graph(&r);
+    let (patch, stats) = g.env_patch(&[]);
+    assert_eq!((stats.uses, stats.resolved), (1, 0), "{stats:?}");
+    let p = Patched::new(&g, patch);
+    assert!(depends_on(&p, "test/reader.ts", "test/zz-indep.ts"));
+}
+
+#[test]
 fn a_spent_budget_takes_the_files_and_variables_an_oracle_answer_names() {
     let t = tempfile::tempdir().unwrap();
     let r = std::fs::canonicalize(t.path()).unwrap();
