@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::{run_turbo, setup};
+use crate::common::{run_turbo, setup};
 
 fn get_packages(output: &std::process::Output) -> Vec<String> {
     let json: serde_json::Value =

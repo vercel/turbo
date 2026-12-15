@@ -1,7 +1,5 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 #[tokio::test(flavor = "multi_thread")]
 async fn standard_cli_protects_saved_vercel_credentials_but_preserves_generic_cache_tokens() {
     for source in ["auth", "legacy", "global", "env", "cli", "coexisting"] {
@@ -74,7 +72,7 @@ async fn standard_cli_protects_saved_vercel_credentials_but_preserves_generic_ca
                 global["apiUrl"] = server.base_url().into();
                 std::fs::write(path, global.to_string()).unwrap();
             }
-            let mut command = common::turbo_command(repo.path());
+            let mut command = crate::common::turbo_command(repo.path());
             command
                 .env("TURBO_CONFIG_DIR_PATH", config.path())
                 .env("VERCEL_CONFIG_DIR_PATH", legacy.path());
@@ -97,7 +95,7 @@ async fn standard_cli_protects_saved_vercel_credentials_but_preserves_generic_ca
                 .args(["run", "build", "--cache=remote:r", "--ui=stream"])
                 .output()
                 .unwrap();
-            let text = common::combined_output(&output);
+            let text = crate::common::combined_output(&output);
             assert!(
                 output.status.success(),
                 "{source}, api_source={api_source}: {text}"
@@ -153,13 +151,13 @@ async fn custom_api_logout_without_invalidation_clears_mixed_stores_without_requ
         )
         .unwrap();
     }
-    let output = common::turbo_command(repo.path())
+    let output = crate::common::turbo_command(repo.path())
         .env("TURBO_CONFIG_DIR_PATH", config.path())
         .env("VERCEL_CONFIG_DIR_PATH", legacy.path())
         .args(["--api", &server.base_url(), "logout", "--invalidate=false"])
         .output()
         .unwrap();
-    let text = common::combined_output(&output);
+    let text = crate::common::combined_output(&output);
     assert!(output.status.success(), "{text}");
     requests.assert_calls_async(0).await;
     for path in paths {

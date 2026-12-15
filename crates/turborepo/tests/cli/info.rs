@@ -1,7 +1,5 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::fs;
 
 use serde_json::{Value, json};
@@ -43,13 +41,13 @@ fn info_package_manager(repo: PnpmRepo) -> String {
     }
 
     let config_dir = tempfile::tempdir().unwrap();
-    let output = common::turbo_command(root)
+    let output = crate::common::turbo_command(root)
         .env("TURBO_CONFIG_DIR_PATH", config_dir.path())
         .args(["info", "--skip-infer"])
         .timeout(std::time::Duration::from_secs(30))
         .output()
         .unwrap();
-    let combined = common::combined_output(&output);
+    let combined = crate::common::combined_output(&output);
     assert!(output.status.success(), "turbo info failed: {combined}");
     String::from_utf8_lossy(&output.stdout)
         .lines()

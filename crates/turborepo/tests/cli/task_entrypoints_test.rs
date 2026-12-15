@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{collections::HashSet, fs, path::Path};
 
-use common::{git, run_turbo, setup};
+use crate::common::{git, run_turbo, setup};
 
 fn setup_fixture(dir: &Path, strict_entrypoints: bool, filter_using_tasks: bool) {
     setup::setup_integration_test(dir, "basic_monorepo", "npm@10.5.0", false).unwrap();

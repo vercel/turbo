@@ -14,8 +14,8 @@ rustls-tls = ["turborepo-cli/rustls-tls", "turborepo-lsp/rustls-tls"]
 pprof = ["turborepo-cli/pprof"]
 heap-dhat = ["dep:dhat", "turborepo-cli/heap-dhat"]
 
-# The families that moved compile as one program. `autotests` stays on, so each
-# remaining `tests/*.rs` file keeps its own target.
+# Every integration family compiles as one program. `autotests` stays on, so a
+# test that needs its own process can still be its own `tests/*.rs` file.
 [[test]]
 name = "cli"
 path = "tests/cli/main.rs"

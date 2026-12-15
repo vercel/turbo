@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::{replace_turbo_json, run_turbo, setup};
+use crate::common::{replace_turbo_json, run_turbo, setup};
 
 fn inputs_config() -> &'static str {
     if cfg!(windows) {
