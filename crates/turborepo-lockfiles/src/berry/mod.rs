@@ -128,14 +128,17 @@ impl<'de> Deserialize<'de> for BerryResolutionMap {
             }
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
+                let capacity = map.size_hint().unwrap_or(0);
+                let mut entries: Vec<(String, String)> = Vec::with_capacity(capacity);
+                // Selectors come from a manifest, so a scan of the entries already seen
+                // is quadratic in their count. Index them instead.
+                let mut indices: HashMap<String, usize> = HashMap::with_capacity(capacity);
                 while let Some((key, value)) = map.next_entry::<String, String>()? {
-                    if let Some((_, existing)) = entries
-                        .iter_mut()
-                        .find(|(existing_key, _)| existing_key == &key)
-                    {
-                        *existing = value;
+                    if let Some(&index) = indices.get(&key) {
+                        // A repeated selector keeps its first position and last value.
+                        entries[index].1 = value;
                     } else {
+                        indices.insert(key.clone(), entries.len());
                         entries.push((key, value));
                     }
                 }
@@ -2205,5 +2208,67 @@ mod test {
         let pruned = lockfile.subgraph(&[workspace_path], &[]).unwrap();
         let encoded = String::from_utf8(pruned.encode().unwrap()).unwrap();
         assert!(encoded.contains("local-lib@link:./vendor/dir63"));
+    }
+
+    #[test]
+    fn test_duplicate_resolution_keeps_first_position_and_last_value() {
+        let manifest: BerryManifest = serde_json::from_str(
+            r#"{"resolutions":{"child":"1.0.0","root/child":"2.0.0","child":"3.0.0"}}"#,
+        )
+        .unwrap();
+
+        let resolutions = manifest
+            .resolutions
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            resolutions,
+            [
+                ("child".to_string(), "3.0.0".to_string()),
+                ("root/child".to_string(), "2.0.0".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_many_distinct_resolutions_are_retained_in_order() {
+        // Selectors are contributor-controlled, and deduplicating them by scanning
+        // the entries already read is quadratic in their count. Reading this many
+        // unused selectors took 44s before the entries were indexed and 0.2s
+        // after, so the bound below leaves room for a slow machine while still
+        // failing a return to the scan.
+        const COUNT: usize = 100_000;
+        let selectors = (0..COUNT)
+            .map(|index| format!(r#""package-{index}":"{index}.0.0""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let json = format!(r#"{{"resolutions":{{{selectors}}}}}"#);
+
+        let started = std::time::Instant::now();
+        let manifest: BerryManifest = serde_json::from_str(&json).unwrap();
+        let elapsed = started.elapsed();
+
+        let resolutions = manifest
+            .resolutions
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>();
+        assert_eq!(resolutions.len(), COUNT);
+        assert_eq!(
+            resolutions[0],
+            ("package-0".to_string(), "0.0.0".to_string())
+        );
+        assert_eq!(
+            resolutions[COUNT - 1],
+            (
+                format!("package-{}", COUNT - 1),
+                format!("{}.0.0", COUNT - 1),
+            )
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "reading {COUNT} distinct resolutions took {elapsed:?}"
+        );
     }
 }
