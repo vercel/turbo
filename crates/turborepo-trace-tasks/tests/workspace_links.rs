@@ -64,3 +64,24 @@ fn discover_keeps_a_workspace_whose_matching_path_is_an_alias() {
     let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
     assert!(found.contains(&"packages/ui"), "{found:?}");
 }
+
+#[test]
+fn discover_keeps_a_package_only_a_skipped_alias_names() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    write(
+        &root,
+        "package.json",
+        r#"{"workspaces":["packages/**","!packages/_shared/**"]}"#,
+    );
+    package(&root, "packages/_shared/ui/nested", "nested");
+    // Both aliases are at the same depth, and the excluded one sorts first, so
+    // the walk enters the target through it and skips `packages/y/ui`.
+    turborepo_trace_core::os::symlink("ui", root.join("packages/_shared/alt")).unwrap();
+    std::fs::create_dir_all(root.join("packages/y")).unwrap();
+    turborepo_trace_core::os::symlink("../_shared/ui", root.join("packages/y/ui")).unwrap();
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(ws.package("nested").is_some(), "{found:?}");
+}

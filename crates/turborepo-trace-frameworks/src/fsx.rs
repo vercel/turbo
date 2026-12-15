@@ -775,7 +775,9 @@ fn walk(
                     truncated: short,
                     alias,
                 } => {
-                    let _ = alias;
+                    if alias {
+                        truncated |= replay(&e.path, depth + 1, false, f);
+                    }
                     truncated |= short;
                 }
             }
@@ -857,6 +859,10 @@ enum Enter {
 /// the alias and not the real path (`packages/ui` -> `packages/_shared/ui`).
 /// Entries are sorted, so the same route is the one kept on every machine.
 ///
+/// A skipped route still spells the ordinary entries of the directory it names
+/// ([`replay`]): two links at one depth are two spellings of one file, and a
+/// consumer's filter can tell them apart.
+///
 /// A route [`MAX_DEPTH`] stops before it walks anything claims no directory.
 /// When a directory was walked with little remaining depth, a shallower route
 /// walks it again: the deep walk could not reach its deeper descendants. Depths
@@ -928,6 +934,41 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
     Enter::Walk(WalkKey::Link(real.path))
 }
 
+/// Reports the entries a route the walk skipped ([`Enter::Skip`]) leads to,
+/// spelled the way that route spells them: the files of the directory it names
+/// and of the directories below them, and, with `dirs` (a walk of directories),
+/// those directories themselves. They are what an include or exclude filter of
+/// a consumer can tell from the route the walk kept (`src/a/shared` and
+/// `src/b/shared` are one directory and two spellings). It does not follow a
+/// link: links are where routes to one directory multiply.
+fn replay(dir: &Path, depth: usize, dirs: bool, f: &mut dyn FnMut(&Path)) -> bool {
+    if depth > MAX_DEPTH {
+        return true;
+    }
+    listed_behind(dir);
+    let Some(entries) = entries(dir) else {
+        return false;
+    };
+    let mut truncated = false;
+    for e in entries {
+        if e.link {
+            asked(&e.path);
+        }
+        if e.dir {
+            if e.link || skip_dir(&name_of(&e.path)) {
+                continue;
+            }
+            if dirs {
+                f(&e.path);
+            }
+            truncated |= replay(&e.path, depth + 1, dirs, f);
+        } else {
+            f(&e.path);
+        }
+    }
+    truncated
+}
+
 /// Calls `f` for every directory under `root` (including `root`), skipping
 /// [`skip_dir`]s. Logged like [`walk_files`].
 pub fn walk_dirs(root: &Path, f: &mut dyn FnMut(&Path)) {
@@ -976,11 +1017,13 @@ fn walk_dirs_inner(
                     alias,
                 } => {
                     // An alias directory the walk already reached under another
-                    // name still gets its own directory callback: workspace and
-                    // framework discovery match paths, and a glob may match only
-                    // this alias (`packages/ui` -> `packages/_shared/ui`).
+                    // name still gets its own directory callback, and the ordinary
+                    // directories below it: workspace and framework discovery
+                    // match paths, and a glob may match only this alias
+                    // (`packages/ui` -> `packages/_shared/ui`).
                     if alias {
                         f(&e.path);
+                        truncated |= replay(&e.path, depth + 1, true, f);
                     }
                     truncated |= short;
                 }
@@ -1848,6 +1891,66 @@ mod tests {
             found,
             [root.join("shallow/d1/d2/d3/d4/d5/leaf.ts")],
             "found = {found:?}"
+        );
+    }
+
+    /// A consumer of a walk filters the paths it is handed by their spelling,
+    /// and two links at one depth are two spellings of one file: a project that
+    /// leaves `**/a/**` out of its tests still finds the spec the link below
+    /// `src/b` reaches.
+    #[test]
+    fn a_walk_keeps_each_alias_at_a_depth() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "shared/foo.test.ts");
+        for alias in ["a", "b"] {
+            std::fs::create_dir_all(t.join(format!("src/{alias}"))).unwrap();
+            turborepo_trace_core::os::symlink(
+                "../../shared",
+                t.join(format!("src/{alias}/shared")),
+            )
+            .unwrap();
+        }
+        let fs = Arc::new(DirCache::new());
+        let mut files = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&t.join("src"), &mut |p| files.push(p.to_path_buf()))
+        });
+        let kept: Vec<&PathBuf> = files
+            .iter()
+            .filter(|p| !p.starts_with(t.join("src/a")))
+            .collect();
+        assert!(
+            files.contains(&t.join("src/a/shared/foo.test.ts")),
+            "{files:?}"
+        );
+        assert!(
+            kept.contains(&&t.join("src/b/shared/foo.test.ts")),
+            "kept = {kept:?}"
+        );
+    }
+
+    /// A workspace glob can match only the alias path, and a nested glob the
+    /// directories below it: an alias whose target another alias at the same
+    /// depth reached first still names what it leads to.
+    #[test]
+    fn a_walk_keeps_the_directories_below_a_skipped_alias() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "packages/_shared/ui/nested/package.json");
+        std::fs::create_dir_all(t.join("packages/x")).unwrap();
+        std::fs::create_dir_all(t.join("packages/y")).unwrap();
+        turborepo_trace_core::os::symlink("../_shared/ui", t.join("packages/x/alt")).unwrap();
+        turborepo_trace_core::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut dirs = Vec::new();
+        with_fs(&fs, || {
+            walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()))
+        });
+        assert!(dirs.contains(&t.join("packages/y/ui")), "dirs = {dirs:?}");
+        assert!(
+            dirs.contains(&t.join("packages/y/ui/nested")),
+            "dirs = {dirs:?}"
         );
     }
 
