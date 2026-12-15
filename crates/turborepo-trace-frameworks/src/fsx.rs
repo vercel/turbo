@@ -754,7 +754,7 @@ fn walk(dir: &Path, depth: usize, linked: bool, entered: &mut Entered, f: &mut d
             asked(&e.path);
         }
         if e.dir {
-            if !skip_dir(&name_of(&e.path)) && enters(&e, entered) {
+            if !skip_dir(&name_of(&e.path)) && enters(&e, depth + 1, entered) {
                 walk(&e.path, depth + 1, linked || e.link, entered, f);
             }
         } else {
@@ -766,32 +766,46 @@ fn walk(dir: &Path, depth: usize, linked: bool, entered: &mut Entered, f: &mut d
 /// The real directories a walk has entered ([`enters`]).
 type Entered = HashSet<PathBuf>;
 
-/// Whether a walk enters the directory of `e`. Every name of a tree is one
-/// directory, but a symbolic link is another name for a directory the walk may
-/// reach by more than one route: an acyclic graph of aliases is compact, and
-/// walking every route to it costs exponential time and retains every route's
-/// path. A link is entered only when the walk has not entered the real
-/// directory behind it, so the walk costs one traversal per real directory
-/// rather than one per route to it; entries are sorted, so the same route is
-/// the one on every machine. A plain name is its own real path, and is not
-/// walked again when a link route reached that directory first.
-fn enters(e: &Entry, entered: &mut Entered) -> bool {
+/// Whether a walk enters the directory of `e`, `depth` being the depth that
+/// directory has in the walk (one below the depth of `e`'s directory).
+///
+/// A plain name is a directory of the tree the walk is of, and one route
+/// reaches it: it is always entered. A directory a link route reached first is
+/// still the tree's own, and dropping it would lose what only its own path
+/// names (`packages/foo` is the package a workspace is discovered by, however
+/// many aliases lead to it).
+///
+/// A symbolic link is another name for a directory the walk may reach by more
+/// than one route: an acyclic graph of aliases is compact, and walking every
+/// route to it costs exponential time and retains every route's path. A link is
+/// entered only when the walk has not entered the real directory behind it, so
+/// the walk costs one traversal per real directory rather than one per route to
+/// it; entries are sorted, so the same route is the one on every machine. A
+/// route [`MAX_DEPTH`] stops before it walks anything claims no directory, so a
+/// shorter route to the same target is not refused what the long one did not
+/// walk.
+fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> bool {
     if !e.link {
-        return !entered.contains(&e.path);
+        entered.insert(e.path.clone());
+        return true;
+    }
+    if depth > MAX_DEPTH {
+        return true;
     }
     let Some(fs) = active() else {
         let target = std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone());
         return entered.insert(target);
     };
     let real = fs.canonicalize(&e.path);
-    if entered.insert(real.path.clone()) {
-        return true;
+    if entered.contains(&real.path) {
+        // A target already walked: what the walk found does not change with the
+        // rest of this route's names, but it does with where this link leads,
+        // which is what makes it a second route to that directory.
+        crossed(&real.links);
+        return false;
     }
-    // A target already walked: what the walk found does not change with the
-    // rest of this route's names, but it does with where this link leads, which
-    // is what makes it a second route to that directory.
-    crossed(&real.links);
-    false
+    entered.insert(real.path);
+    true
 }
 
 /// Calls `f` for every directory under `root` (including `root`), skipping
@@ -825,7 +839,7 @@ fn walk_dirs_inner(
         if e.link {
             asked(&e.path);
         }
-        if e.dir && !skip_dir(&name_of(&e.path)) && enters(&e, entered) {
+        if e.dir && !skip_dir(&name_of(&e.path)) && enters(&e, depth + 1, entered) {
             walk_dirs_inner(&e.path, depth + 1, linked || e.link, entered, f);
         }
     }
@@ -1464,10 +1478,12 @@ mod tests {
     }
 
     /// Two aliases per level make a compact acyclic graph whose route count
-    /// doubles per level. Each real directory is walked once, so the CSS file
-    /// at the end is reached by one route rather than one per route to it.
+    /// doubles per level. A real directory is walked by the first route that
+    /// reaches it and by its own path, so the CSS file at the end is reached by
+    /// two routes rather than one per route to it, and the tree's own path to
+    /// it is one of them.
     #[test]
-    fn a_walk_enters_each_link_target_once() {
+    fn a_walk_costs_one_route_per_real_directory() {
         const DEPTH: usize = 12;
         let t = tempfile::tempdir().unwrap();
         let t = t.path().canonicalize().unwrap();
@@ -1492,13 +1508,75 @@ mod tests {
                 }
             })
         });
-        assert_eq!(css.len(), 1, "{css:?}");
-        // Every real directory is a directory of the walk once.
+        assert!(css.contains(&level(DEPTH).join("a.css")), "{css:?}");
+        assert!(css.len() <= 2, "{css:?}");
+        // Every real directory is a directory of the walk, and no directory is
+        // walked more than twice: by the first route to it and by its own path.
         let mut dirs = Vec::new();
         with_fs(&fs, || {
             walk_dirs(&t.join("src"), &mut |d| dirs.push(d.to_path_buf()))
         });
-        assert_eq!(dirs.len(), DEPTH + 2, "{dirs:?}");
+        for i in 0..=DEPTH {
+            assert!(dirs.contains(&level(i)), "{dirs:?}");
+        }
+        assert!(dirs.len() <= 2 * (DEPTH + 1) + 1, "{}", dirs.len());
+    }
+
+    /// A workspace is discovered by the paths of the tree, so a directory an
+    /// alias route reached first is still a directory of the walk: `packages/a`
+    /// is one whatever else leads to it.
+    #[test]
+    fn a_walk_keeps_a_real_directory_a_link_reached_first() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "packages/a/package.json");
+        // (Sorts before `packages`, so the alias route gets there first.)
+        std::fs::create_dir_all(t.join("attic")).unwrap();
+        turborepo_trace_core::os::symlink("../packages/a", t.join("attic/a")).unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut dirs = Vec::new();
+        with_fs(&fs, || walk_dirs(&t, &mut |d| dirs.push(d.to_path_buf())));
+        assert!(dirs.contains(&t.join("attic/a")), "{dirs:?}");
+        assert!(dirs.contains(&t.join("packages/a")), "{dirs:?}");
+    }
+
+    /// A route the depth limit stops before it walks anything claims no
+    /// directory, so the same target met again by a shorter route is walked.
+    #[test]
+    fn a_route_the_depth_limit_stops_does_not_claim_its_target() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        let root = t.join("src");
+        touch(&t, "target/a.css");
+        let to_target = |dir: &Path| {
+            let mut rel = PathBuf::new();
+            for _ in dir.strip_prefix(&root).unwrap().components() {
+                rel.push("..");
+            }
+            rel.push("..");
+            rel.push("target");
+            rel
+        };
+        // A link at the last depth the walk still lists: what is below it is
+        // never walked.
+        let mut deep = root.join("a");
+        for i in 1..MAX_DEPTH {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        turborepo_trace_core::os::symlink(to_target(&deep), deep.join("x")).unwrap();
+        std::fs::create_dir_all(root.join("z")).unwrap();
+        turborepo_trace_core::os::symlink(to_target(&root.join("z")), root.join("z/y")).unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut css = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&root, &mut |p| {
+                if p.extension().is_some_and(|e| e == "css") {
+                    css.push(p.to_path_buf());
+                }
+            })
+        });
+        assert_eq!(css, [root.join("z/y/a.css")], "{css:?}");
     }
 
     #[test]
