@@ -1,7 +1,5 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::{
@@ -11,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::setup;
+use crate::common::setup;
 
 /// Count the number of marker files in a package's `.markers` directory.
 /// Each run of the build script creates a new marker file.
@@ -113,7 +111,7 @@ fn spawn_turbo_watch_with_tasks_and_stdio(
     for task in tasks {
         cmd.arg(task);
     }
-    for key in common::ambient_turbo_env_keys() {
+    for key in crate::common::ambient_turbo_env_keys() {
         cmd.env_remove(&key);
     }
     cmd.env("TURBO_GLOBAL_WARNING_DISABLED", "1")
@@ -250,8 +248,8 @@ fn retry_observed_change(
     let readme = test_dir.join(format!("packages/{pkg}/README.md"));
     for attempt in 0..max_attempts {
         fs::write(&readme, format!("# {description} (attempt {attempt})\n")).unwrap();
-        common::git(test_dir, &["add", "."]);
-        common::git(
+        crate::common::git(test_dir, &["add", "."]);
+        crate::common::git(
             test_dir,
             &[
                 "commit",
@@ -291,8 +289,8 @@ fn setup_watch_test() -> (tempfile::TempDir, PathBuf) {
     gi.push_str(".markers/\n");
     fs::write(&gitignore, gi).unwrap();
 
-    common::git(&test_dir, &["add", "."]);
-    common::git(
+    crate::common::git(&test_dir, &["add", "."]);
+    crate::common::git(
         &test_dir,
         &["commit", "-m", "add markers ignore", "--quiet"],
     );
@@ -352,8 +350,8 @@ console.log(`pkg-a build #${count}`);
     )
     .unwrap();
 
-    common::git(&test_dir, &["add", "."]);
-    common::git(
+    crate::common::git(&test_dir, &["add", "."]);
+    crate::common::git(
         &test_dir,
         &[
             "commit",
@@ -438,8 +436,8 @@ fn setup_watch_turbo_root_input_test() -> (tempfile::TempDir, PathBuf) {
     )
     .unwrap();
 
-    common::git(&test_dir, &["add", "."]);
-    common::git(
+    crate::common::git(&test_dir, &["add", "."]);
+    crate::common::git(
         &test_dir,
         &[
             "commit",
@@ -468,8 +466,8 @@ fn watch_task_inputs_reruns_on_turbo_root_input_without_root_tasks() {
             format!("{{\"v\":{}}}\n", 2 + attempt),
         )
         .unwrap();
-        common::git(&test_dir, &["add", "."]);
-        common::git(&test_dir, &["commit", "-m", "change schema", "--quiet"]);
+        crate::common::git(&test_dir, &["add", "."]);
+        crate::common::git(&test_dir, &["commit", "-m", "change schema", "--quiet"]);
         after = wait_for_markers(&test_dir, "a", before + 1, Duration::from_secs(15));
         if after > before {
             break;
@@ -505,8 +503,8 @@ fn watch_new_package_builds_and_rebuilds_on_source_and_dependency_changes() {
         fs::create_dir(package_dir.join("src")).unwrap();
         fs::rename(package_dir.join("src.js"), package_dir.join("src/src.js")).unwrap();
     }
-    common::git(&test_dir, &["add", "."]);
-    common::git(
+    crate::common::git(&test_dir, &["add", "."]);
+    crate::common::git(
         &test_dir,
         &["commit", "-m", "configure source inputs", "--quiet"],
     );
@@ -546,8 +544,8 @@ fn watch_new_package_builds_and_rebuilds_on_source_and_dependency_changes() {
 "#,
     )
     .unwrap();
-    common::git(&test_dir, &["add", "."]);
-    common::git(&test_dir, &["commit", "-m", "add package c", "--quiet"]);
+    crate::common::git(&test_dir, &["add", "."]);
+    crate::common::git(&test_dir, &["commit", "-m", "add package c", "--quiet"]);
 
     let c_initial = wait_for_markers(&test_dir, "c", 1, Duration::from_secs(30));
     assert!(
@@ -560,8 +558,8 @@ fn watch_new_package_builds_and_rebuilds_on_source_and_dependency_changes() {
         "module.exports = { c: 2 };\n",
     )
     .unwrap();
-    common::git(&test_dir, &["add", "."]);
-    common::git(
+    crate::common::git(&test_dir, &["add", "."]);
+    crate::common::git(
         &test_dir,
         &["commit", "-m", "change package c source", "--quiet"],
     );
@@ -577,8 +575,8 @@ fn watch_new_package_builds_and_rebuilds_on_source_and_dependency_changes() {
         "module.exports = { a: 2 };\n",
     )
     .unwrap();
-    common::git(&test_dir, &["add", "."]);
-    common::git(
+    crate::common::git(&test_dir, &["add", "."]);
+    crate::common::git(
         &test_dir,
         &["commit", "-m", "change package a source", "--quiet"],
     );
@@ -759,8 +757,8 @@ fn setup_watch_deps_test() -> (tempfile::TempDir, PathBuf) {
     gi.push_str(".markers/\n");
     fs::write(&gitignore, gi).unwrap();
 
-    common::git(&test_dir, &["add", "."]);
-    common::git(
+    crate::common::git(&test_dir, &["add", "."]);
+    crate::common::git(
         &test_dir,
         &["commit", "-m", "add markers ignore", "--quiet"],
     );
@@ -837,8 +835,8 @@ fn watch_persistent_tasks_skipped_on_build_failure() {
         .unwrap();
     }
 
-    common::git(&test_dir, &["add", "."]);
-    common::git(&test_dir, &["commit", "-m", "make builds fail", "--quiet"]);
+    crate::common::git(&test_dir, &["add", "."]);
+    crate::common::git(&test_dir, &["commit", "-m", "make builds fail", "--quiet"]);
 
     let guard = WatchGuard::new(spawn_turbo_watch_with_tasks(&test_dir, &["dev"]));
 
@@ -999,8 +997,8 @@ fn setup_slow_build_test() -> (tempfile::TempDir, PathBuf) {
     )
     .unwrap();
 
-    common::git(&test_dir, &["add", "."]);
-    common::git(&test_dir, &["commit", "-m", "slow build setup", "--quiet"]);
+    crate::common::git(&test_dir, &["add", "."]);
+    crate::common::git(&test_dir, &["commit", "-m", "slow build setup", "--quiet"]);
 
     (tempdir, test_dir)
 }
@@ -1030,8 +1028,8 @@ fn watch_edit_during_build_triggers_rebuild() {
     // Trigger a new slow build of `a` so we have a known in-progress build.
     let src_a = test_dir.join("packages/a/src.js");
     fs::write(&src_a, "module.exports = { a: 'trigger-slow-rebuild' };\n").unwrap();
-    common::git(&test_dir, &["add", "."]);
-    common::git(
+    crate::common::git(&test_dir, &["add", "."]);
+    crate::common::git(
         &test_dir,
         &["commit", "-m", "trigger slow rebuild of a", "--quiet"],
     );
@@ -1068,8 +1066,8 @@ fn watch_rapid_edits_produce_single_rebuild() {
         ),
     )
     .unwrap();
-    common::git(&test_dir, &["add", "."]);
-    common::git(
+    crate::common::git(&test_dir, &["add", "."]);
+    crate::common::git(
         &test_dir,
         &["commit", "-m", "add build completion markers", "--quiet"],
     );
@@ -1150,14 +1148,14 @@ fn watch_no_concurrent_builds_of_same_package() {
     let src_file = test_dir.join("packages/a/src.js");
 
     fs::write(&src_file, "module.exports = { a: 'first-edit' };\n").unwrap();
-    common::git(&test_dir, &["add", "."]);
-    common::git(&test_dir, &["commit", "-m", "first edit", "--quiet"]);
+    crate::common::git(&test_dir, &["add", "."]);
+    crate::common::git(&test_dir, &["commit", "-m", "first edit", "--quiet"]);
     wait_for_markers(&test_dir, "a", 2, Duration::from_secs(30));
     std::thread::sleep(Duration::from_secs(2));
 
     fs::write(&src_file, "module.exports = { a: 'second-edit' };\n").unwrap();
-    common::git(&test_dir, &["add", "."]);
-    common::git(&test_dir, &["commit", "-m", "second edit", "--quiet"]);
+    crate::common::git(&test_dir, &["add", "."]);
+    crate::common::git(&test_dir, &["commit", "-m", "second edit", "--quiet"]);
     wait_for_markers(&test_dir, "a", 3, Duration::from_secs(30));
 
     drop(guard);
@@ -1240,8 +1238,8 @@ fn setup_watch_mixed_persistent_test() -> (tempfile::TempDir, PathBuf) {
     gi.push_str(".markers/\n");
     fs::write(&gitignore, gi).unwrap();
 
-    common::git(&test_dir, &["add", "."]);
-    common::git(
+    crate::common::git(&test_dir, &["add", "."]);
+    crate::common::git(
         &test_dir,
         &["commit", "-m", "add markers ignore", "--quiet"],
     );
@@ -1304,8 +1302,8 @@ fn watch_interruptible_persistent_task_restarts_on_file_change() {
         let value = 42 + attempt;
         fs::write(&src_file, format!("module.exports = {{ a: {value} }};\n")).unwrap();
 
-        common::git(&test_dir, &["add", "."]);
-        common::git(
+        crate::common::git(&test_dir, &["add", "."]);
+        crate::common::git(
             &test_dir,
             &[
                 "commit",

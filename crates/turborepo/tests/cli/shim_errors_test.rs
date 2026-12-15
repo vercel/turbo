@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::turbo_command;
+use crate::common::turbo_command;
 
 #[test]
 fn test_cwd_no_value() {
