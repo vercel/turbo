@@ -26,6 +26,7 @@
 
 use std::{
     collections::BTreeMap,
+    ops::Range,
     path::{Path, PathBuf},
 };
 
@@ -63,6 +64,7 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
             heredocs: Vec::new(),
             depth: 0,
             arrays: BTreeMap::new(),
+            expanded: 0,
         },
         env: env.clone(),
         out: Vec::new(),
@@ -122,6 +124,8 @@ struct Lexer {
     /// contents are not known (an element assignment, an append to an
     /// unknown array, too many literals).
     arrays: BTreeMap<String, Option<Vec<Vec<Word>>>>,
+    /// Bytes of expanded values written into words so far ([`MAX_EXPANSION`]).
+    expanded: usize,
 }
 
 const MAX_NEST: usize = 64;
@@ -129,6 +133,16 @@ const MAX_NEST: usize = 64;
 const MAX_SUBST: usize = 4;
 /// Maximum number of literals tracked for one array name.
 const MAX_ARRAY_LITERALS: usize = 8;
+/// Most bytes expanding a known variable may add to one word. A word is one
+/// argument, a path or a flag; sequential assignments that duplicate a value
+/// (`A=$A$A`) would otherwise grow it exponentially from a few hundred bytes
+/// of source. Past it the word keeps its source text and is dynamic.
+const MAX_WORD: usize = 4 * 1024;
+/// Most bytes one parse copies out of the environment. Each assignment of a
+/// duplicated value hands the next expansion a value no bigger than
+/// [`MAX_WORD`], but the copies still add up, so the parse as a whole is
+/// bounded too. Real scripts expand a few dozen values of a few dozen bytes.
+const MAX_EXPANSION: usize = 64 * 1024;
 
 impl Lexer {
     fn peek(&self) -> Option<char> {
@@ -429,6 +443,7 @@ impl Lexer {
             heredocs: Vec::new(),
             depth: self.depth + 1,
             arrays: BTreeMap::new(),
+            expanded: 0,
         };
         let mut words = Vec::new();
         loop {
@@ -497,6 +512,7 @@ impl Lexer {
                 heredocs: Vec::new(),
                 depth: self.depth + 1,
                 arrays: BTreeMap::new(),
+                expanded: 0,
             },
             env: env.clone(),
             out: Vec::new(),
@@ -728,8 +744,8 @@ impl Lexer {
                 '~' if self.i == first => {
                     match env.get("HOME") {
                         Some(h) => {
-                            w.text.push_str(h);
-                            w.explicit = false;
+                            let src = self.i..self.i + 1;
+                            self.expand(&mut w, h, src);
                         }
                         None => {
                             w.dynamic = true;
@@ -814,8 +830,7 @@ impl Lexer {
                         .iter()
                         .collect();
                     if let Some(dir) = self.directory_of(&inner, env) {
-                        w.text.push_str(&dir);
-                        w.explicit = false;
+                        self.expand(w, &dir, a..self.i);
                         return;
                     }
                 }
@@ -845,18 +860,14 @@ impl Lexer {
                     .unwrap_or(inner.len());
                 let name = &inner[..name_end];
                 let rest = &inner[name_end..];
-                let val = env.get(name).cloned();
+                let val = env.get(name);
                 match (val, rest) {
-                    (Some(v), "") => {
-                        w.text.push_str(&v);
-                        w.explicit = false;
-                    }
+                    (Some(v), "") => self.expand(w, v, a..self.i),
                     (Some(v), r) if r.starts_with(":-") || r.starts_with('-') => {
                         if v.is_empty() && r.starts_with(":-") {
                             w.text.push_str(r.trim_start_matches(":-"));
                         } else {
-                            w.text.push_str(&v);
-                            w.explicit = false;
+                            self.expand(w, v, a..self.i);
                         }
                     }
                     _ => {
@@ -878,10 +889,7 @@ impl Lexer {
                 }
                 let name: String = self.s[b..self.i].iter().collect();
                 match env.get(&name) {
-                    Some(v) => {
-                        w.text.push_str(v);
-                        w.explicit = false;
-                    }
+                    Some(v) => self.expand(w, v, a..self.i),
                     None => {
                         self.issue(format!("unknown variable `${name}`"));
                         w.text.push('$');
@@ -903,6 +911,32 @@ impl Lexer {
             }
             _ => w.text.push('$'),
         }
+    }
+
+    /// Appends the expanded value `v` to `w`, keeping the source text
+    /// `self.s[src]` in its place once the word ([`MAX_WORD`]) or this parse
+    /// ([`MAX_EXPANSION`]) is past its budget. The word is then dynamic: the
+    /// shell may expand it to anything, so the parser stops copying the value
+    /// and reports it as a shell uncertainty.
+    fn expand(&mut self, w: &mut Word, v: &str, src: Range<usize>) {
+        let fits_word = w.text.len().saturating_add(v.len()) <= MAX_WORD;
+        if fits_word && self.expanded.saturating_add(v.len()) <= MAX_EXPANSION {
+            self.expanded += v.len();
+            w.text.push_str(v);
+            w.explicit = false;
+            return;
+        }
+        if fits_word {
+            self.issue(format!(
+                "expanded values past {MAX_EXPANSION} bytes in one command line"
+            ));
+        } else {
+            self.issue(format!("an expanded word past {MAX_WORD} bytes"));
+        }
+        let src = src.start.min(self.s.len())..src.end.min(self.s.len());
+        w.text.extend(&self.s[src]);
+        w.dynamic = true;
+        w.explicit = false;
     }
 }
 
@@ -1539,5 +1573,39 @@ mod tests {
             assert_eq!(parsed.commands.len(), 1, "{ws:?}");
             assert_eq!(parsed.commands[0].argv.len(), 3, "{ws:?}");
         }
+    }
+
+    /// Sequential assignments that duplicate a value (`A=$A$A`) stop at the
+    /// expansion budget instead of growing the value exponentially. The
+    /// variable is no longer known afterwards, so a later `$A` stays dynamic.
+    #[test]
+    fn expansion_past_the_budget_is_dynamic() {
+        let mut src = String::from("A=0123456789");
+        for _ in 0..20 {
+            src.push_str("; A=$A$A");
+        }
+        src.push_str("; tsc --outDir $A");
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.program(), Some("tsc"));
+        assert_eq!(argv(c), ["tsc", "--outDir", "$A"]);
+        assert!(c.argv[2].dynamic);
+        assert!(
+            r.uncertainties
+                .iter()
+                .any(|u| u.detail.contains("expanded word past")),
+            "{:?}",
+            r.uncertainties
+        );
+        // The assignment whose expansion ran out is not kept either.
+        assert!(
+            r.uncertainties
+                .iter()
+                .any(|u| u.detail.contains("unknown variable `$A`"))
+        );
+        // An expansion that fits is unaffected.
+        let r = p("B=out; tsc --outDir $B/dist");
+        assert_eq!(argv(&r.commands[0]), ["tsc", "--outDir", "out/dist"]);
+        assert!(r.uncertainties.is_empty());
     }
 }
