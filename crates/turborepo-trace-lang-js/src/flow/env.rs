@@ -713,12 +713,12 @@ fn top_functions<'a>(program: &'a Program<'a>, text: &str) -> Vec<TopFn<'a>> {
     }
     // The functions by name: `named` above and the call graph below both look
     // them up, and a file can hold one entry per top-level function.
-    let mut index: HashMap<&'a str, Vec<usize>> = HashMap::new();
+    let mut index: HashMap<&'a str, usize> = HashMap::new();
     for (i, f) in out.iter().enumerate() {
-        index.entry(f.name).or_default().push(i);
+        index.entry(f.name).or_insert(i);
     }
     for (local, exported) in named {
-        if let Some(&i) = index.get(local).and_then(|is| is.first())
+        if let Some(&i) = index.get(local)
             && !out[i].exports.contains(&exported)
         {
             out[i].exports.push(exported);
@@ -726,15 +726,16 @@ fn top_functions<'a>(program: &'a Program<'a>, text: &str) -> Vec<TopFn<'a>> {
     }
     // Functions that read the environment, directly or through another function of
     // the file (by name, textually: a cheap filter, the evaluation decides).
-    // Each body is read once to build the file's call graph and reachability
-    // then walks the reverse edges, so the pass is linear in the file: following
-    // a delegation chain one link per round over every body is cubic in the
-    // number of functions.
+    // Each body is read once for the names it calls and reachability walks the
+    // callers of those names, so the pass is linear in the file: a delegation
+    // chain followed one link per round over every body is cubic in the number
+    // of functions, and an edge to every function of a called name is quadratic
+    // in them.
     let body = |f: &TopFn<'a>| -> &str {
         let sp = f.f.span();
         text.get(sp.start as usize..sp.end as usize).unwrap_or("")
     };
-    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); out.len()];
+    let mut callers: HashMap<&'a str, Vec<usize>> = HashMap::new();
     let mut envish: Vec<usize> = Vec::new();
     for (i, f) in out.iter_mut().enumerate() {
         if i >= MAX_HELPER_FNS {
@@ -750,21 +751,25 @@ fn top_functions<'a>(program: &'a Program<'a>, text: &str) -> Vec<TopFn<'a>> {
             envish.push(i);
             continue;
         }
-        // Every name the body calls, in one pass over it, is an edge to the
-        // function of that name. Only the functions that do not read the
-        // environment themselves need their edges.
+        // Every name the body calls, in one pass over it, is an edge on the
+        // name, not on each function that has it. Only the functions that do
+        // not read the environment themselves need their edges.
         called(b, |name| {
-            for &j in index.get(name).into_iter().flatten() {
-                callers[j].push(i);
+            if let Some((&name, _)) = index.get_key_value(name) {
+                callers.entry(name).or_default().push(i);
             }
         });
     }
     // Environment reachability along the reverse edges: a function that calls
-    // one that reads the environment reads it too. A function is marked once
-    // and its callers walked once, so the propagation is linear in the calls of
-    // the file.
+    // one that reads the environment reads it too. A name's callers are walked
+    // once, when a function of that name is found to read the environment, so
+    // the propagation is linear in the calls of the file.
     while let Some(j) = envish.pop() {
-        for &i in &callers[j] {
+        let name = out[j].name;
+        let Some(cs) = callers.remove(name) else {
+            continue;
+        };
+        for i in cs {
             if !out[i].envish {
                 out[i].envish = true;
                 envish.push(i);
@@ -782,14 +787,21 @@ fn called(b: &str, mut f: impl FnMut(&str)) {
     while let Some(open) = memchr::memchr(b'(', &bytes[at..]) {
         let open = at + open;
         let mut start = open;
-        while start > 0 && is_ident_byte(bytes[start - 1]) {
-            start -= 1;
+        for (i, c) in b[..open].char_indices().rev() {
+            if !is_ident_char(c) {
+                break;
+            }
+            start = i;
         }
         if start < open {
             f(&b[start..open]);
         }
         at = open + 1;
     }
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
 }
 
 fn is_ident_byte(b: u8) -> bool {

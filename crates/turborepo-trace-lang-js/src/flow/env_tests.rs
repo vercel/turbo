@@ -401,3 +401,57 @@ fn helper_discovery_follows_calls_through_the_budget() {
         )])
     );
 }
+
+/// Thousands of declarations of one name cost discovery no more than the same
+/// file with every declaration named apart: each is one caller of the name,
+/// not an edge to every declaration that has it.
+#[test]
+fn same_named_functions_do_not_multiply_edges() {
+    let file = |same: bool| {
+        let mut src = String::new();
+        for i in 0..20_000 {
+            let name = if same {
+                String::from("samefn")
+            } else {
+                format!("f{i:05}")
+            };
+            src.push_str(&format!("function {name}(): string;\n"));
+        }
+        src.push_str(if same {
+            "function samefn(): string { return process.env[x] ?? 'none'; }\nexport function \
+             read(x: string): string { return samefn(x); }\n"
+        } else {
+            "function impl(): string { return process.env[x] ?? 'none'; }\nexport function read(x: \
+             string): string { return impl(x); }\n"
+        });
+        src
+    };
+    let timed = |src: &str| {
+        let start = std::time::Instant::now();
+        let _ = facts("overloads.ts", src);
+        start.elapsed()
+    };
+    let same = timed(&file(true));
+    let apart = timed(&file(false));
+    assert!(
+        same < apart * 3 + std::time::Duration::from_secs(1),
+        "same-named {same:?}, named apart {apart:?}"
+    );
+}
+
+/// A delegating function with a non-ASCII name is followed like any other.
+#[test]
+fn helper_discovery_follows_a_unicode_name() {
+    let fs = facts(
+        "uni.ts",
+        "function 読む(k: string): string { return process.env[k] ?? 'none'; }\nexport function \
+         read(k: string): string { return 読む(k); }\n",
+    );
+    assert_eq!(
+        helper(&fs, "read").map(|v| v.alts.clone()),
+        Some(vec![
+            term(EnvBase::Str, vec![EnvPart::Var(EnvName::Arg(0))]),
+            lit("none"),
+        ])
+    );
+}
