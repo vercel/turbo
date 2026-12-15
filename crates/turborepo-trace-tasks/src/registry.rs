@@ -106,7 +106,7 @@ const MAX_COMMANDS: usize = 1024;
 ///
 /// A script of thousands of distinct absolute path arguments grows this list
 /// with the manifest; a real command names a few. Past the bound the task is
-/// uncertain and its whole package covers what the rest may name.
+/// uncertain and its whole repository covers what the rest may name.
 const MAX_WRITTEN: usize = 1024;
 
 /// What one recognition tree may spend on dispatch: how deep one command
@@ -207,6 +207,12 @@ impl RecognizeCx<'_> {
     /// an input.
     pub fn whole_package(&self, out: &mut TaskSpec, reason: &str) {
         out.membership(self.package_root, "**", reason);
+    }
+
+    /// Adds the conservative fallback for a name that may be any file of the
+    /// repository: every file in the repository is an input.
+    pub fn whole_repo(&self, out: &mut TaskSpec, reason: &str) {
+        out.membership(self.repo_root, "**", reason);
     }
 }
 
@@ -759,7 +765,7 @@ impl Registry {
                          not recorded as written"
                     ),
                 );
-                cx.whole_package(
+                cx.whole_repo(
                     out,
                     &format!("more than {MAX_WRITTEN} absolute paths written"),
                 );

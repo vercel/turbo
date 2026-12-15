@@ -80,6 +80,48 @@ fn many_absolute_arguments_stay_bounded() {
     );
 }
 
+/// Paths past the written-path bound may be files of any package: the fallback
+/// covers the repository, not just the task's own package.
+#[test]
+fn exhausted_written_paths_cover_the_whole_repository() {
+    let repo = Path::new("/repo");
+    let app = repo.join("packages/app");
+    let env = BTreeMap::new();
+    let mut script = String::from("cat");
+    for i in 0..=1024 {
+        script.push_str(&format!(" /outside/p{i}"));
+    }
+    script.push_str(" /app/packages/shared/data.json");
+    let cmd = shell::parse(&script, &app, &env).commands.remove(0);
+    let cx = RecognizeCx {
+        repo_root: repo,
+        package_root: &app,
+        env: &env,
+        task_name: None,
+        scripts: &[],
+        depth: 0,
+        budget: &Budget::default(),
+    };
+    let mut out = TaskSpec::default();
+    let rep = registry().recognize(&cmd, &cx, &mut out);
+    out.normalize();
+    assert_eq!(rep.recognition, Recognition::Partial);
+    assert!(
+        out.memberships
+            .iter()
+            .any(|m| m.dir == repo && m.pattern == "**"),
+        "the fallback is the whole repository: {:?}",
+        out.memberships
+    );
+    assert!(
+        out.uncertainties
+            .iter()
+            .any(|u| u.detail.contains("absolute paths written")),
+        "{:?}",
+        out.uncertainties
+    );
+}
+
 /// The same path written several ways by one command is recorded once; a path
 /// the command did not spell out, but produced by expanding a variable or
 /// tilde, is not recorded as written.
