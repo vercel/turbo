@@ -114,6 +114,24 @@ fn resolved_single_package(requested: bool, graph: &PackageGraph) -> bool {
     graph.resolved_single_package(requested)
 }
 
+/// Resolve CLI selectors against the current inventory. Re-read the original
+/// requests on each lazy graph pass and preserve unknown packages for engine
+/// errors.
+fn requested_tasks<'a>(
+    graph: &'a PackageGraph,
+    requests: &'a [String],
+) -> impl Iterator<Item = TaskName<'a>> {
+    requests
+        .iter()
+        .flat_map(|request| TaskName::from(request.as_str()).resolve_packages(graph))
+}
+
+fn requested_package_tasks(graph: &PackageGraph, requests: &[String]) -> HashSet<TaskId<'static>> {
+    requested_tasks(graph, requests)
+        .filter_map(|task| task.task_id().map(TaskId::into_owned))
+        .collect()
+}
+
 fn build_repo_context(input: RepoContextInput) -> Arc<RepoContext> {
     Arc::new(RepoContext {
         repo_root: input.repo_root,
@@ -319,6 +337,12 @@ fn apply_configured_read_only(status: RemoteCacheStatus, remote_write: bool) -> 
 }
 
 fn map_api_error_to_status(err: turborepo_api_client::Error) -> RemoteCacheStatus {
+    use RemoteCacheUnavailableReason::AuthenticationFailed;
+
+    if err.is_auth_rejection() {
+        return RemoteCacheStatus::Unavailable(AuthenticationFailed);
+    }
+
     match &err {
         turborepo_api_client::Error::SavedVercelCredentialDestination => {
             RemoteCacheStatus::Unavailable(
@@ -330,12 +354,11 @@ fn map_api_error_to_status(err: turborepo_api_client::Error) -> RemoteCacheStatu
         }
         turborepo_api_client::Error::ReqwestError(e) => {
             if let Some(status) = e.status() {
-                if status == reqwest::StatusCode::UNAUTHORIZED
-                    || status == reqwest::StatusCode::FORBIDDEN
-                {
-                    return RemoteCacheStatus::Unavailable(
-                        RemoteCacheUnavailableReason::AuthenticationFailed,
-                    );
+                // A bare 401 is reported as an authentication failure here, but
+                // it is not a rejection: the cache turns a rejection into a
+                // permanent disable, which a missing header must not cause.
+                if status == reqwest::StatusCode::UNAUTHORIZED {
+                    return RemoteCacheStatus::Unavailable(AuthenticationFailed);
                 }
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     return RemoteCacheStatus::Unavailable(
@@ -349,12 +372,6 @@ fn map_api_error_to_status(err: turborepo_api_client::Error) -> RemoteCacheStatu
                 }
             }
             RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::CouldNotConnect)
-        }
-        turborepo_api_client::Error::InvalidToken { .. } => {
-            RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::AuthenticationFailed)
-        }
-        turborepo_api_client::Error::ForbiddenToken { .. } => {
-            RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::AuthenticationFailed)
         }
         turborepo_api_client::Error::CacheDisabled { status, .. } => {
             use turborepo_vercel_api::CachingStatus;
@@ -909,9 +926,9 @@ impl RunBuilder {
             FilterMode::ExplicitSelection => false,
         };
 
+        let task_names: Vec<_> = requested_tasks(pkg_dep_graph, &opts.run_opts.tasks).collect();
         if should_include_root_tasks {
-            for target in opts.run_opts.tasks.iter() {
-                let mut task_name = TaskName::from(target.as_str());
+            for mut task_name in task_names.iter().cloned() {
                 if !task_name.is_package_task() {
                     task_name = task_name.into_root_task()
                 }
@@ -931,12 +948,6 @@ impl RunBuilder {
         if matches!(filter_mode, FilterMode::AllPackages) {
             // When all tasks use package#task syntax, we can narrow the package
             // set to only the referenced packages rather than the entire monorepo.
-            let task_names: Vec<TaskName> = opts
-                .run_opts
-                .tasks
-                .iter()
-                .map(|t| TaskName::from(t.as_str()))
-                .collect();
             let all_package_qualified =
                 !task_names.is_empty() && task_names.iter().all(|t| t.is_package_task());
             if all_package_qualified {
@@ -953,12 +964,11 @@ impl RunBuilder {
         // Packages referenced by `pkg#task` CLI args are direct task graph
         // entry points regardless of --filter. Add them to filtered_pkgs so
         // the engine builder iterates their workspace.
-        for task_str in &opts.run_opts.tasks {
-            let task_name = TaskName::from(task_str.as_str());
+        for task_name in task_names {
             if let Some(pkg) = task_name.package() {
                 filtered_pkgs.entry(PackageName::from(pkg)).or_insert(
                     PackageInclusionReason::IncludedByFilter {
-                        filters: vec![task_str.clone()],
+                        filters: vec![task_name.to_string()],
                     },
                 );
             }
@@ -1835,17 +1845,8 @@ impl RunBuilder {
             task_namespace_packages.iter(),
             filter_mode,
         );
-        let explicitly_requested_tasks: HashSet<_> = self
-            .opts
-            .run_opts
-            .tasks
-            .iter()
-            .filter_map(|task| {
-                TaskName::from(task.as_str())
-                    .task_id()
-                    .map(TaskId::into_owned)
-            })
-            .collect();
+        let explicitly_requested_tasks =
+            requested_package_tasks(pkg_dep_graph, &self.opts.run_opts.tasks);
         scoped_entrypoint_exclusions
             .retain(|task_id| !explicitly_requested_tasks.contains(task_id));
 
@@ -2070,17 +2071,7 @@ impl RunBuilder {
                     })
             };
 
-            let package_tasks: HashSet<_> = self
-                .opts
-                .run_opts
-                .tasks
-                .iter()
-                .filter_map(|task| {
-                    TaskName::from(task.as_str())
-                        .task_id()
-                        .map(TaskId::into_owned)
-                })
-                .collect();
+            let package_tasks = requested_package_tasks(&pkg_dep_graph, &self.opts.run_opts.tasks);
             engine = turborepo_task_filter::filter_engine_to_tasks_with_context(
                 engine,
                 &selectors,
@@ -2681,8 +2672,7 @@ impl RunBuilder {
     ) -> TaskEntrypointSelection {
         let mut selection = TaskEntrypointSelection::default();
 
-        for requested in &self.opts.run_opts.tasks {
-            let task = TaskName::from(requested.as_str());
+        for task in requested_tasks(pkg_dep_graph, &self.opts.run_opts.tasks) {
             if let Some(task_id) = task.task_id().map(TaskId::into_owned) {
                 if engine.task_definition(&task_id).is_some() {
                     selection.candidates.insert(task_id.clone());
@@ -2757,17 +2747,7 @@ impl RunBuilder {
         pkg_dep_graph: &PackageGraph,
         filter_mode: &FilterMode,
     ) -> RunEngine {
-        let package_tasks: HashSet<_> = self
-            .opts
-            .run_opts
-            .tasks
-            .iter()
-            .filter_map(|task| {
-                TaskName::from(task.as_str())
-                    .task_id()
-                    .map(TaskId::into_owned)
-            })
-            .collect();
+        let package_tasks = requested_package_tasks(pkg_dep_graph, &self.opts.run_opts.tasks);
         let mut exclusions = HashSet::new();
         for requested in &self.opts.run_opts.tasks {
             let task = TaskName::from(requested.as_str());
@@ -2831,10 +2811,8 @@ impl RunBuilder {
         turbo_json_loader: &impl turborepo_engine::TurboJsonLoader,
         environment: &EnvironmentVariableMap,
     ) -> Result<(RunEngine, HashSet<ToolchainId>), Error> {
-        let tasks = self.opts.run_opts.tasks.iter().map(|task| {
-            // TODO: Pull span info from command
-            Spanned::new(TaskName::from(task.as_str()).into_owned())
-        });
+        let tasks = requested_tasks(pkg_dep_graph, &self.opts.run_opts.tasks)
+            .map(|task| Spanned::new(task.into_owned()));
         // Inverse of global_deps_for_hash: when globalConfiguration is on,
         // global deps are embedded in per-task inputs via prepend_global_inputs.
         let global_deps_for_task_inputs = if self.opts.future_flags.global_configuration {
@@ -3400,10 +3378,7 @@ mod origins_match_tests {
         assert!(context.turbo_json_loader.load(&PackageName::Root).is_ok());
     }
 
-    #[tokio::test]
-    async fn repo_context_accepts_injected_mixed_toolchain_package_graph() {
-        let temp_dir = tempfile::TempDir::new().unwrap();
-        let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
+    async fn mixed_graph(repo_root: &AbsoluteSystemPath, js_name: &str) -> Arc<PackageGraph> {
         let write = |relative: &[&str], contents: &str| {
             let path = repo_root.join_components(relative);
             std::fs::create_dir_all(path.parent().unwrap().as_std_path()).unwrap();
@@ -3438,24 +3413,76 @@ mod origins_match_tests {
         );
 
         let js_package_path = repo_root.join_components(&["packages", "web", "package.json"]);
-        let package_graph =
-            PackageGraph::builder_optional(&repo_root, Some(PackageJson::default()))
-                .with_package_discovery(MockDiscovery)
-                .with_package_jsons(Some(HashMap::from([(
-                    js_package_path,
-                    PackageJson {
-                        name: Some(turborepo_errors::Spanned::new("web".to_string())),
-                        ..Default::default()
-                    },
-                )])))
-                .with_cargo()
-                .with_go()
-                .with_uv()
-                .build_lazy()
-                .await
-                .unwrap()
-                .into_parts()
-                .0;
+        PackageGraph::builder_optional(repo_root, Some(PackageJson::default()))
+            .with_package_discovery(MockDiscovery)
+            .with_package_jsons(Some(HashMap::from([(
+                js_package_path,
+                PackageJson {
+                    name: Some(turborepo_errors::Spanned::new(js_name.to_string())),
+                    ..Default::default()
+                },
+            )])))
+            .with_cargo()
+            .with_go()
+            .with_uv()
+            .build_lazy()
+            .await
+            .unwrap()
+            .into_parts()
+            .0
+    }
+
+    #[tokio::test]
+    async fn package_task_selectors_choose_canonical_workspaces_and_entrypoints() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
+        let graph = mixed_graph(&repo_root, "rust-app").await;
+        let mut builder = run_builder(&repo_root, &[]);
+        builder.opts.scope_opts.affected_range = None;
+        let scm = SCM::Manual(turborepo_scm::FileHashMode::ContentOnly);
+        let definitions = [
+            "javascript:rust-app",
+            "rust:rust-app",
+            "python-app",
+            "unknown",
+        ]
+        .map(|name| (TaskId::new(name, "test"), TaskDefinition::default()));
+        let engine = task_engine(&definitions, &[]);
+        for (selector, expected) in [
+            ("rust-app", &["javascript:rust-app", "rust:rust-app"][..]),
+            ("javascript:rust-app", &["javascript:rust-app"]),
+            ("rust:rust-app", &["rust:rust-app"]),
+            ("python:python-app", &["python-app"]),
+            ("unknown", &["unknown"]),
+        ] {
+            builder.opts.run_opts.tasks = vec![format!("{selector}#test")];
+            let (packages, _, _) = RunBuilder::calculate_filtered_packages(
+                &repo_root,
+                &builder.opts,
+                &graph,
+                &scm,
+                &TurboJson::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                packages.into_keys().collect::<HashSet<_>>(),
+                expected.iter().copied().map(PackageName::from).collect(),
+                "{selector}"
+            );
+            let expected_ids: HashSet<_> = expected
+                .iter()
+                .map(|pkg| TaskId::new(pkg, "test").into_owned())
+                .collect();
+            let selection = builder.command_task_entrypoints(&engine, &graph, &HashSet::new());
+            assert_eq!(selection.selected, expected_ids, "{selector}");
+        }
+    }
+
+    #[tokio::test]
+    async fn repo_context_accepts_injected_mixed_toolchain_package_graph() {
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
+        let package_graph = mixed_graph(&repo_root, "web").await;
         let context = injected_repo_context(&repo_root, package_graph);
 
         for package in ["web", "rust-app", "go-app", "python-app"] {
@@ -3962,6 +3989,13 @@ mod origins_match_tests {
     fn task_level_affected_filter_matches_root_inputs_without_globalizing_package_json() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
+        // A lockfile that parses keeps external resolution exact, so the root
+        // manifest is not a global-hash fallback.
+        std::fs::write(
+            repo_root.join_component("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+        )
+        .unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("lib-a", "placeholder")]);
         let builder = run_builder(&repo_root, &[]);
         let test_task = TaskId::new("lib-a", "test").into_owned();

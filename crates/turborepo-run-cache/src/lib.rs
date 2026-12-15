@@ -915,6 +915,16 @@ impl TaskCache {
     }
 }
 
+/// Why the config hash that keys [`ConfigCache`] could not be computed. The
+/// hash is derived here, so its failures live here too.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigHashError {
+    #[error("Unable to determine config cache base")]
+    InvalidBase,
+    #[error("Unable to hash config cache inputs")]
+    HashFailed,
+}
+
 /// Cache for configuration files (like task access tracing config).
 #[derive(Clone)]
 pub struct ConfigCache {
@@ -981,27 +991,22 @@ impl ConfigCache {
     pub fn calculate_config_hash(
         scm: &SCM,
         repo_root: &AbsoluteSystemPathBuf,
-    ) -> Result<String, CacheError> {
+    ) -> Result<String, ConfigHashError> {
         // empty path to get all files
-        let anchored_root = match AnchoredSystemPath::new("") {
-            Ok(anchored_root) => anchored_root,
-            Err(_) => return Err(CacheError::ConfigCacheInvalidBase),
-        };
+        let anchored_root =
+            AnchoredSystemPath::new("").map_err(|_| ConfigHashError::InvalidBase)?;
 
         // empty inputs to get all files
         let inputs: Vec<String> = vec![];
-        let hash_object =
-            match scm.get_package_file_hashes(repo_root, anchored_root, &inputs, false, None, None)
-            {
-                Ok(hash_object) => hash_object,
-                Err(_) => return Err(CacheError::ConfigCacheError),
-            };
+        let hash_object = scm
+            .get_package_file_hashes(repo_root, anchored_root, &inputs, false, None, None)
+            .map_err(|_| ConfigHashError::HashFailed)?;
 
         let mut file_hashes: Vec<_> = hash_object.into_iter().collect();
         file_hashes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         FileHashes(file_hashes)
             .try_hash()
-            .map_err(|_| CacheError::ConfigCacheError)
+            .map_err(|_| ConfigHashError::HashFailed)
     }
 }
 

@@ -869,11 +869,11 @@ impl<'a> Gen<'a> {
 
     fn word(&mut self, mode: Mode) -> Word {
         let text = self.word_text(mode);
-        Word {
-            glob: text.contains(['*', '?', '[']) && self.rng.one_in(2),
-            dynamic: self.rng.one_in(12),
-            text,
-        }
+        let mut w = Word::lit(text);
+        w.glob = w.text.contains(['*', '?', '[']) && self.rng.one_in(2);
+        w.dynamic = self.rng.one_in(12);
+        w.explicit = !w.dynamic;
+        w
     }
 
     /// A random command whose program is `program`.

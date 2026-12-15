@@ -226,7 +226,10 @@ impl Token {
         client: &T,
         error: reqwest::Error,
     ) -> Result<bool, Error> {
-        if error.status() == Some(reqwest::StatusCode::FORBIDDEN) {
+        if error
+            .status()
+            .is_some_and(turborepo_api_client::is_auth_rejection_status)
+        {
             // If we can successfully fetch metadata, the token is valid but
             // lacks permission for this operation.
             let _metadata = self.fetch_metadata(client).await?;
@@ -334,19 +337,8 @@ impl Token {
             // An error can mean that we were unable to fetch the cache status, or that the token is
             // forbidden from accessing the cache. A forbidden means we should return a `false`,
             // otherwise we return an actual error.
-            Err(e) => match e {
-                // Check to make sure the code is "forbidden" before returning a `false`.
-                turborepo_api_client::Error::UnknownStatus { code, .. } if code == "forbidden" => {
-                    Ok(false)
-                }
-                // If the entire request fails with 403 also return false
-                turborepo_api_client::Error::ReqwestError(e)
-                    if e.status() == Some(reqwest::StatusCode::FORBIDDEN) =>
-                {
-                    Ok(false)
-                }
-                _ => Err(e.into()),
-            },
+            Err(e) if e.is_auth_rejection() => Ok(false),
+            Err(e) => Err(e.into()),
         }
     }
 
@@ -1239,6 +1231,9 @@ mod tests {
     enum MockErrorType {
         Error,
         Forbidden,
+        /// A 403 with no body to parse, which the API client reports as a
+        /// transport error.
+        RejectedResponse,
     }
     enum MockCachingResponse {
         CachingStatus(bool),
@@ -1333,6 +1328,18 @@ mod tests {
                         backtrace: Backtrace::capture(),
                     })
                 }
+                MockCachingResponse::Error(MockErrorType::RejectedResponse) => {
+                    Err(turborepo_api_client::Error::ReqwestError(
+                        reqwest::Response::from(
+                            http::Response::builder()
+                                .status(reqwest::StatusCode::FORBIDDEN)
+                                .body("")
+                                .unwrap(),
+                        )
+                        .error_for_status()
+                        .unwrap_err(),
+                    ))
+                }
             }
         }
     }
@@ -1360,6 +1367,25 @@ mod tests {
     async fn test_cache_access_denied() {
         let mock = MockCacheClient {
             response: MockCachingResponse::Error(MockErrorType::Forbidden),
+        };
+
+        let token = Token::existing("existing_token".to_string());
+        let team_info = TeamInfo {
+            id: "team_id",
+            slug: "team_slug",
+        };
+
+        let result = token
+            .has_cache_access(&mock, Some(team_info.id), Some(team_info.slug))
+            .await;
+        assert!(result.is_ok());
+        assert!(!result.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_cache_access_denied_by_a_bare_403() {
+        let mock = MockCacheClient {
+            response: MockCachingResponse::Error(MockErrorType::RejectedResponse),
         };
 
         let token = Token::existing("existing_token".to_string());

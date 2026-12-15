@@ -210,7 +210,7 @@ impl ManagedSetup {
     /// workspaces, dependencies and patches; copying it here also preserves it
     /// when there is no JS renderer. Never rewrite lock resolution or
     /// integrity.
-    pub(super) fn copy(&self, prune: &Prune<'_>) -> Result<(), super::Error> {
+    pub(super) fn copy(&self, prune: &Prune) -> Result<(), super::Error> {
         let Some(bytes) = &self.lock_bytes else {
             return Ok(());
         };

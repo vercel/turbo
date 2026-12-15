@@ -184,14 +184,9 @@ pub struct AffectedCmd {
 /// `<hash>-manifest.json`, the hash being 16 hexadecimal digits), or the
 /// temporary file one of them is written as (`.<its name>.<...>.tmp`).
 fn is_cache_entry(name: &str) -> bool {
-    let name = name.strip_prefix('.').unwrap_or(name);
-    let Some((hash, rest)) = name.split_at_checked(16) else {
-        return false;
-    };
-    hash.bytes().all(|b| b.is_ascii_hexdigit())
-        && [".tar.zst", "-meta.json", "-manifest.json"]
-            .iter()
-            .any(|s| rest == *s || (rest.starts_with(s) && rest.ends_with(".tmp")))
+    turborepo_cache::parse_entry_file_name(name).is_some_and(|entry| {
+        entry.hash.len() == 16 && entry.hash.bytes().all(|b| b.is_ascii_hexdigit())
+    })
 }
 
 /// Those of `paths` (relative to `root`) that git does not track: neither in
@@ -2116,12 +2111,21 @@ mod tests {
 
     #[test]
     fn cache_entries_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = turbopath::AbsoluteSystemPath::from_std_path(dir.path()).unwrap();
+        let paths = turborepo_cache::EntryPaths::new(cache_dir, "0123456789abcdef");
+        for path in [paths.archive(), paths.meta(), paths.manifest()] {
+            let name = path.file_name().unwrap();
+            assert!(is_cache_entry(name), "{name}");
+        }
+
         for name in [
             "0123456789abcdef.tar.zst",
             "0123456789abcdef-meta.json",
             "0123456789abcdef-manifest.json",
             ".0123456789abcdef-meta.json.4711.tmp",
             ".0123456789abcdef.tar.zst.4711.3.tmp",
+            ".0123456789abcdef-manifest.json.4711.3.tmp",
         ] {
             assert!(is_cache_entry(name), "{name}");
         }
@@ -2135,6 +2139,11 @@ mod tests {
             "00123456789abcdef.tar.zst",
             "é123456789abcdef.tar.zst",
             "meta.json",
+            ".0123456789abcdef.tar.zst",
+            "0123456789abcdef.tar.zst.4711.tmp",
+            ".0123456789abcdef.tar.zstfoo.tmp",
+            ".0123456789abcdef.tar.zst.tmp",
+            ".0123456789abcdef.tar.zst.notes.tmp",
         ] {
             assert!(!is_cache_entry(name), "{name}");
         }

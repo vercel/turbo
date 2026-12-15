@@ -5,11 +5,65 @@
 //! program declares the families that have moved, and `harness` compiles the
 //! helpers once for all of them.
 
+// A feature gate only applies at the crate root, so the one the Windows
+// cancellation and process parity modules need lives here instead of beside
+// the tests.
+#![cfg_attr(windows, feature(windows_process_extensions_show_window))]
+
 mod harness;
 
 use harness::common;
 
+mod affected_head_test;
+mod affected_rdeps_test;
+mod affected_test;
+mod allow_no_root_turbo_test;
+mod bad_turbo_json_test;
+mod bun_patch_caching;
+mod cargo_workspace_test;
+mod closed_pipe_test;
+mod command_bin_test;
+mod command_link_test;
+mod command_logout_test;
+mod command_ls_test;
 mod command_query_test;
+mod command_telemetry_test;
+mod command_test;
+mod completion;
+mod config_test;
+mod dry_json;
+mod edit_turbo_json;
+mod engines_test;
+mod exec;
+mod exec_managed_test;
+mod executable_permissions;
+mod filter_run_test;
+mod final_hash_contract;
+mod find_correct_turbo_test;
+mod find_turbo_test;
+mod framework_inference_test;
+mod gitignored_inputs_test;
+mod global_deps_test;
+mod global_env_test;
+mod global_inputs_test;
+mod globs_test;
+mod go_workspace_test;
+mod graceful_shutdown_test;
+mod graph_test;
+mod interactive_test;
+mod invalid_package_json_test;
+mod jsonc_test;
+mod lockfile_new_package_test;
+mod ls;
+mod managed_info_exits;
+mod managed_run_capabilities_test;
+mod managed_run_pin_test;
+mod managed_run_selection_test;
+mod no_root_turbo_test;
+mod package_manager_test;
+mod pkg_inference_test;
+mod process_launcher_test;
+mod prune_test;
 mod query;
 mod query_experimental_ci_test;
 mod query_plan_test;
@@ -17,3 +71,27 @@ mod query_scriptless_tasks_test;
 mod query_tag_filters_test;
 mod query_tag_metadata_test;
 mod query_test;
+mod run_caching;
+mod setup;
+mod setup_cancellation_test;
+mod setup_ci;
+mod setup_git;
+mod setup_lock_affected_test;
+mod setup_run_ecosystems;
+mod setup_run_journey;
+mod setup_windows_cancellation_test;
+mod shell_hook_test;
+mod shell_hook_windows_test;
+mod single_package_dry_run_test;
+mod single_package_graph_test;
+mod single_package_run_test;
+mod single_package_with_deps_test;
+mod stdin_eof_startup_test;
+mod strict_env_vars;
+mod task_filter_package_scope_test;
+mod toolchain_scope_test;
+mod unnamed_packages_test;
+mod untracked_scoping_test;
+mod uv_workspace_test;
+mod windows_exec_parity_test;
+mod windows_process_parity_test;

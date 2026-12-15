@@ -28,6 +28,7 @@ struct EdgeDetail {
     span_start: u32,
     span_end: u32,
     spec: u32,
+    request: u32,
 }
 
 impl EdgeDetail {
@@ -151,6 +152,8 @@ pub struct EdgeSpec {
     pub span: Option<Span>,
     /// Specifier as written.
     pub specifier: Option<String>,
+    /// Original module request, when `specifier` is a human-readable label.
+    pub request: Option<String>,
 }
 
 impl EdgeSpec {
@@ -164,6 +167,7 @@ impl EdgeSpec {
             line: 0,
             span: None,
             specifier: None,
+            request: None,
         }
     }
 
@@ -188,6 +192,12 @@ impl EdgeSpec {
     /// Sets the specifier.
     pub fn specifier(mut self, s: impl Into<String>) -> Self {
         self.specifier = Some(s.into());
+        self
+    }
+
+    /// Sets the original module request separately from a labelled specifier.
+    pub fn request(mut self, r: impl Into<String>) -> Self {
+        self.request = Some(r.into());
         self
     }
 }
@@ -347,7 +357,23 @@ impl GraphBuilder {
             edge.line,
             edge.span,
             edge.specifier.as_deref(),
-        )
+        );
+        if let Some(req) = edge.request.as_deref() {
+            self.edge_request(req);
+        }
+        self
+    }
+
+    fn intern_spec(&mut self, s: &str) -> u32 {
+        match self.spec_ids.get(s) {
+            Some(&id) => id,
+            None => {
+                let id = self.specs.len() as u32;
+                self.specs.push(s.into());
+                self.spec_ids.insert(s.into(), id);
+                id
+            }
+        }
     }
 
     /// Adds an edge from packed attributes, without allocating unless the
@@ -361,18 +387,7 @@ impl GraphBuilder {
         span: Option<Span>,
         specifier: Option<&str>,
     ) -> &mut Self {
-        let spec = match specifier {
-            None => NONE,
-            Some(s) => match self.spec_ids.get(s) {
-                Some(&id) => id,
-                None => {
-                    let id = self.specs.len() as u32;
-                    self.specs.push(s.into());
-                    self.spec_ids.insert(s.into(), id);
-                    id
-                }
-            },
-        };
+        let spec = specifier.map_or(NONE, |s| self.intern_spec(s));
         self.e_from.push(from.0);
         self.e_to.push(to.map_or(NONE, |t| t.0));
         self.e_attr.push(attr);
@@ -381,7 +396,17 @@ impl GraphBuilder {
             span_start: span.map_or(NONE, |s| s.start),
             span_end: span.map_or(NONE, |s| s.end),
             spec,
+            request: NONE,
         });
+        self
+    }
+
+    /// Sets [`Edge::request`] on the edge most recently added to this builder.
+    pub fn edge_request(&mut self, request: &str) -> &mut Self {
+        let id = self.intern_spec(request);
+        if let Some(d) = self.e_detail.last_mut() {
+            d.request = id;
+        }
         self
     }
 
@@ -546,6 +571,7 @@ impl GraphBuilder {
                 span_start: NONE,
                 span_end: NONE,
                 spec: NONE,
+                request: NONE,
             };
             m
         ];
@@ -655,6 +681,7 @@ impl GraphView for MemGraph {
 
     fn out_edges(&self, n: NodeId) -> impl Iterator<Item = Edge<'_>> + '_ {
         let spec = |d: &EdgeDetail| (d.spec != NONE).then(|| &*self.specs[d.spec as usize]);
+        let req = |d: &EdgeDetail| (d.request != NONE).then(|| &*self.specs[d.request as usize]);
         let range = self.fwd.range(n);
         let (targets, attrs) = self.fwd.neighbors(n);
         let resolved =
@@ -668,6 +695,7 @@ impl GraphView for MemGraph {
                     line: d.line,
                     span: d.span(),
                     specifier: spec(d),
+                    request: req(d),
                 });
         let unresolved = self.unresolved.get(n).iter().map(move |(attr, d)| Edge {
             to: None,
@@ -675,6 +703,7 @@ impl GraphView for MemGraph {
             line: d.line,
             span: d.span(),
             specifier: spec(d),
+            request: req(d),
         });
         resolved.chain(unresolved)
     }

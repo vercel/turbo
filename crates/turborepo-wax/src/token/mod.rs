@@ -618,13 +618,13 @@ impl<'i, 't> UnitVariance<InvariantSize> for &'i Literal<'t> {
 #[derive(Clone, Debug)]
 pub struct Repetition<'t, A = ()> {
     tokens: Vec<Token<'t, A>>,
-    lower: usize,
+    lower: u32,
     // This representation is not ideal, as it does not statically enforce the invariant that the
     // upper bound is greater than or equal to the lower bound. For example, this field could
     // instead be a summand. However, tokens must closely resemble their glob expression
     // representations so that errors in expressions can be deferred and presented more clearly.
     // Failures in the parser are difficult to describe.
-    upper: Option<usize>,
+    upper: Option<u32>,
 }
 
 impl<'t, A> Repetition<'t, A> {
@@ -658,7 +658,7 @@ impl<'t, A> Repetition<'t, A> {
         &self.tokens
     }
 
-    pub fn bounds(&self) -> (usize, Option<usize>) {
+    pub fn bounds(&self) -> (u32, Option<u32>) {
         (self.lower, self.upper)
     }
 
@@ -731,7 +731,8 @@ where
             // these functions) to avoid expanding pathological invariant
             // expressions like `<long:9999999999999>`.
             Some(_) if self.is_converged() => {
-                variance.map_invariance(|invariance| invariance * self.lower)
+                let count = usize::try_from(self.lower).unwrap_or(usize::MAX);
+                variance.map_invariance(|invariance| invariance * count)
             }
             _ => variance + Variant(Open),
         }

@@ -85,6 +85,8 @@ struct InEdge<'a> {
     span: Option<[u32; 2]>,
     #[serde(default, borrow)]
     specifier: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    request: Option<Cow<'a, str>>,
 }
 
 #[derive(Deserialize)]
@@ -198,6 +200,9 @@ impl<'de> Visitor<'de> for GraphVisitor<'_> {
                         e.span.map(|[start, end]| Span { start, end }),
                         e.specifier.as_deref(),
                     );
+                    if let Some(req) = e.request.as_deref() {
+                        b.edge_request(req);
+                    }
                 }))?,
                 Field::Uncertainties => map.next_value_seed(each(|u: InUncertainty<'de>| {
                     match &u.scope {
@@ -336,6 +341,8 @@ struct OutEdge<'a> {
     span: Option<[u32; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     specifier: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    request: Option<&'a str>,
 }
 
 fn is_zero(x: &u32) -> bool {
@@ -457,6 +464,7 @@ impl<G: GraphView> Serialize for Export<'_, G> {
                         line: e.line,
                         span: e.span.map(|s| [s.start, s.end]),
                         specifier: e.specifier,
+                        request: e.request,
                     })
                 })
             }),
@@ -576,6 +584,7 @@ pub fn write_ndjson<G: GraphView>(
                     line: e.line,
                     span: e.span.map(|s| [s.start, s.end]),
                     specifier: e.specifier,
+                    request: e.request,
                 },
             })?;
         }

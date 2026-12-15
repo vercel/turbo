@@ -183,6 +183,7 @@ impl<G: GraphView> GraphView for Overlay<'_, G> {
             line: 0,
             span: None,
             specifier: None,
+            request: None,
         });
         if self.is_virtual(n) {
             Either::A(virt)

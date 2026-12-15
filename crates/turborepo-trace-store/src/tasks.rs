@@ -273,6 +273,7 @@ impl<'a> Tasks<'a> {
                 flags: RefFlags::empty(),
                 span: Span::DUMMY,
                 spec: spec.into(),
+                request: None,
                 uncertainty,
             },
             succ,
@@ -318,8 +319,8 @@ impl<'a> Tasks<'a> {
     /// written path exceeds the elsewhere budget, `truncated` carries the
     /// reason so the caller can attach an open uncertainty to the task instead
     /// of silently dropping the dependency.
-    fn named(&self, p: &Path, written: &[PathBuf]) -> NamedPaths {
-        if let Some(text) = p.to_str().filter(|_| written.iter().any(|w| w == p)) {
+    fn named(&self, p: &Path, written: &BTreeSet<PathBuf>) -> NamedPaths {
+        if let Some(text) = p.to_str().filter(|_| written.contains(p)) {
             let seen = turborepo_trace_core::fs::seen_from_elsewhere(None, text);
             let paths: Vec<(PathBuf, Option<String>)> = seen
                 .readings
@@ -837,7 +838,7 @@ impl<'a> Tasks<'a> {
                 obs.extend_from(&t.observations);
                 let mut edges = Vec::new();
                 let mut extra_uncertainties: Vec<String> = Vec::new();
-                let written = t.spec.written.as_slice();
+                let written = &t.spec.written;
                 for e in self.by_place(&t.spec.entries, |e| e.path.as_path()) {
                     let named = self.named(&e.path, written);
                     for (p, reading) in named.paths {

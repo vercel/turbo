@@ -107,10 +107,14 @@ pub const APIS: &[ApiEntry] = &[
     ApiEntry::new(&["fs"], "read", RefKind::FsRead),
     ApiEntry::new(&["fs"], "read_to_string", RefKind::FsRead),
     ApiEntry::new(&["fs"], "read_dir", RefKind::FsReadDir),
+    ApiEntry::new(&["fs"], "copy", RefKind::FsRead),
+    ApiEntry::new(&["fs"], "hard_link", RefKind::FsRead),
     ApiEntry::new(&["fs"], "metadata", RefKind::FsRead).flags(RefFlags::OPTIONAL),
     ApiEntry::new(&["fs_err"], "read", RefKind::FsRead),
     ApiEntry::new(&["fs_err"], "read_to_string", RefKind::FsRead),
     ApiEntry::new(&["fs_err"], "read_dir", RefKind::FsReadDir),
+    ApiEntry::new(&["fs_err"], "copy", RefKind::FsRead),
+    ApiEntry::new(&["fs_err"], "hard_link", RefKind::FsRead),
     ApiEntry::new(&["File"], "open", RefKind::FsRead),
     ApiEntry::new(&["File"], "open_buffered", RefKind::FsRead),
     // Build scripts: C sources and include directories compiled by the `cc` crate.
@@ -146,7 +150,8 @@ pub const ASSET_RULES: AssetRules = AssetRules {
 /// (`RefFlags::TEST`). Part of [`Language::config_key`], so a change to it
 /// extracts every file again.
 /// Version 10 adds Pest grammars, doctest embeds, and macro-generated modules.
-const FACTS_VERSION: u32 = 10;
+/// Version 11 scopes path bindings and recognizes fresh temporary directories.
+const FACTS_VERSION: u32 = 11;
 
 /// Rust-specific options (cargo's flags). Including items and dependencies for
 /// every target is the shared [`TraceOptions::all_targets`] (`--all-targets`).

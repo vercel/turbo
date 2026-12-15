@@ -892,6 +892,7 @@ impl<G: GraphView> GraphView for Patched<'_, G> {
                 line: 0,
                 span: None,
                 specifier: Some(self.strings[l as usize].as_str()),
+                request: None,
             }))
     }
 
