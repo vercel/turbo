@@ -1533,11 +1533,18 @@ mod tests {
         // (Sorts before `packages`, so the alias route gets there first.)
         std::fs::create_dir_all(t.join("attic")).unwrap();
         turborepo_trace_core::os::symlink("../packages/a", t.join("attic/a")).unwrap();
+        // An alias inside the workspace glob's own directory, entered before the
+        // package it leads to: `packages/app` sorts before `packages/shared`.
+        touch(&t, "packages/app/package.json");
+        touch(&t, "packages/shared/package.json");
+        turborepo_trace_core::os::symlink("../shared", t.join("packages/app/shared")).unwrap();
         let fs = Arc::new(DirCache::new());
         let mut dirs = Vec::new();
         with_fs(&fs, || walk_dirs(&t, &mut |d| dirs.push(d.to_path_buf())));
         assert!(dirs.contains(&t.join("attic/a")), "{dirs:?}");
         assert!(dirs.contains(&t.join("packages/a")), "{dirs:?}");
+        assert!(dirs.contains(&t.join("packages/app/shared")), "{dirs:?}");
+        assert!(dirs.contains(&t.join("packages/shared")), "{dirs:?}");
     }
 
     /// A route the depth limit stops before it walks anything claims no
