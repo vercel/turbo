@@ -19,6 +19,10 @@ npm install --prefix "$runtime" --no-audit --no-fund turbo@canary bun yarn corep
 turbo="$runtime/node_modules/.bin/turbo"
 "$turbo" setup --frozen
 
+# Bun's installer needs unzip. The Amazon Linux bootstrap image has it, but
+# the Ubuntu task image does not. pnpm exec adds this directory to PATH.
+install -Dm755 "$(command -v unzip)" lockfile-tests/node_modules/.bin/unzip
+
 # Vercel CI snapshots files, not shell exports, for each task. Let Cargo
 # resolve the prebuilt library relative to the task's checkout.
 ghostty_dir="$("$turbo" exec -- node scripts/setup-ghostty.mjs)"
