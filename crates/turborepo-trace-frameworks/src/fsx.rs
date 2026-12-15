@@ -940,7 +940,10 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
 /// those directories themselves. They are what an include or exclude filter of
 /// a consumer can tell from the route the walk kept (`src/a/shared` and
 /// `src/b/shared` are one directory and two spellings). It does not follow a
-/// link: links are where routes to one directory multiply.
+/// link: links are where routes to one directory multiply. A link below the
+/// directory is reported as a directory of the walk, so a consumer that matches
+/// its path (a workspace glob, a project's `testDir`) still sees it, and what
+/// is behind it is what the route the walk kept reported.
 fn replay(dir: &Path, depth: usize, dirs: bool, f: &mut dyn FnMut(&Path)) -> bool {
     if depth > MAX_DEPTH {
         return true;
@@ -955,14 +958,16 @@ fn replay(dir: &Path, depth: usize, dirs: bool, f: &mut dyn FnMut(&Path)) -> boo
             asked(&e.path);
         }
         if e.dir {
-            if e.link || skip_dir(&name_of(&e.path)) {
+            if skip_dir(&name_of(&e.path)) {
                 continue;
             }
             if dirs {
                 f(&e.path);
             }
-            truncated |= replay(&e.path, depth + 1, dirs, f);
-        } else {
+            if !e.link {
+                truncated |= replay(&e.path, depth + 1, dirs, f);
+            }
+        } else if !dirs {
             f(&e.path);
         }
     }
@@ -1736,6 +1741,49 @@ mod tests {
             "{files:?}"
         );
         assert!(files.contains(&t.join("src/lib/foo.test.ts")), "{files:?}");
+    }
+
+    /// A nested link below a replayed alias names a directory a consumer
+    /// matches by its own path: `packages/y/ui/nested` is a package even
+    /// when the walk kept the route through an excluded alias.
+    #[test]
+    fn a_replayed_alias_reports_a_nested_link_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "actual/nested/package.json");
+        touch(&t, "packages/_shared/ui/index.ts");
+        turborepo_trace_core::os::symlink("ui", t.join("packages/_shared/alt")).unwrap();
+        std::fs::create_dir_all(t.join("packages/y")).unwrap();
+        turborepo_trace_core::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
+        turborepo_trace_core::os::symlink(
+            "../../../actual/nested",
+            t.join("packages/_shared/ui/nested"),
+        )
+        .unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut dirs = Vec::new();
+        with_fs(&fs, || {
+            walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()))
+        });
+        assert!(dirs.contains(&t.join("packages/y/ui/nested")), "{dirs:?}");
+    }
+
+    /// A walk of directories reports directories, so the files a replayed alias
+    /// also reaches are no part of what its consumer asked for.
+    #[test]
+    fn a_replayed_alias_reports_no_files_to_a_directory_walk() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "shared/file.ts");
+        std::fs::create_dir_all(t.join("src")).unwrap();
+        turborepo_trace_core::os::symlink("../shared", t.join("src/a")).unwrap();
+        turborepo_trace_core::os::symlink("../shared", t.join("src/b")).unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut dirs = Vec::new();
+        with_fs(&fs, || {
+            walk_dirs(&t.join("src"), &mut |d| dirs.push(d.to_path_buf()))
+        });
+        assert!(!dirs.contains(&t.join("src/b/file.ts")), "{dirs:?}");
     }
 
     /// A workspace is discovered by the paths of the tree, so a directory an
