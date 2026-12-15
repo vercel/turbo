@@ -55,6 +55,9 @@ fn discover_keeps_a_real_workspace_when_a_link_reaches_it_first() {
 fn discover_keeps_a_workspace_whose_matching_path_is_an_alias() {
     let (_t, root) = workspace_root();
     package(&root, "packages/_shared/ui", "ui");
+    // A nonmatching alias inside packages claims the target before the
+    // workspace-matching alias `packages/ui`.
+    turborepo_trace_core::os::symlink("ui", root.join("packages/_shared/alt")).unwrap();
     turborepo_trace_core::os::symlink("_shared/ui", root.join("packages/ui")).unwrap();
 
     let ws = discover(&root);

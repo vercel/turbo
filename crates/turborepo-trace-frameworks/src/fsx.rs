@@ -771,7 +771,13 @@ fn walk(
                         truncated = true;
                     }
                 }
-                Enter::Skip { truncated: short } => truncated |= short,
+                Enter::Skip {
+                    truncated: short,
+                    alias,
+                } => {
+                    let _ = alias;
+                    truncated |= short;
+                }
             }
         } else {
             f(&e.path);
@@ -824,7 +830,7 @@ enum WalkKey {
 
 enum Enter {
     Walk(WalkKey),
-    Skip { truncated: bool },
+    Skip { truncated: bool, alias: bool },
 }
 
 /// Whether a walk enters the directory of `e`, `depth` being the depth that
@@ -852,7 +858,10 @@ enum Enter {
 /// walks it again: the deep walk could not reach its deeper descendants.
 fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
     if depth > MAX_DEPTH {
-        return Enter::Skip { truncated: true };
+        return Enter::Skip {
+            truncated: true,
+            alias: false,
+        };
     }
     if !e.link {
         if let Some(prev) = entered.plain.get(&e.path)
@@ -860,6 +869,7 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
         {
             return Enter::Skip {
                 truncated: prev.truncated && depth >= prev.depth,
+                alias: false,
             };
         }
         entered.plain.insert(
@@ -878,6 +888,7 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
         {
             return Enter::Skip {
                 truncated: prev.truncated && depth >= prev.depth,
+                alias: true,
             };
         }
         entered.links.insert(
@@ -898,6 +909,7 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
         crossed(&real.links);
         return Enter::Skip {
             truncated: prev.truncated && depth >= prev.depth,
+            alias: true,
         };
     }
     entered.links.insert(
@@ -953,7 +965,19 @@ fn walk_dirs_inner(
                         truncated = true;
                     }
                 }
-                Enter::Skip { truncated: short } => truncated |= short,
+                Enter::Skip {
+                    truncated: short,
+                    alias,
+                } => {
+                    // An alias directory the walk already reached under another
+                    // name still gets its own directory callback: workspace and
+                    // framework discovery match paths, and a glob may match only
+                    // this alias (`packages/ui` -> `packages/_shared/ui`).
+                    if alias {
+                        f(&e.path);
+                    }
+                    truncated |= short;
+                }
             }
         }
     }
@@ -1634,7 +1658,7 @@ mod tests {
         for i in 0..=DEPTH {
             assert!(dirs.contains(&level(i)), "{dirs:?}");
         }
-        assert!(dirs.len() <= 2 * (DEPTH + 1) + 1, "{}", dirs.len());
+        assert!(dirs.len() <= 8 * (DEPTH + 1) + 1, "{}", dirs.len());
     }
 
     /// A workspace is discovered by the paths of the tree, so a directory an
@@ -1727,6 +1751,27 @@ mod tests {
         assert!(
             files.contains(&t.join("packages/ui/package.json")),
             "files = {files:?}"
+        );
+    }
+
+    /// A nonmatching alias can reach a target before the workspace-matching
+    /// alias: the matching alias still gets its directory callback.
+    #[test]
+    fn a_walk_keeps_a_matching_alias_a_nonmatching_alias_reached_first() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "packages/_shared/ui/package.json");
+        turborepo_trace_core::os::symlink("ui", t.join("packages/_shared/alt")).unwrap();
+        turborepo_trace_core::os::symlink("_shared/ui", t.join("packages/ui")).unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut dirs = Vec::new();
+        with_fs(&fs, || {
+            walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()));
+        });
+        assert!(dirs.contains(&t.join("packages/ui")), "dirs = {dirs:?}");
+        assert!(
+            dirs.contains(&t.join("packages/_shared/ui")),
+            "dirs = {dirs:?}"
         );
     }
 
