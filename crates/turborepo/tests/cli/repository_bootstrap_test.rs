@@ -4,8 +4,6 @@
 //! package manager fails instead of being hidden by the host's installed tools.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{fs, path::Path, process::Output};
 
 use serde_json::{Value, json};
@@ -61,7 +59,7 @@ fn fixture(workspace: Workspace) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     // Copy only; do not install packages or initialize/commit a Git repository.
     // These fixtures contain local-only manifests and any required lock data.
-    common::setup::copy_fixture(workspace.fixture, dir.path()).unwrap();
+    crate::common::setup::copy_fixture(workspace.fixture, dir.path()).unwrap();
     // Bound inference to this fixture, without invoking Git or creating commits.
     fs::create_dir(dir.path().join(".git")).unwrap();
     assert!(!dir.path().join("package.json").exists());
@@ -97,7 +95,7 @@ fn ls(cwd: &Path, config: Option<&Path>) -> Output {
     let home = environment.path().join("home");
     fs::create_dir(&empty_path).unwrap();
     fs::create_dir(&home).unwrap();
-    let mut command = common::turbo_command(cwd);
+    let mut command = crate::common::turbo_command(cwd);
     command
         .env("PATH", &empty_path)
         .env("HOME", &home)
@@ -121,7 +119,7 @@ fn ls(cwd: &Path, config: Option<&Path>) -> Output {
 }
 
 fn assert_inventory(output: &Output, workspace: Workspace) -> Value {
-    let diagnostics = common::combined_output(output);
+    let diagnostics = crate::common::combined_output(output);
     assert!(output.status.success(), "{}\n{diagnostics}", output.status);
     let result: Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|error| panic!("ls must emit JSON: {error}\n{diagnostics}"));
@@ -211,7 +209,7 @@ fn selected_config_does_not_borrow_default_flags(workspace: Workspace) {
         };
         for selected in [custom.as_path(), relative_config] {
             let output = ls(&cwd, Some(selected));
-            let diagnostics = common::combined_output(&output);
+            let diagnostics = crate::common::combined_output(&output);
             assert!(!output.status.success(), "{diagnostics}");
             assert!(
                 diagnostics.contains("Failed to find repository root")
@@ -236,7 +234,7 @@ fn invalid_enabled_marker_is_not_ignored(workspace: Workspace) {
         }
         for relative_cwd in ["", workspace.member] {
             let output = ls(&dir.path().join(relative_cwd), None);
-            let diagnostics = common::combined_output(&output);
+            let diagnostics = crate::common::combined_output(&output);
             assert!(!output.status.success(), "{diagnostics}");
             assert!(
                 diagnostics.contains(workspace.marker) && diagnostics.contains("workspace at"),
@@ -352,7 +350,7 @@ fn displaced_javascript_config_does_not_reanchor_root() {
         assert!(
             output.status.success(),
             "{}",
-            common::combined_output(&output)
+            crate::common::combined_output(&output)
         );
         let result: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(result["packageManager"], "npm");
@@ -361,7 +359,7 @@ fn displaced_javascript_config_does_not_reanchor_root() {
     assert!(
         output.status.success(),
         "{}",
-        common::combined_output(&output)
+        crate::common::combined_output(&output)
     );
 }
 
@@ -389,7 +387,7 @@ fn malformed_default_ancestor_requires_javascript_ownership() {
         .unwrap();
         fs::write(child.join("turbo.json"), r#"{"tasks":{}}"#).unwrap();
         let output = ls(&child, None);
-        let diagnostics = common::combined_output(&output);
+        let diagnostics = crate::common::combined_output(&output);
         if owns {
             assert!(!output.status.success(), "{diagnostics}");
             assert!(

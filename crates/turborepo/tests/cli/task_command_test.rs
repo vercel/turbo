@@ -4,11 +4,9 @@
 //! (`futureFlags.experimentalTaskCommand`): the argv in turbo.json replaces
 //! the toolchain's own resolution.
 
-mod common;
-
 use std::fs;
 
-use common::{combined_output, git, run_turbo, setup};
+use crate::common::{combined_output, git, run_turbo, setup};
 
 fn setup_with_turbo_json(dir: &std::path::Path, turbo_json: &str) {
     setup::setup_integration_test(dir, "basic_monorepo", "npm@10.5.0", false).unwrap();

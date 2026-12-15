@@ -122,7 +122,7 @@ cargo test -p <module>
 - A single integration test file
 
   ```bash
-  cargo test -p turbo --test force_test
+  cargo test -p turbo --test cli -- watch_test
   ```
 
 ## Running Rust checks

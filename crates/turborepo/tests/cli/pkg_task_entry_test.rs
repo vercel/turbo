@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::{combined_output, run_turbo, setup};
+use crate::common::{combined_output, run_turbo, setup};
 
 fn setup_fixture(dir: &std::path::Path) {
     setup::setup_integration_test(dir, "pkg_task_entry", "npm@10.5.0", false).unwrap();
