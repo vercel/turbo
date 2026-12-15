@@ -31,6 +31,7 @@ mod args;
 mod configuration;
 mod error;
 mod observability;
+mod picker;
 #[cfg(test)]
 mod test;
 
@@ -784,16 +785,26 @@ async fn run_main(
             let event = CommandEventBuilder::new("run").with_parent(&root_telemetry);
             event.track_call();
 
-            let base = {
+            let mut base = {
                 let _span = tracing::info_span!("command_base_new").entered();
                 CommandBase::new(cli_args.clone(), repo_root, version, color_config)?
             };
             event.track_ui_mode(base.opts.run_opts.ui_mode);
 
             if execution_args.tasks.is_empty() {
-                print_potential_tasks(base, event).await?;
-                finalize_chrome_profile(logger, version);
-                return Ok(1);
+                let tasks = error::potential_tasks(&base, event.clone()).await?;
+                if tasks.is_empty() || !picker::interactive() {
+                    print_potential_tasks(tasks, color_config);
+                    finalize_chrome_profile(logger, version);
+                    return Ok(1);
+                }
+                let Some(selected) = picker::pick(tasks, base.opts.clone(), color_config)
+                    .map_err(error::Error::Picker)?
+                else {
+                    finalize_chrome_profile(logger, version);
+                    return Ok(0);
+                };
+                base.opts.run_opts.tasks = selected;
             }
 
             run_args.track(&event);
@@ -861,7 +872,7 @@ async fn run_main(
             event.track_ui_mode(base.opts.run_opts.ui_mode);
 
             if execution_args.tasks.is_empty() {
-                print_potential_tasks(base, event).await?;
+                print_potential_tasks(error::potential_tasks(&base, event).await?, color_config);
                 return Ok(1);
             }
 

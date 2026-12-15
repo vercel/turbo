@@ -88,6 +88,8 @@ pub enum Error {
     SignalListener(#[from] turborepo_signals::listeners::Error),
     #[error(transparent)]
     Dialoguer(#[from] dialoguer::Error),
+    #[error("Task picker failed: {0}")]
+    Picker(#[source] std::io::Error),
     #[error("Failed to write query output: {0}")]
     QueryOutput(#[from] std::io::Error),
     #[error("Failed to build Tokio runtime: {0}")]
@@ -96,18 +98,22 @@ pub enum Error {
 
 const MAX_CHARS_PER_TASK_LINE: usize = 100;
 
-pub async fn print_potential_tasks(
-    base: CommandBase,
+pub async fn potential_tasks(
+    base: &CommandBase,
     telemetry: CommandEventBuilder,
-) -> Result<(), Error> {
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, Error> {
     let signal = get_signal()?;
     let handler = SignalHandler::new(signal);
-    let color_config = base.color_config;
 
     let run_builder = RunBuilder::new(base.discovery_builder_input()?, None)?;
     let (run, _analytics) = run_builder.build(&handler, telemetry).await?;
-    let potential_tasks = run.get_potential_tasks()?;
+    Ok(run.get_potential_tasks()?)
+}
 
+pub fn print_potential_tasks(
+    potential_tasks: std::collections::BTreeMap<String, Vec<String>>,
+    color_config: turborepo_ui::ColorConfig,
+) {
     turborepo_stdio::stdoutln!("No tasks provided, here are some potential ones\n",);
 
     for (task, packages) in potential_tasks
@@ -138,8 +144,6 @@ pub async fn print_potential_tasks(
 
         turborepo_stdio::stdoutln!("  {task}\n    {packages}")
     }
-
-    Ok(())
 }
 
 #[cfg(test)]
