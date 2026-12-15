@@ -63,7 +63,8 @@
         "$TURBO_ROOT$/.config/insta.yaml",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
       ],
-      "tags": ["ci", "ci:cpus:16"]
+      // The Ghostty GNU archive needs arc4random_buf from glibc 2.36+.
+      "tags": ["ci", "ci:cpus:16", "ci:os:ubuntu"]
     },
     // CI partitions the crates that `turborepo-crates#test` selects across
     // runners (`scripts/partition-rust-tests.mjs`) and passes `-p <crate>`
@@ -211,8 +212,8 @@
         "$TURBO_ROOT$/version.txt",
         "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json"
       ],
-      // Vercel CI builds this for `lockfile-tests#check-lockfiles`.
-      "tags": ["ci:cpus:16"]
+      // Use the same glibc as lockfile-tests#check-lockfiles, which runs this binary.
+      "tags": ["ci:cpus:16", "ci:os:ubuntu"]
     },
     "turborepo-lsp#build": {
       "inputs": [

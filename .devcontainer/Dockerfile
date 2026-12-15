@@ -2,7 +2,7 @@
 #
 # The pinned versions below match the CI setup actions
 # (.github/actions/setup-*). Update them together.
-FROM mcr.microsoft.com/vscode/devcontainers/base:ubuntu-22.04
+FROM mcr.microsoft.com/devcontainers/base:ubuntu-24.04
 
 # Set environment variables
 ENV DEBIAN_FRONTEND=noninteractive
