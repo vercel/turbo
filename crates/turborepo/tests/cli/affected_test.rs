@@ -319,7 +319,7 @@ fn test_affected_berry_catalog_lockfile_change_does_not_affect_unchanged_workspa
         "unexpected affected packages: {items:?}"
     );
     let pkg_a = items.iter().find(|i| i["name"] == "pkg-a").unwrap();
-    assert_eq!(pkg_a["reason"]["__typename"], "FileChanged");
+    assert_eq!(pkg_a["reason"]["__typename"], "LockfileChanged");
 }
 
 #[test]
