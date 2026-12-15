@@ -814,10 +814,12 @@ async fn run_main(
                     finalize_chrome_profile(logger, version);
                     return Ok(1);
                 }
+                let mut picker_opts = base.opts.clone();
+                picker_opts.run_opts.single_package = discovered.single_package;
                 let picked = picker::pick(
                     discovered.tasks,
                     discovered.root_tasks,
-                    base.opts.clone(),
+                    picker_opts,
                     color_config,
                     &handler,
                 )

@@ -103,6 +103,7 @@ const MAX_CHARS_PER_TASK_LINE: usize = 100;
 pub struct DiscoveredTasks {
     pub tasks: BTreeMap<String, Vec<String>>,
     pub root_tasks: BTreeSet<String>,
+    pub single_package: bool,
 }
 
 pub async fn discover_tasks(
@@ -122,6 +123,7 @@ pub async fn discover_tasks(
     Ok(DiscoveredTasks {
         tasks: run.get_potential_tasks()?,
         root_tasks,
+        single_package: run.opts().run_opts.single_package,
     })
 }
 

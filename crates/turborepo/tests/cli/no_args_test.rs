@@ -374,4 +374,31 @@ mod picker_pty_tests {
             );
         }
     }
+
+    #[test]
+    fn test_picker_uses_resolved_package_mode_in_cargo_workspace() {
+        let tempdir = tempfile::tempdir().unwrap();
+        setup::setup_integration_test(tempdir.path(), "cargo_monorepo", "npm@10.5.0", false)
+            .unwrap();
+
+        let PickerPty {
+            mut child,
+            mut writer,
+            output,
+            reader_thread,
+        } = spawn_picker_in_pty(tempdir.path(), &["run", "--single-package", "--dry=json"]);
+        // Cargo workspaces veto `--single-package`, so the picker should show
+        // the multi-package Packages tab and preserve package-qualified targets.
+        wait_for_output(&output, "Packages", Duration::from_secs(15));
+        wait_for_output(&output, "turbo run js-pkg#build", Duration::from_secs(5));
+        writer.write_all(b"\r").unwrap();
+        writer.flush().unwrap();
+
+        let status = wait_for_exit(&mut child, &output, Duration::from_secs(15));
+        drop(writer);
+        let _ = reader_thread.join();
+        let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+        assert!(status.success(), "dry-run failed ({status:?}):\n{text}");
+        assert_eq!(extract_dry_run_task_ids(&text), vec!["js-pkg#build"]);
+    }
 }
