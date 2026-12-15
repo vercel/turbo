@@ -3,8 +3,6 @@
 //! it selects on small monorepos (`trace_jest`, `trace_vitest`, and
 //! `trace_polyglot` with TypeScript, Go and Rust packages).
 
-mod common;
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -12,7 +10,7 @@ use std::{
     process::Output,
 };
 
-use common::{git, run_turbo_with_env, setup};
+use crate::common::{git, run_turbo_with_env, setup};
 
 const GATE: (&str, &str) = ("TURBO_EXPERIMENTAL_TRACE", "1");
 const GATE_MESSAGE: &str = "`turbo trace` is experimental: set TURBO_EXPERIMENTAL_TRACE=1";

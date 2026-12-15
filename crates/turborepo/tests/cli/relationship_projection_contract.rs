@@ -1,16 +1,15 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{fs, path::Path};
 
-use common::{combined_output, git, run_turbo, setup};
 use serde_json::Value;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_repository::{
     package_graph::{PackageGraph, PackageName, PackageNode, PruneDependencyMode},
     package_json::PackageJson,
 };
+
+use crate::common::{combined_output, git, run_turbo, setup};
 
 const FIXTURE: &str = "relationship_projection_contract";
 

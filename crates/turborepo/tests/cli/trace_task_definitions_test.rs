@@ -18,18 +18,17 @@
 //! start tests (`turbo trace` does not analyze Python): their other tasks are
 //! listed, not compared.
 
-mod common;
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
-use common::{run_turbo_with_env, setup};
 use turborepo_trace_tasks::{
     Options, TaskRef, analyze_package,
     sources::{SourceCx, TaskSource, Workspace, turbo::Turbo},
 };
+
+use crate::common::{run_turbo_with_env, setup};
 
 /// `p` with `.` and `..` resolved lexically.
 fn normalize(p: &Path) -> PathBuf {
@@ -55,7 +54,7 @@ struct Declared {
 }
 
 fn fixtures() -> Vec<String> {
-    let dir = common::manifest_dir().join("../../turborepo-tests/integration/fixtures");
+    let dir = crate::common::manifest_dir().join("../../turborepo-tests/integration/fixtures");
     let mut out: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .flatten()

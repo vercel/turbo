@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::{run_turbo, setup};
+use crate::common::{run_turbo, setup};
 
 fn query(dir: &std::path::Path, q: &str) -> serde_json::Value {
     let output = run_turbo(dir, &["query", q]);
