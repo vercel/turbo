@@ -689,7 +689,8 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
         package_name: &PackageName,
     ) -> Result<Vec<&'b TurboJson>, BuilderError> {
         let validator = &self.validator;
-        let mut turbo_jsons = Vec::with_capacity(2);
+        let mut configs: HashMap<PackageName, &'b TurboJson> = HashMap::new();
+        let mut extends_by_package: HashMap<PackageName, Vec<PackageName>> = HashMap::new();
 
         enum ReadReq {
             // An inferred check we perform for each package to see if there is a package specific
@@ -776,29 +777,89 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                         .map(turborepo_config::Error::from)
                         .collect(),
                 )?;
-                turbo_jsons.push(turbo_json);
                 visited.insert(package_name.clone());
 
                 // Add current package to path for cycle detection
                 path.push(package_name.clone());
 
-                // Add the new turbo.json we are extending from
                 let (extends, span) = turbo_json.extends.clone().split();
+                let mut children = Vec::with_capacity(extends.len());
                 for extend_package in extends {
-                    let extend_package_name =
-                        resolve_extends(Some(self.package_graph), package_name, &extend_package)?;
+                    children.push(resolve_extends(
+                        Some(self.package_graph),
+                        package_name,
+                        &extend_package,
+                    )?);
+                }
+                for child in children.iter().rev() {
                     read_stack.push((
-                        ReadReq::Request(span.clone().to(extend_package_name)),
+                        ReadReq::Request(span.clone().to(child.clone())),
                         path.clone(),
                     ));
                 }
-            } else if turbo_jsons.is_empty() {
+                extends_by_package.insert(package_name.clone(), children);
+                configs.insert(package_name.clone(), turbo_json);
+            } else if configs.is_empty() {
                 // If there is no package turbo.json extend from root by default
                 read_stack.push((ReadReq::Infer(PackageName::Root), path));
             }
         }
 
-        Ok(turbo_jsons.into_iter().rev().collect())
+        fn append_chain<'b>(
+            package: &PackageName,
+            deferred: &HashSet<PackageName>,
+            visited: &mut HashSet<PackageName>,
+            configs: &HashMap<PackageName, &'b TurboJson>,
+            extends_by_package: &HashMap<PackageName, Vec<PackageName>>,
+            chain: &mut Vec<&'b TurboJson>,
+        ) {
+            if visited.contains(package) {
+                return;
+            }
+            let Some(turbo_json) = configs.get(package).copied() else {
+                return;
+            };
+            visited.insert(package.clone());
+
+            let extends = extends_by_package
+                .get(package)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            for (index, child) in extends.iter().enumerate() {
+                // A package listed later in this extends array is applied at
+                // its own position, after this one.
+                if deferred.contains(child) {
+                    continue;
+                }
+                let mut child_deferred = deferred.clone();
+                child_deferred.extend(extends[index + 1..].iter().cloned());
+                append_chain(
+                    child,
+                    &child_deferred,
+                    visited,
+                    configs,
+                    extends_by_package,
+                    chain,
+                );
+            }
+            chain.push(turbo_json);
+        }
+
+        let start = if configs.contains_key(package_name) {
+            package_name.clone()
+        } else {
+            PackageName::Root
+        };
+        let mut chain = Vec::with_capacity(configs.len());
+        append_chain(
+            &start,
+            &HashSet::new(),
+            &mut HashSet::new(),
+            &configs,
+            &extends_by_package,
+            &mut chain,
+        );
+        Ok(chain)
     }
 }
 
