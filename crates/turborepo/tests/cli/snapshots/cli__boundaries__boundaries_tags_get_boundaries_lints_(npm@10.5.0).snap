@@ -1,5 +1,5 @@
 ---
-source: crates/turborepo/tests/boundaries.rs
+source: crates/turborepo/tests/cli/boundaries.rs
 expression: query_output
 ---
 {

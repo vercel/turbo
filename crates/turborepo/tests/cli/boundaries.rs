@@ -1,4 +1,4 @@
-mod common;
+use crate::check_json_output;
 
 #[test]
 fn root_inspection_and_printing_scripts_are_not_recursive() -> Result<(), anyhow::Error> {
@@ -45,7 +45,7 @@ fn root_inspection_and_printing_scripts_are_not_recursive() -> Result<(), anyhow
     let bin_dir = std::path::Path::new(env!("CARGO_BIN_EXE_turbo"))
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Turbo binary has no parent directory"))?;
-    let path = common::setup::prepend_to_path(bin_dir);
+    let path = crate::common::setup::prepend_to_path(bin_dir);
     // Each check spawns turbo -> npm -> turbo, which is slow on Windows. Run
     // them as one parallel invocation; the bound only catches real hangs.
     let timeout = std::time::Duration::from_secs(if cfg!(windows) { 120 } else { 60 });
@@ -77,14 +77,14 @@ fn root_inspection_and_printing_scripts_are_not_recursive() -> Result<(), anyhow
         root.join("turbo.json"),
         serde_json::to_vec(&serde_json::json!({"tasks": tasks}))?,
     )?;
-    let output = common::turbo_command(root)
+    let output = crate::common::turbo_command(root)
         .env("PATH", &path)
         .arg("run")
         .args(checks.iter().map(|(task, _)| *task))
         .args(["--filter=//", "--skip-infer", "--continue"])
         .timeout(timeout)
         .output()?;
-    let combined = common::combined_output(&output);
+    let combined = crate::common::combined_output(&output);
     assert!(
         output.status.success(),
         "exited with {:?}: {combined}",
@@ -104,12 +104,12 @@ fn root_inspection_and_printing_scripts_are_not_recursive() -> Result<(), anyhow
     // The child would only produce a dry run if accidentally dispatched, so a
     // broken guard cannot start an unbounded recursive process tree in CI.
     for task in ["recursive", "wrapper-script"] {
-        let output = common::turbo_command(root)
+        let output = crate::common::turbo_command(root)
             .env("PATH", &path)
             .args(["run", task, "--filter=//", "--skip-infer"])
             .timeout(timeout)
             .output()?;
-        let combined = common::combined_output(&output);
+        let combined = crate::common::combined_output(&output);
         assert!(
             !output.status.success(),
             "{task} exited with {:?}: {combined}",
