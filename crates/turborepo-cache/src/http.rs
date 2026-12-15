@@ -1067,7 +1067,7 @@ impl ArtifactStore for HTTPCache {
     fn classify_write_error(&self, err: &CacheError) -> WriteFailureDisposition {
         match err {
             CacheError::Remote(Error::ApiClientError(
-                box turborepo_api_client::Error::CacheDisabled { .. },
+                deref!(turborepo_api_client::Error::CacheDisabled { .. }),
                 ..,
             )) => WriteFailureDisposition::Absorb,
             CacheError::Remote(Error::ForbiddenRemoteCacheWrite)
