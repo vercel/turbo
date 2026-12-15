@@ -302,3 +302,49 @@ fn a_symlinked_graph_directory_is_refused() {
         "deleted through the graph directory"
     );
 }
+
+#[test]
+fn crafted_cached_specifier_counts_are_reextracted() {
+    let (_t, r) = repo();
+    let fresh = build(&opts(&r), &langs()).unwrap();
+    let out = out(&r);
+    let store = out.join("store");
+
+    let b_idx = fresh
+        .manifest
+        .shards
+        .iter()
+        .position(|s| s.root == "packages/b")
+        .unwrap();
+    let b_key = fresh.manifest.shards[b_idx].key.clone();
+    for crafted in [
+        vec![shard::SpecTok::Alt(u32::MAX)],
+        vec![shard::SpecTok::Pattern(u32::MAX)],
+    ] {
+        let mut b_shard = Pack::open(&store).unwrap().get(&b_key).unwrap().to_owned();
+        let b_file = b_shard
+            .files
+            .iter_mut()
+            .find(|f| f.path == "src/b.ts")
+            .unwrap();
+        let ex = b_file.extraction.as_mut().unwrap();
+        assert!(!ex.refs.is_empty());
+        ex.refs[0].spec = crafted;
+        b_shard.obs.states = shard::StatesRec::default();
+
+        let stale_key = "00000000000000000000000000000000";
+        b_shard.key = stale_key.to_owned();
+        let encoded = shard::encode(&b_shard);
+        for f in ["pack", "pack.log"] {
+            let _ = std::fs::remove_file(store.join(f));
+        }
+        std::fs::write(store.join(stale_key), &encoded).unwrap();
+        tamper(&out, |v| {
+            v["shards"][b_idx]["key"] = serde_json::Value::String(stale_key.to_owned());
+        });
+
+        let again = build(&opts(&r), &langs()).unwrap();
+        assert_eq!(again.reused_extractions, 0);
+        assert_eq!(keys(&again.manifest), keys(&fresh.manifest));
+    }
+}
