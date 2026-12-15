@@ -342,3 +342,62 @@ fn facts_are_opt_in() {
     );
     assert!(ex.facts.is_empty());
 }
+
+/// A chain of top-level functions that ends in a computed environment read.
+/// Discovery follows the calls up the chain; following one link per round over
+/// every body is cubic in the number of functions.
+#[test]
+fn a_delegation_chain_is_not_rescanned() {
+    let n = 1500;
+    let mut src = String::new();
+    for i in 0..n {
+        src.push_str(&format!(
+            "function f{i}(k: string): string {{ return f{}(k); }}\n",
+            i + 1
+        ));
+    }
+    src.push_str(&format!(
+        "function f{n}(k: string): string {{ return process.env[k] ?? 'none'; }}\nexport function \
+         read(k: string): string {{ return f0(k); }}\n"
+    ));
+    let start = std::time::Instant::now();
+    let _ = facts("chain.ts", &src);
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_secs() < 20, "{elapsed:?}");
+}
+
+/// The call chain is followed across more than one function, and a function
+/// past the file's discovery budget is still a candidate, so the helper at the
+/// head of the chain is found.
+#[test]
+fn helper_discovery_follows_calls_through_the_budget() {
+    let short = "function inner(k: string): string { return process.env[k]; }\nfunction mid(k: \
+                 string): string { return inner(k); }\nexport function read(k: string): string { \
+                 return mid(k); }\n";
+    assert_eq!(
+        helper(&facts("chain.ts", short), "read").map(|v| v.alts.clone()),
+        Some(vec![term(
+            EnvBase::Str,
+            vec![EnvPart::Var(EnvName::Arg(0))]
+        )])
+    );
+    let mut deep = String::from("export function read(k: string): string { return f4200(k); }\n");
+    for i in 0..4200 {
+        deep.push_str(&format!(
+            "function f{i}(k: string): string {{ return f{}(k); }}\n",
+            i + 1
+        ));
+    }
+    deep.push_str("function f4200(k: string): string { return process.env[k]; }\n");
+    let start = std::time::Instant::now();
+    let fs = facts("deep.ts", &deep);
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_secs() < 20, "{elapsed:?}");
+    assert_eq!(
+        helper(&fs, "read").map(|v| v.alts.clone()),
+        Some(vec![term(
+            EnvBase::Str,
+            vec![EnvPart::Var(EnvName::Arg(0))]
+        )])
+    );
+}

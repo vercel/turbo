@@ -44,6 +44,8 @@
 //! result is such a template, the function is recorded as a helper; otherwise
 //! calls to it stay unknown.
 
+use std::collections::HashMap;
+
 use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::AstNodes;
 use oxc_span::{GetSpan, Span};
@@ -76,6 +78,10 @@ const MAX_ALTS: usize = 64;
 const MAX_SETS: usize = 4096;
 /// Arguments a helper with a rest parameter is summarized for.
 const REST_ARGS: usize = 4;
+/// Maximum top-level functions of a file whose bodies helper discovery scans.
+/// Past it a function stays a candidate, because whether it reads the
+/// environment is unknown there, rather than being dropped from discovery.
+const MAX_HELPER_FNS: usize = 4096;
 
 /// The function name in the payload of argument placeholders.
 const ARG_FN: &str = "$env";
@@ -705,49 +711,85 @@ fn top_functions<'a>(program: &'a Program<'a>, text: &str) -> Vec<TopFn<'a>> {
             _ => {}
         }
     }
+    // The functions by name: `named` above and the call graph below both look
+    // them up, and a file can hold one entry per top-level function.
+    let mut index: HashMap<&'a str, Vec<usize>> = HashMap::new();
+    for (i, f) in out.iter().enumerate() {
+        index.entry(f.name).or_default().push(i);
+    }
     for (local, exported) in named {
-        if let Some(f) = out.iter_mut().find(|f| f.name == local)
-            && !f.exports.contains(&exported)
+        if let Some(&i) = index.get(local).and_then(|is| is.first())
+            && !out[i].exports.contains(&exported)
         {
-            f.exports.push(exported);
+            out[i].exports.push(exported);
         }
     }
     // Functions that read the environment, directly or through another function of
     // the file (by name, textually: a cheap filter, the evaluation decides).
+    // Each body is read once to build the file's call graph and reachability
+    // then walks the reverse edges, so the pass is linear in the file: following
+    // a delegation chain one link per round over every body is cubic in the
+    // number of functions.
     let body = |f: &TopFn<'a>| -> &str {
         let sp = f.f.span();
         text.get(sp.start as usize..sp.end as usize).unwrap_or("")
     };
-    for f in &mut out {
-        f.envish = body(f).contains("process.env");
-    }
-    loop {
-        let names: Vec<&str> = out.iter().filter(|f| f.envish).map(|f| f.name).collect();
-        let calls: Vec<bool> = out
-            .iter()
-            .map(|f| {
-                let b = body(f);
-                !f.envish
-                    && names.iter().any(|n| {
-                        b.match_indices(n).any(|(at, _)| {
-                            b.as_bytes().get(at + n.len()) == Some(&b'(')
-                                && (at == 0 || !is_ident_byte(b.as_bytes()[at - 1]))
-                        })
-                    })
-            })
-            .collect();
-        let mut changed = false;
-        for (f, hit) in out.iter_mut().zip(calls) {
-            if hit {
-                f.envish = true;
-                changed = true;
-            }
+    let mut callers: Vec<Vec<usize>> = vec![Vec::new(); out.len()];
+    let mut envish: Vec<usize> = Vec::new();
+    for (i, f) in out.iter_mut().enumerate() {
+        if i >= MAX_HELPER_FNS {
+            // Past the file's budget it is unknown whether the function reads
+            // the environment, so it stays a candidate.
+            f.envish = true;
+            envish.push(i);
+            continue;
         }
-        if !changed {
-            break;
+        let b = body(f);
+        if b.contains("process.env") {
+            f.envish = true;
+            envish.push(i);
+            continue;
+        }
+        // Every name the body calls, in one pass over it, is an edge to the
+        // function of that name. Only the functions that do not read the
+        // environment themselves need their edges.
+        called(b, |name| {
+            for &j in index.get(name).into_iter().flatten() {
+                callers[j].push(i);
+            }
+        });
+    }
+    // Environment reachability along the reverse edges: a function that calls
+    // one that reads the environment reads it too. A function is marked once
+    // and its callers walked once, so the propagation is linear in the calls of
+    // the file.
+    while let Some(j) = envish.pop() {
+        for &i in &callers[j] {
+            if !out[i].envish {
+                out[i].envish = true;
+                envish.push(i);
+            }
         }
     }
     out
+}
+
+/// The names `b` calls: every identifier written directly before `(`, each one
+/// in one pass over `b`.
+fn called(b: &str, mut f: impl FnMut(&str)) {
+    let bytes = b.as_bytes();
+    let mut at = 0;
+    while let Some(open) = memchr::memchr(b'(', &bytes[at..]) {
+        let open = at + open;
+        let mut start = open;
+        while start > 0 && is_ident_byte(bytes[start - 1]) {
+            start -= 1;
+        }
+        if start < open {
+            f(&b[start..open]);
+        }
+        at = open + 1;
+    }
 }
 
 fn is_ident_byte(b: u8) -> bool {
