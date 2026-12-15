@@ -1331,6 +1331,69 @@ fn test_multiple_extends_later_entry_overrides_earlier() {
     assert_eq!(task.outputs.inclusions, vec!["b/**"]);
 }
 
+#[test]
+fn test_nested_extends_respects_explicit_later_entry() {
+    let repo_root_dir = TempDir::with_prefix("repo").unwrap();
+    let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
+    let package_graph = mock_package_graph(
+        &repo_root,
+        package_jsons! {
+            repo_root,
+            "app-a" => [],
+            "app-b" => [],
+            "preset-a" => [],
+            "preset-b" => []
+        },
+    );
+
+    let turbo_jsons = vec![
+        (
+            PackageName::Root,
+            turbo_json(json!({"tasks": {"build": {}}})),
+        ),
+        (
+            PackageName::from("preset-a"),
+            turbo_json(json!({
+                "extends": ["//", "preset-b"],
+                "tasks": {"build": {"cache": true}}
+            })),
+        ),
+        (
+            PackageName::from("preset-b"),
+            turbo_json(json!({
+                "extends": ["//"],
+                "tasks": {"build": {"cache": false}}
+            })),
+        ),
+        (
+            PackageName::from("app-a"),
+            turbo_json(json!({
+                "extends": ["//", "preset-a"],
+                "tasks": {}
+            })),
+        ),
+        (
+            PackageName::from("app-b"),
+            turbo_json(json!({
+                "extends": ["//", "preset-a", "preset-b"],
+                "tasks": {}
+            })),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let loader = TestTurboJsonLoader::new(turbo_jsons);
+    let engine = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
+        .with_tasks(Some(Spanned::new(TaskName::from("build"))))
+        .with_workspaces(vec![PackageName::from("app-a"), PackageName::from("app-b")])
+        .build()
+        .unwrap();
+
+    assert!(task_definition(&engine, "app-a#build").cache);
+    assert!(!task_definition(&engine, "app-b#build").cache);
+}
+
 // Test that extends: false requires the task to exist in the chain (error case
 // verification)
 #[test]
