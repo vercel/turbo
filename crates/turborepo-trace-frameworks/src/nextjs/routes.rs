@@ -347,6 +347,9 @@ impl Context {
     }
 }
 
+/// A table's page routes, indexed by the `@slot` directory they render in.
+type Slots<'a> = HashMap<&'a str, SlotRoutes<'a>>;
+
 /// The page routes rendering in one `@slot` directory.
 #[derive(Default)]
 struct SlotRoutes<'a> {
@@ -795,10 +798,12 @@ impl RouteTable {
 
     /// The files `route` composes, for a walk that may spend `budget` units.
     fn closure_within(&self, route: &Route, budget: u32) -> SegmentClosure {
-        let slots = self.slot_routes();
         let mut files = BTreeSet::new();
         let mut walk = ClosureWalk::new(budget);
-        self.closure_into(route, &slots, &mut files, 0, Context::Hard, &mut walk);
+        // Built on the first parallel route the walk reaches, so a table without
+        // one, and every Pages Router route and handler, costs nothing to index.
+        let mut slots: Option<Slots<'_>> = None;
+        self.closure_into(route, &mut slots, &mut files, 0, Context::Hard, &mut walk);
         if walk.exhausted {
             return SegmentClosure {
                 files: self.all_files(),
@@ -817,8 +822,8 @@ impl RouteTable {
     }
 
     /// Page routes by the `@slot` directory they render in.
-    fn slot_routes(&self) -> HashMap<&str, SlotRoutes<'_>> {
-        let mut slots: HashMap<&str, SlotRoutes<'_>> = HashMap::new();
+    fn slot_routes(&self) -> Slots<'_> {
+        let mut slots: Slots<'_> = HashMap::new();
         for r in &self.routes {
             let (Some(slot), RouteKind::Page) = (r.slot.as_deref(), r.kind) else {
                 continue;
@@ -845,10 +850,10 @@ impl RouteTable {
         out.into_iter().collect()
     }
 
-    fn closure_into(
-        &self,
+    fn closure_into<'a>(
+        &'a self,
         route: &Route,
-        slots: &HashMap<&str, SlotRoutes<'_>>,
+        slots: &mut Option<Slots<'a>>,
         files: &mut BTreeSet<String>,
         depth: u32,
         context: Context,
@@ -876,6 +881,9 @@ impl RouteTable {
             return;
         }
         let chain = self.chain(&route.dir);
+        if slots.is_none() && chain.iter().any(|&i| !self.dirs[i].slots.is_empty()) {
+            *slots = Some(self.slot_routes());
+        }
         for &di in &chain {
             let d = &self.dirs[di];
             for b in BOUNDARY {
@@ -903,12 +911,18 @@ impl RouteTable {
                 if route.slot.as_deref() == Some(sd.rel.as_str()) {
                     continue;
                 }
-                let listed = slots.get(sd.rel.as_str());
-                let pages = listed.map_or(&[][..], |s| &s.hard[..]);
-                if !walk.step() {
-                    return;
-                }
-                match match_slot_page(pages, route, walk) {
+                // Copied out, since the recursion below borrows `slots` again.
+                let (matched, intercepts) = {
+                    let listed = slots.as_ref().and_then(|s| s.get(sd.rel.as_str()));
+                    let pages = listed.map_or(&[][..], |s| &s.hard[..]);
+                    if !walk.step() {
+                        return;
+                    }
+                    let matched = match_slot_page(pages, route, walk);
+                    let intercepts: Vec<&Route> = listed.map_or_else(Vec::new, |s| s.soft.clone());
+                    (matched, intercepts)
+                };
+                match matched {
                     Some(m) => self.closure_into(m, slots, files, depth + 1, context, walk),
                     None => {
                         if let Some(f) = sd.files.get("default") {
@@ -921,11 +935,11 @@ impl RouteTable {
                         }
                     }
                 }
-                for r in listed.map_or(&[][..], |s| &s.soft[..]) {
+                for r in intercepts {
                     if !walk.step() {
                         return;
                     }
-                    let mut plain = (*r).clone();
+                    let mut plain = r.clone();
                     plain.intercept = None;
                     let mut s2 = BTreeSet::new();
                     self.closure_into(&plain, slots, &mut s2, depth + 1, Context::Soft, walk);
