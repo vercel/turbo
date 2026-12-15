@@ -121,6 +121,7 @@ pub(crate) struct Engine<'a, 's> {
     no_consts: HashMap<&'a str, (JsVal, bool)>,
     site_steps: u32,
     file_steps: u32,
+    total_steps: u64,
     depth: u32,
     memo: HashMap<SymbolId, V<'a>>,
     busy: Vec<Busy<'a>>,
@@ -163,6 +164,7 @@ impl<'a, 's> Engine<'a, 's> {
             no_consts: HashMap::new(),
             site_steps: 0,
             file_steps: FILE_STEPS,
+            total_steps: 0,
             depth: 0,
             memo: HashMap::new(),
             busy: Vec::new(),
@@ -203,6 +205,7 @@ impl<'a, 's> Engine<'a, 's> {
     pub(super) fn end(&mut self, budget: u32) {
         let used = budget.saturating_sub(self.site_steps);
         self.file_steps = self.file_steps.saturating_sub(used);
+        self.total_steps = self.total_steps.saturating_add(used as u64);
     }
 
     /// The value of the expression `e` of a site.
@@ -309,6 +312,12 @@ impl<'a, 's> Engine<'a, 's> {
     /// Evaluation steps used so far (of the file budget).
     pub(super) fn steps_used(&self) -> u32 {
         FILE_STEPS - self.file_steps
+    }
+
+    /// Total evaluation steps spent across all sites in this file, including
+    /// sites evaluated after `file_steps` reached zero.
+    pub(super) fn total_steps(&self) -> u64 {
+        self.total_steps
     }
 
     // ---- helpers ----
