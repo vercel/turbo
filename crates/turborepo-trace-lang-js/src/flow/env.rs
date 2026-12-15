@@ -1163,37 +1163,177 @@ pub(super) fn collect<'a>(engine: &mut Engine<'a, '_>, nodes: &AstNodes<'a>) -> 
     facts
 }
 
-/// The index of the last significant byte before `k` (inclusive): whitespace,
-/// `//` lines, trailing `//` comments and `/* */` comments are skipped.
-fn prev_significant(src: &[u8], mut k: usize) -> Option<usize> {
-    loop {
-        while matches!(src.get(k), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            k = k.checked_sub(1)?;
+/// The last significant byte before a position, tracked in one forward pass
+/// over the source. Whitespace, comments and the inside of strings and template
+/// literals are skipped, so answering the queries of a file in increasing order
+/// costs the bytes between them, not the text before each one.
+struct Significant<'s> {
+    src: &'s [u8],
+    /// The next byte to read.
+    pos: usize,
+    /// The contexts inside the current one; [`Ctx::Code`] when empty.
+    stack: Vec<Ctx>,
+    /// The last byte that is syntax: not whitespace, a comment or string text.
+    last: Option<u8>,
+    /// Only spaces and tabs so far on the current line.
+    blank_line: bool,
+    /// No `*/` opens at or after this offset.
+    no_block_end: usize,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Ctx {
+    /// The top level of the file.
+    Code,
+    /// A `{ ... }` block inside a template expression: its `}` closes it.
+    Brace,
+    /// A `${ ... }` template expression: its `}` returns to the template.
+    TemplateExpr,
+    /// The text of a template literal.
+    Template,
+    /// A string literal opened with this quote.
+    Str(u8),
+    /// A `//` comment, to the end of the line.
+    Line,
+}
+
+impl<'s> Significant<'s> {
+    fn new(src: &'s [u8]) -> Self {
+        Self {
+            src,
+            pos: 0,
+            stack: Vec::new(),
+            last: None,
+            blank_line: true,
+            no_block_end: src.len(),
         }
-        let line_start = memchr::memrchr(b'\n', &src[..=k]).map_or(0, |i| i + 1);
-        let line = &src[line_start..=k];
-        let indent = line
-            .iter()
-            .position(|b| !matches!(b, b' ' | b'\t'))
-            .unwrap_or(0);
-        let text = &line[indent..];
-        if text.starts_with(b"//") || text.starts_with(b"*") || text.starts_with(b"/*") {
-            // A comment line.
-            k = line_start.checked_sub(1)?;
-            continue;
+    }
+
+    /// The last significant byte before `up_to`.
+    fn before(&mut self, up_to: usize) -> Option<u8> {
+        self.advance(up_to.min(self.src.len()));
+        self.last
+    }
+
+    fn advance(&mut self, up_to: usize) {
+        let src = self.src;
+        while self.pos < up_to {
+            let p = self.pos;
+            let b = src[p];
+            match self.stack.last().copied().unwrap_or(Ctx::Code) {
+                Ctx::Line => {
+                    self.pos += 1;
+                    if b == b'\n' {
+                        self.stack.pop();
+                        self.blank_line = true;
+                    }
+                }
+                Ctx::Str(q) => {
+                    if b == b'\\' {
+                        self.pos += 2;
+                    } else if b == q {
+                        self.pos += 1;
+                        self.stack.pop();
+                        self.last = Some(q);
+                    } else {
+                        if b == b'\n' {
+                            // A string ends at the end of its line: a quote in
+                            // a comment or a JSX text does not open one.
+                            self.stack.pop();
+                            self.blank_line = true;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                Ctx::Template => {
+                    if b == b'\\' {
+                        self.pos += 2;
+                    } else if b == b'`' {
+                        self.pos += 1;
+                        self.stack.pop();
+                        self.last = Some(b'`');
+                    } else if b == b'$' && src.get(p + 1) == Some(&b'{') {
+                        self.pos += 2;
+                        self.stack.push(Ctx::TemplateExpr);
+                        self.last = Some(b'{');
+                        self.blank_line = false;
+                    } else {
+                        if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                            self.last = Some(b);
+                        } else if b == b'\n' {
+                            self.blank_line = true;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                Ctx::Code | Ctx::Brace | Ctx::TemplateExpr => match b {
+                    b' ' | b'\t' | b'\r' => self.pos += 1,
+                    b'\n' => {
+                        self.pos += 1;
+                        self.blank_line = true;
+                    }
+                    b'/' if src.get(p + 1) == Some(&b'/') => {
+                        self.pos += 2;
+                        self.stack.push(Ctx::Line);
+                        self.blank_line = false;
+                    }
+                    b'/' if src.get(p + 1) == Some(&b'*') => {
+                        let close = (p + 2 < self.no_block_end)
+                            .then(|| memchr::memmem::find(&src[p + 2..self.no_block_end], b"*/"))
+                            .flatten();
+                        match close {
+                            Some(end) => {
+                                self.pos = p + 2 + end + 2;
+                                self.blank_line = false;
+                            }
+                            None => {
+                                // No `*/` follows, here or after any later `/*`.
+                                self.no_block_end = p + 2;
+                                self.pos += 1;
+                                self.last = Some(b);
+                                self.blank_line = false;
+                            }
+                        }
+                    }
+                    b'\'' | b'"' => {
+                        self.pos += 1;
+                        self.stack.push(Ctx::Str(b));
+                        self.blank_line = false;
+                    }
+                    b'`' => {
+                        self.pos += 1;
+                        self.stack.push(Ctx::Template);
+                        self.blank_line = false;
+                    }
+                    b'{' => {
+                        if !self.stack.is_empty() {
+                            self.stack.push(Ctx::Brace);
+                        }
+                        self.mark(b);
+                    }
+                    b'}' => {
+                        if matches!(self.stack.last(), Some(Ctx::Brace | Ctx::TemplateExpr)) {
+                            self.stack.pop();
+                        }
+                        self.mark(b);
+                    }
+                    b'*' if self.blank_line => {
+                        // A line that starts with `*` continues a comment.
+                        self.pos += 1;
+                        self.stack.push(Ctx::Line);
+                        self.blank_line = false;
+                    }
+                    _ => self.mark(b),
+                },
+            }
         }
-        if let Some(c) = memchr::memmem::rfind(text, b" //") {
-            // Code followed by a comment.
-            k = (line_start + indent + c).checked_sub(1)?;
-            continue;
-        }
-        if text.ends_with(b"*/")
-            && let Some(open) = memchr::memmem::rfind(&src[..k], b"/*")
-        {
-            k = open.checked_sub(1)?;
-            continue;
-        }
-        return Some(k);
+    }
+
+    /// Records `b` at the current position as syntax and steps over it.
+    fn mark(&mut self, b: u8) {
+        self.pos += 1;
+        self.last = Some(b);
+        self.blank_line = false;
     }
 }
 
@@ -1208,7 +1348,15 @@ fn prev_significant(src: &[u8], mut k: usize) -> Option<usize> {
 /// - followed by `=` in command-line text (`X=v`);
 ///
 /// and for `process.env[...]`, `process.env = ...` and `process.env.x = ...`.
+///
+/// One forward pass: every byte is read a bounded number of times whatever its
+/// shape, including a single line with a candidate at every token.
 pub(crate) fn may_have_facts(src: &[u8]) -> bool {
+    if src.len() > super::MAX_BYTES {
+        // A file the flow pass refuses to parse has no facts to collect: say
+        // maybe rather than scan it.
+        return true;
+    }
     let n = src.len();
     let skip_ws = |mut j: usize| {
         while j < n && matches!(src[j], b' ' | b'\t' | b'\r' | b'\n') {
@@ -1247,6 +1395,8 @@ pub(crate) fn may_have_facts(src: &[u8]) -> bool {
             }
         }
     }
+    let mut sig = Significant::new(src);
+    let mut spread = None;
     let mut i = 0;
     while i < n {
         let c = src[i];
@@ -1257,6 +1407,9 @@ pub(crate) fn may_have_facts(src: &[u8]) -> bool {
                     i += 1;
                 }
             } else {
+                if c == b'.' && src.get(i + 1) == Some(&b'.') && src.get(i + 2) == Some(&b'.') {
+                    spread = Some(i);
+                }
                 i += 1;
             }
             continue;
@@ -1286,20 +1439,13 @@ pub(crate) fn may_have_facts(src: &[u8]) -> bool {
             return true;
         }
         // The significant byte before the name (and its opening quote).
-        let before = (if quoted {
-            s.checked_sub(2)
-        } else {
-            s.checked_sub(1)
-        })
-        .and_then(|k| prev_significant(src, k))
-        .map(|k| src[k]);
+        let before = sig.before(if quoted { s - 1 } else { s });
         match (before, next) {
             // An object key.
             (Some(b'{' | b','), b':') if src.get(j + 1) != Some(&b':') => return true,
             // A shorthand key in an object with a spread.
             (Some(b'{' | b','), b'}' | b',') if !quoted => {
-                let from = s.saturating_sub(2048);
-                if memchr::memmem::find(&src[from..s], b"...").is_some() {
+                if spread.is_some_and(|p| p >= s.saturating_sub(2048)) {
                     return true;
                 }
             }
