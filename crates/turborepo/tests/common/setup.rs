@@ -1,5 +1,4 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
-#![allow(dead_code)]
 
 use std::{
     ffi::{OsStr, OsString},
@@ -11,15 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn manifest_dir() -> PathBuf {
-    // Prefer the runtime env var, which cargo sets when it runs the tests. Fall
-    // back to the compile-time value for a test binary that is started
-    // directly.
-    match std::env::var("CARGO_MANIFEST_DIR") {
-        Ok(dir) => PathBuf::from(dir),
-        Err(_) => PathBuf::from(env!("CARGO_MANIFEST_DIR")),
-    }
-}
+use super::manifest_dir;
 
 fn workspace_root() -> PathBuf {
     manifest_dir()
@@ -151,7 +142,7 @@ pub fn setup_package_manager(
 ///
 /// The install directory is placed outside `target_dir` so Corepack shims don't
 /// appear as task inputs.
-pub fn setup_corepack(
+fn setup_corepack(
     target_dir: &Path,
     package_manager: &str,
     corepack_dir: &Path,
@@ -206,7 +197,7 @@ pub fn prepare_corepack_from_package_json(dir: &Path) {
 }
 
 /// Install dependencies using the specified package manager.
-pub fn install_deps(
+fn install_deps(
     target_dir: &Path,
     package_manager: &str,
     corepack_dir: &Path,
@@ -559,6 +550,10 @@ fn normalize_lockfile_on_windows(_dir: &Path, _filename: &str) {
 /// `xdg_data_home`, or unset, as integration tests run the binary. Windows
 /// locates it through the shell, not `HOME`; tests there set
 /// `TURBO_TOOL_STORE` instead.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
+))]
 pub fn user_tool_store(home: &Path, xdg_data_home: Option<&Path>) -> PathBuf {
     let data = xdg_data_home.map_or_else(|| home.join(".local/share"), Path::to_owned);
     data.join("turborepo").join("tools")
