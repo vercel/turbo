@@ -857,8 +857,8 @@ impl<'a> DiskSource<'a> {
     /// A mock call names its module by a request; whether a request names a
     /// consulted file is decided by name, on the side of naming too much:
     /// the request's last segment is the file's name without its extension,
-    /// or the directory of an index file. A request that is not a literal
-    /// names every module.
+    /// or, for an index file, the directory it fills or the file's own name.
+    /// A request that is not a literal names every module.
     fn mocking(&self) -> Vec<(Vec<String>, Vec<String>)> {
         let relied = match self.stats.lock() {
             Ok(s) => s.relied.clone(),
@@ -871,46 +871,54 @@ impl<'a> DiskSource<'a> {
             return Vec::new();
         };
         // What a request has to end with (a file) or be (a package) to name each
-        // builder source: the file's name without its extension, or the
-        // directory of an index file.
-        let needle = |what: &str| -> String {
+        // builder source: the file's name without its extension, and for an index
+        // file the directory it fills too, since a request may name either.
+        let names_of = |what: &str| -> Vec<String> {
             match what.strip_prefix("pkg:") {
-                Some(p) => p.to_owned(),
+                Some(p) => vec![p.to_owned()],
                 None => {
                     let (dir, file) = what.rsplit_once('/').unwrap_or(("", what));
                     let stem = file.split('.').next().unwrap_or(file);
-                    if stem == "index" {
-                        dir.rsplit('/').next().unwrap_or(dir).to_owned()
+                    let dir = dir.rsplit('/').next().unwrap_or(dir);
+                    if stem != "index" || dir.is_empty() {
+                        vec![stem.to_owned()]
                     } else {
-                        stem.to_owned()
+                        vec![dir.to_owned(), stem.to_owned()]
                     }
                 }
             }
         };
-        let needles: Vec<String> = relied.keys().map(|w| needle(w)).collect();
-        let names = |request: &str, what: &str, needle: &str| {
+        let needles: Vec<Vec<String>> = relied.keys().map(|w| names_of(w)).collect();
+        let names = |request: &str, what: &str, needles: &[String]| {
             if what.starts_with("pkg:") {
-                needle == request
-                    || needle
-                        .strip_prefix(request)
-                        .is_some_and(|r| r.starts_with('/'))
-                    || request
-                        .strip_prefix(needle)
-                        .is_some_and(|r| r.starts_with('/'))
+                needles.iter().any(|needle| {
+                    let needle = needle.as_str();
+                    needle == request
+                        || needle
+                            .strip_prefix(request)
+                            .is_some_and(|r| r.starts_with('/'))
+                        || request
+                            .strip_prefix(needle)
+                            .is_some_and(|r| r.starts_with('/'))
+                })
             } else {
                 let last = request.rsplit('/').next().unwrap_or(request);
-                needle == last || needle == last.split('.').next().unwrap_or(last)
+                let stem = last.split('.').next().unwrap_or(last);
+                needles
+                    .iter()
+                    .any(|needle| needle.as_str() == last || needle.as_str() == stem)
             }
         };
-        let calls = (facts.mocks)(&needles);
+        let asked: Vec<String> = needles.iter().flatten().cloned().collect();
+        let calls = (facts.mocks)(&asked);
         let mut found: Vec<(Vec<String>, Vec<String>)> = Vec::new();
         let mut why: BTreeMap<String, String> = BTreeMap::new();
-        for ((what, by), needle) in relied.iter().zip(&needles) {
+        for ((what, by), needles) in relied.iter().zip(&needles) {
             let mut mockers: Vec<String> = Vec::new();
             for (path, requests) in &calls {
                 let hit = requests
                     .iter()
-                    .find(|r| r.as_deref().is_none_or(|r| names(r, what, needle)));
+                    .find(|r| r.as_deref().is_none_or(|r| names(r, what, needles)));
                 if let Some(request) = hit {
                     mockers.push(path.clone());
                     why.entry(path.clone()).or_insert_with(|| {
