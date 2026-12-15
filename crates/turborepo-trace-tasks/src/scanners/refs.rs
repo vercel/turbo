@@ -72,13 +72,21 @@ pub fn add_spec(base: &Path, s: &str, cfg_dir: &Path, out: &mut TaskSpec) -> boo
 pub fn spec_refs(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let b = text.as_bytes();
+    // Where the next marker may start: past the value the previous one consumed.
+    // Scanning every marker from its own offset instead copies the same suffix
+    // once per marker, which is quadratic in a comment of adjacent markers.
+    let mut resume = 0;
     for (i, _) in text.match_indices("$ref") {
+        if i < resume {
+            continue;
+        }
         let mut j = i + 4;
         // `"$ref": "x"` or `$ref: x` or `$ref: 'x'`
         while j < b.len() && matches!(b[j], b'"' | b'\'' | b' ' | b'\t') {
             j += 1;
         }
         if j >= b.len() || b[j] != b':' {
+            resume = i + 4;
             continue;
         }
         j += 1;
@@ -107,6 +115,7 @@ pub fn spec_refs(text: &str) -> Vec<String> {
         if !file.is_empty() {
             out.push(file.to_string());
         }
+        resume = j;
     }
     for line in text.lines() {
         // graphql-import style: `# import * from "x.graphql"` / `#import "./f.graphql"`
@@ -139,5 +148,33 @@ mod tests {
             spec_refs("#import \"./frag.graphql\"\ntype A"),
             ["./frag.graphql"]
         );
+    }
+
+    /// Adjacent markers in a comment have no delimiter between them, so each
+    /// one's value runs to the end of the line. Resuming past the value keeps
+    /// one marker from copying what the next one also reads.
+    #[test]
+    fn adjacent_markers_stay_linear() {
+        let markers = "$ref:".repeat(20_000);
+        let y = format!("a: {{$ref: b.yaml}}\n# {markers}\nc:\n  $ref: './d.yaml#/X'\n");
+        let start = std::time::Instant::now();
+        let refs = spec_refs(&y);
+        let elapsed = start.elapsed();
+        let copied: usize = refs.iter().map(String::len).sum();
+        assert!(
+            refs.contains(&"b.yaml".to_string()) && refs.contains(&"./d.yaml".to_string()),
+            "{refs:?}"
+        );
+        assert!(
+            refs.len() <= 4,
+            "one reference from the comment, not one per marker: {}",
+            refs.len()
+        );
+        assert!(
+            copied <= y.len(),
+            "{copied} bytes copied from a {} byte file",
+            y.len()
+        );
+        assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
     }
 }
