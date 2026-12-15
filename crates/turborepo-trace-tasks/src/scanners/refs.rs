@@ -99,6 +99,11 @@ pub fn spec_refs(text: &str) -> Vec<String> {
         }
         let start = j;
         while j < b.len() {
+            // A value never holds a marker: ending it here leaves the next marker
+            // to be read as one, instead of swallowing its reference.
+            if b[j..].starts_with(b"$ref") {
+                break;
+            }
             let c = b[j];
             if Some(c) == quote
                 || (quote.is_none() && matches!(c, b' ' | b'\n' | b'\r' | b',' | b'}' | b']'))
@@ -176,5 +181,25 @@ mod tests {
             y.len()
         );
         assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
+    }
+
+    /// A value that starts with structure, or an unterminated quote, can run
+    /// into the next marker's text. The marker's own reference still counts.
+    #[test]
+    fn markers_inside_apparent_values_are_still_read() {
+        for (text, want) in [
+            (
+                r#"{"properties":{"$ref":{"$ref":"./ref-value.json"}}}"#,
+                "./ref-value.json",
+            ),
+            (
+                r#"{"description": "$ref: 'example", "$ref": "./common.json"}"#,
+                "./common.json",
+            ),
+            ("$ref:$ref:$ref:./x.json\n", "./x.json"),
+        ] {
+            let refs = spec_refs(text);
+            assert!(refs.iter().any(|r| r == want), "{text} -> {refs:?}");
+        }
     }
 }
