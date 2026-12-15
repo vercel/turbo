@@ -151,8 +151,11 @@ fn loads_module(k: q::RefKind) -> bool {
 /// <spec> -> <request>`, see `fw::alias_edges`): such an edge belongs to every
 /// reference of the file with that specifier.
 fn aliased_spec(label: &str) -> Option<&str> {
-    let (left, _) = label.split_once(" -> ")?;
-    let (head, spec) = left.rsplit_once(' ')?;
+    let (left, rewritten) = label.split_once(" -> ")?;
+    if rewritten.contains(" -> ") {
+        return None;
+    }
+    let (head, spec) = left.split_once(' ')?;
     head.contains(':').then_some(spec)
 }
 
@@ -193,7 +196,10 @@ impl<'a> ModuleEdges<'a> {
             };
             by_spec.entry(spec).or_default().push(e.to);
             if (!spanless_alias || e.span.is_none())
-                && let Some(alias) = aliased_spec(spec)
+                && let Some(alias) = e
+                    .request
+                    .filter(|&r| r != spec)
+                    .or_else(|| aliased_spec(spec))
             {
                 by_spec.entry(alias).or_default().push(e.to);
             }
@@ -335,7 +341,7 @@ impl Graph {
                         origin: turborepo_trace_core::Origin,
                         detail: &str| {
                 stats.opened += 1;
-                patch.add_uncertainty_from(
+                patch.add_uncertainty_loading_from(
                     d.node,
                     crate::convert::query_unc_kind(
                         crate::convert::UNCERTAINTY_KINDS
@@ -352,6 +358,7 @@ impl Graph {
                             .position(|o| *o == origin)
                             .unwrap_or(0) as u8,
                     ),
+                    d.sink,
                 );
             };
             let attr = crate::convert::edge_attr(d.kind, Phase::Runtime, RefFlags::empty());
@@ -492,13 +499,14 @@ impl Graph {
                             .unwrap_or(0) as u8,
                     );
                     stats.opened += 1;
-                    patch.add_uncertainty_from(
+                    patch.add_uncertainty_loading_from(
                         d.node,
                         kind,
                         d.line,
                         &detail,
                         effect,
                         q::Origin::Cwd,
+                        d.sink,
                     );
                     patch.resolve_for_entries(d.node, kind, d.line, None, &detail);
                 }

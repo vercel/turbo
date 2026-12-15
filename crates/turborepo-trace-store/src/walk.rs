@@ -496,7 +496,7 @@ fn walk_incremental(
             let Ok(rel) = e.path().strip_prefix(&root) else {
                 return true;
             };
-            let rel = rel.to_string_lossy();
+            let rel = turborepo_trace_core::fs::graph_path(rel);
             if descend.contains(rel.as_ref()) || !old_dirs.contains(rel.as_ref()) {
                 return true;
             }
@@ -513,7 +513,7 @@ fn walk_incremental(
             if let Ok(e) = res
                 && let Ok(rel) = e.path().strip_prefix(root)
             {
-                let rel = rel.to_string_lossy().into_owned();
+                let rel = turborepo_trace_core::fs::graph_path(rel).into_owned();
                 if e.file_type().is_some_and(|t| t.is_dir()) {
                     if let Ok(md) = std::fs::symlink_metadata(e.path()) {
                         dirs.lock()
@@ -598,7 +598,7 @@ fn walk_stamped(root: &Path, out_dir: &Path, threads: usize) -> (Vec<String>, St
             if let Ok(e) = res
                 && let Ok(rel) = e.path().strip_prefix(root)
             {
-                let rel = rel.to_string_lossy().into_owned();
+                let rel = turborepo_trace_core::fs::graph_path(rel).into_owned();
                 if e.file_type().is_some_and(|t| t.is_dir()) {
                     if let Ok(md) = std::fs::symlink_metadata(e.path()) {
                         dirs.lock()

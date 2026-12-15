@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -236,6 +236,9 @@ fn package_resolutions(
             if let Some(human_name) = lockfile.human_name(package) {
                 identity = identity.with_human_name(human_name);
             }
+            if let Some(artifact) = lockfile.artifact_identity(package) {
+                identity = identity.with_artifact(artifact);
+            }
             identity
         })
         .collect();
@@ -382,7 +385,7 @@ mod tests {
     use std::hash::Hasher;
 
     use turbopath::AbsoluteSystemPath;
-    use turborepo_lockfiles::BunLockfile;
+    use turborepo_lockfiles::{BunLockfile, NpmLockfile};
 
     use super::*;
     use crate::{
@@ -412,6 +415,35 @@ mod tests {
         .to_string()
         .parse()
         .unwrap()
+    }
+
+    fn npm_lockfile(foo_integrity: &str) -> NpmLockfile {
+        let json = serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "name": "root", "dependencies": { "foo": "1.0.0" } },
+                "direct": { "name": "direct", "version": "1.0.0", "dependencies": { "foo": "1.0.0" } },
+                "transitive": { "name": "transitive", "version": "1.0.0", "dependencies": { "parent": "1.0.0" } },
+                "unrelated": { "name": "unrelated", "version": "1.0.0", "dependencies": { "bar": "1.0.0" } },
+                "node_modules/foo": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
+                    "integrity": foo_integrity
+                },
+                "node_modules/parent": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/parent/-/parent-1.0.0.tgz",
+                    "integrity": "sha512-parent",
+                    "dependencies": { "foo": "1.0.0" }
+                },
+                "node_modules/bar": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/bar/-/bar-1.0.0.tgz",
+                    "integrity": "sha512-bar"
+                }
+            }
+        });
+        NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap()
     }
 
     fn test_repository(root: &AbsoluteSystemPath) -> RepositoryKnowledge {
@@ -466,6 +498,88 @@ mod tests {
             false,
             AnchoredSystemPathBuf::from_raw("bun.lock").unwrap(),
         )
+    }
+
+    #[test]
+    fn npm_artifact_substitution_invalidates_only_consuming_workspaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let knowledge = test_repository(root);
+        // The root workspace declares nothing, so only the workspaces whose own
+        // closure contains `foo` can be selected by the substitution.
+        let dependencies: HashMap<String, BTreeMap<String, String>> = [
+            ("direct", "foo"),
+            ("transitive", "parent"),
+            ("unrelated", "bar"),
+        ]
+        .into_iter()
+        .map(|(workspace, dependency)| {
+            (
+                workspace.to_string(),
+                BTreeMap::from([(dependency.to_string(), "1.0.0".to_string())]),
+            )
+        })
+        .collect();
+        let resolve = |integrity: &str| {
+            let snapshot = resolve_dependencies(
+                root,
+                &knowledge,
+                Vec::new(),
+                &npm_lockfile(integrity),
+                dependencies.clone(),
+                false,
+                AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
+            )
+            .unwrap();
+            resolution_data(&snapshot.generation).unwrap().clone()
+        };
+        // The lockfile keeps `foo`'s name and version and swaps only the bytes it
+        // installs.
+        let before = resolve("sha512-before");
+        let after = resolve("sha512-after");
+        let foo_version = |data: &ExternalResolutionData| {
+            data.package_resolution("direct")
+                .unwrap()
+                .identities()
+                .first()
+                .unwrap()
+                .version()
+                .to_string()
+        };
+        assert_eq!(foo_version(&before), foo_version(&after));
+
+        for name in ["direct", "transitive", "unrelated"] {
+            let before_package = before.package_resolution(name).unwrap();
+            let after_package = after.package_resolution(name).unwrap();
+            if name == "unrelated" {
+                assert_eq!(before_package.identities(), after_package.identities());
+                assert_eq!(before_package.fingerprint(), after_package.fingerprint());
+            } else {
+                assert_ne!(
+                    before_package.identities(),
+                    after_package.identities(),
+                    "{name}"
+                );
+                assert_ne!(
+                    before_package.fingerprint(),
+                    after_package.fingerprint(),
+                    "{name}"
+                );
+            }
+        }
+
+        let ExternalResolutionChanges::Packages(changes) =
+            compare_resolution_data(&after, &before, false, ROOT_PKG_NAME).unwrap()
+        else {
+            panic!("a dependency-level change must not invalidate every workspace");
+        };
+        assert_eq!(
+            changes
+                .iter()
+                .map(|change| change.package.as_str())
+                .collect::<Vec<_>>(),
+            ["direct", "transitive"]
+        );
     }
 
     #[test]
@@ -734,6 +848,72 @@ mod tests {
     }
 }
 
+/// Packages whose dependency closure, before or after the change, contains the
+/// target of an override that changed between the two lockfiles. A scoped
+/// override (`parent>target`) only reaches packages that are `parent` or
+/// whose closure also contains `parent`.
+fn packages_reaching_changed_overrides(
+    current_lockfile: &dyn Lockfile,
+    previous_lockfile: &dyn Lockfile,
+    current: &ExternalResolutionData,
+    previous: &ExternalResolutionData,
+) -> HashSet<String> {
+    let overrides = current_lockfile.changed_overrides(previous_lockfile);
+    let (
+        ExternalResolutionData::Resolved {
+            completeness: ResolutionCompleteness::Complete,
+            packages: current,
+        },
+        ExternalResolutionData::Resolved {
+            completeness: ResolutionCompleteness::Complete,
+            packages: previous,
+        },
+    ) = (current, previous)
+    else {
+        return HashSet::new();
+    };
+    if overrides.is_empty() {
+        return HashSet::new();
+    }
+
+    let relevant = overrides
+        .iter()
+        .flat_map(|rule| std::iter::once(rule.target.as_str()).chain(rule.parent.as_deref()))
+        .collect::<HashSet<_>>();
+    let previous_by_package = previous
+        .iter()
+        .map(|package| (package.package(), package))
+        .collect::<HashMap<_, _>>();
+    // Closures share identities, so parse each key once.
+    let mut names = HashMap::<&str, Option<&str>>::new();
+    let mut affected = HashSet::new();
+    for package in current {
+        let closures = std::iter::once(package)
+            .chain(previous_by_package.get(package.package()).copied())
+            .flat_map(|resolution| resolution.identities());
+        let mut reached = HashSet::new();
+        for identity in closures {
+            let name = *names.entry(identity.key()).or_insert_with(|| {
+                current_lockfile
+                    .package_name(identity.key())
+                    .filter(|name| relevant.contains(name))
+            });
+            reached.extend(name);
+        }
+        let is_affected = overrides.iter().any(|rule| {
+            reached.contains(rule.target.as_str())
+                && rule
+                    .parent
+                    .as_deref()
+                    .is_none_or(|parent| parent == package.package() || reached.contains(parent))
+        });
+        if is_affected {
+            affected.insert(package.package().to_string());
+        }
+    }
+    affected
+}
+
 fn resolution_data(
     generation: &ExternalResolutionGeneration,
 ) -> Result<&ExternalResolutionData, ChangedPackagesError> {
@@ -788,16 +968,76 @@ impl PackageGraph {
             .external_resolution
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.compare_lockfile_resolutions(
-            resolution_data(
-                current_resolution
-                    .generation
-                    .as_deref()
-                    .ok_or(ChangedPackagesError::ResolutionUnavailable)?,
-            )?,
+        let current_resolution = resolution_data(
+            current_resolution
+                .generation
+                .as_deref()
+                .ok_or(ChangedPackagesError::ResolutionUnavailable)?,
+        )?;
+        self.compare_lockfiles(
+            current_lockfile,
+            previous_lockfile,
+            current_resolution,
             &previous_resolution,
-            current_lockfile.global_change(previous_lockfile),
         )
+    }
+
+    /// Compares two lockfiles' resolutions, including packages a changed
+    /// override reaches without changing their resolved package set.
+    pub(super) fn compare_lockfiles(
+        &self,
+        current_lockfile: &dyn Lockfile,
+        previous_lockfile: &dyn Lockfile,
+        current_resolution: &ExternalResolutionData,
+        previous_resolution: &ExternalResolutionData,
+    ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
+        let global_change = current_lockfile.global_change(previous_lockfile);
+        let override_affected = if global_change {
+            HashSet::new()
+        } else {
+            packages_reaching_changed_overrides(
+                current_lockfile,
+                previous_lockfile,
+                current_resolution,
+                previous_resolution,
+            )
+        };
+        let mut changes = self.compare_lockfile_resolutions(
+            current_resolution,
+            previous_resolution,
+            global_change,
+        )?;
+
+        // Add the packages an override change reaches whose resolved package
+        // set didn't change, e.g. an override rewired to a version that was
+        // already installed elsewhere. The root package is left out: any
+        // lockfile change already marks it, and treating it like a root
+        // dependency change would invalidate every package for an override
+        // of anything the root's tooling installs.
+        let already_changed = changes
+            .iter()
+            .map(|change| change.package.name.to_string())
+            .collect::<HashSet<_>>();
+        let mut added = override_affected
+            .into_iter()
+            .filter(|name| name != ROOT_PKG_NAME && !already_changed.contains(name))
+            .collect::<Vec<_>>();
+        added.sort_unstable();
+        for name in added {
+            let name = PackageName::from(name);
+            let context = self
+                .package_task_context(&name)
+                .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
+            changes.push(ExternalDependencyChange {
+                package: WorkspacePackage {
+                    name,
+                    path: context.directory().to_owned(),
+                },
+                added: Vec::new(),
+                removed: Vec::new(),
+            });
+        }
+        Ok(changes)
     }
 
     pub(super) fn compare_lockfile_resolutions(

@@ -80,12 +80,18 @@ pub const APIS: &[ApiEntry] = &[
     ApiEntry::new(&[], "include_bytes", RefKind::Embed)
         .style(CallStyle::Macro)
         .base(BaseRule::FileDir),
+    ApiEntry::new(&["doc_comment"], "doctest", RefKind::Embed)
+        .style(CallStyle::Macro)
+        .base(BaseRule::FileDir),
     // Crate-root relative embeds.
     ApiEntry::new(&["include_dir"], "include_dir", RefKind::Embed)
         .style(CallStyle::Macro)
         .base(BaseRule::PackageRoot),
     ApiEntry::new(&["sqlx"], "migrate", RefKind::Embed)
         .style(CallStyle::Macro)
+        .base(BaseRule::PackageRoot),
+    ApiEntry::new(&["pest_derive"], "grammar", RefKind::Embed)
+        .style(CallStyle::Attribute)
         .base(BaseRule::PackageRoot),
     ApiEntry::new(&["rust_embed"], "folder", RefKind::Embed)
         .style(CallStyle::Attribute)
@@ -101,10 +107,14 @@ pub const APIS: &[ApiEntry] = &[
     ApiEntry::new(&["fs"], "read", RefKind::FsRead),
     ApiEntry::new(&["fs"], "read_to_string", RefKind::FsRead),
     ApiEntry::new(&["fs"], "read_dir", RefKind::FsReadDir),
+    ApiEntry::new(&["fs"], "copy", RefKind::FsRead),
+    ApiEntry::new(&["fs"], "hard_link", RefKind::FsRead),
     ApiEntry::new(&["fs"], "metadata", RefKind::FsRead).flags(RefFlags::OPTIONAL),
     ApiEntry::new(&["fs_err"], "read", RefKind::FsRead),
     ApiEntry::new(&["fs_err"], "read_to_string", RefKind::FsRead),
     ApiEntry::new(&["fs_err"], "read_dir", RefKind::FsReadDir),
+    ApiEntry::new(&["fs_err"], "copy", RefKind::FsRead),
+    ApiEntry::new(&["fs_err"], "hard_link", RefKind::FsRead),
     ApiEntry::new(&["File"], "open", RefKind::FsRead),
     ApiEntry::new(&["File"], "open_buffered", RefKind::FsRead),
     // Build scripts: C sources and include directories compiled by the `cc` crate.
@@ -120,8 +130,10 @@ pub const APIS: &[ApiEntry] = &[
 /// language's `config_key`: a graph stored by an older model is not reused.
 /// (1: a crate's target directories are recorded for every file of the crate,
 /// also when the workspace's crate graph was the first to read the crate. 2:
-/// the toolchain file is an input of every file of a first-party crate.)
-const MODEL_VERSION: u32 = 2;
+/// the toolchain file is an input of every file of a first-party crate. 3:
+/// canonical parent lookups record ordinary directories as well as links.
+/// 4: module and embed resolution respects host-path confinement.)
+const MODEL_VERSION: u32 = 4;
 
 /// Where third-party crates live: the cargo registry, git checkouts and
 /// `vendor/`.
@@ -137,7 +149,9 @@ pub const ASSET_RULES: AssetRules = AssetRules {
 /// ([`names::names`]) and the test mark of its references
 /// (`RefFlags::TEST`). Part of [`Language::config_key`], so a change to it
 /// extracts every file again.
-const FACTS_VERSION: u32 = 1;
+/// Version 10 adds Pest grammars, doctest embeds, and macro-generated modules.
+/// Version 11 scopes path bindings and recognizes fresh temporary directories.
+const FACTS_VERSION: u32 = 11;
 
 /// Rust-specific options (cargo's flags). Including items and dependencies for
 /// every target is the shared [`TraceOptions::all_targets`] (`--all-targets`).

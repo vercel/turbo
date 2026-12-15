@@ -56,10 +56,9 @@ runs:
             curl --fail --show-error --silent --location \
               --output zig.zip \
               "https://ziglang.org/download/${version}/${archive}.zip"
-            unzip -q zig.zip
-            extracted_dir="${archive}"
-            mv "${extracted_dir}"/* "$zig_dir/"
-            rm -rf "$extracted_dir" zig.zip
+            # Git Bash's tar can shadow Windows' ZIP-capable bsdtar.
+            "$SYSTEMROOT/System32/tar.exe" -xf zig.zip -C "$zig_dir" --strip-components 1
+            rm zig.zip
             ;;
           *)
             echo "Unsupported runner OS: ${{ runner.os }}" >&2

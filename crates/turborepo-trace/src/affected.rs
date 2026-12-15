@@ -184,14 +184,9 @@ pub struct AffectedCmd {
 /// `<hash>-manifest.json`, the hash being 16 hexadecimal digits), or the
 /// temporary file one of them is written as (`.<its name>.<...>.tmp`).
 fn is_cache_entry(name: &str) -> bool {
-    let name = name.strip_prefix('.').unwrap_or(name);
-    let Some((hash, rest)) = name.split_at_checked(16) else {
-        return false;
-    };
-    hash.bytes().all(|b| b.is_ascii_hexdigit())
-        && [".tar.zst", "-meta.json", "-manifest.json"]
-            .iter()
-            .any(|s| rest == *s || (rest.starts_with(s) && rest.ends_with(".tmp")))
+    turborepo_cache::parse_entry_file_name(name).is_some_and(|entry| {
+        entry.hash.len() == 16 && entry.hash.bytes().all(|b| b.is_ascii_hexdigit())
+    })
 }
 
 /// Those of `paths` (relative to `root`) that git does not track: neither in
@@ -238,7 +233,8 @@ pub(crate) type SelectionSink =
 /// base is itself, and takes the selection document from `sink` (when set)
 /// instead of reading it as JSON.
 #[derive(Clone, Default)]
-pub(crate) struct Host {
+pub(crate) struct Host<'a> {
+    pub(crate) cargo: Option<&'a crate::api::cargo::TestPlan>,
     pub(crate) sink: Option<SelectionSink>,
 }
 
@@ -742,7 +738,7 @@ pub fn cmd_affected(cmd: AffectedCmd, out: &mut dyn Write) -> Result<ExitCode> {
 pub(crate) fn cmd_affected_for(
     cmd: AffectedCmd,
     out: &mut dyn Write,
-    host: Option<&Host>,
+    host: Option<&Host<'_>>,
 ) -> Result<ExitCode> {
     if cmd.format != AffectedFormat::Selection {
         if cmd.mode.is_some()
@@ -802,7 +798,11 @@ pub(crate) fn cmd_affected_for(
     }
 }
 
-fn affected(mut cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> Result<ExitCode> {
+fn affected(
+    mut cmd: AffectedCmd,
+    out: &mut dyn Write,
+    host: Option<&Host<'_>>,
+) -> Result<ExitCode> {
     let t0 = Instant::now();
     // The test `why` explains is an entry, as one of `--explain` is.
     if let Some(test) = cmd.why.as_ref().and_then(|w| w.test.clone()) {
@@ -1052,11 +1052,19 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> R
         .strict(cmd.strict);
     let aopts = opts.affected.clone();
     // Under --strict a working-directory path keeps its reading from the repository
-    // root (`turborepo_trace_store::Graph::set_cwd_root_always`).
+    // root (`turborepo_trace_store::Graph::set_cwd_root_always`), and a read whose
+    // directory cannot be bounded is not resolved with the test that reaches it
+    // (`turborepo_trace_store::Graph::set_cwd_strict`).
     g.set_cwd_root_always(cmd.strict);
+    g.set_cwd_strict(cmd.strict);
     // Working-directory-relative references resolved per test (same node ids as
     // `g`).
-    let dg = crate::graph::derived(&g, cmd.stats)?;
+    let mut patch = crate::graph::derived_patch(&g, cmd.stats)?;
+    let cargo_entries = host
+        .and_then(|h| h.cargo)
+        .map(|plan| plan.apply(&g, &mut patch))
+        .transpose()?;
+    let dg = turborepo_trace_graph::Patched::new(&g, patch);
     turborepo_trace_core::timing::mark("affected: derived layer");
     let engine = Engine::with_options(&dg, opts);
 
@@ -1255,7 +1263,11 @@ fn affected(mut cmd: AffectedCmd, out: &mut dyn Write, host: Option<&Host>) -> R
     // Entries to explain are entries too.
     specs.extend(cmd.explain.iter().cloned());
     let t_entries0 = Instant::now();
-    let mut entries = collect_entries(&g, &root, &specs, &cmd.entries_from, &cmd.tests)?;
+    let mut entries = if let Some(entries) = cargo_entries {
+        entries
+    } else {
+        collect_entries(&g, &root, &specs, &cmd.entries_from, &cmd.tests)?
+    };
     let task_entries = collect_tasks(&g, &cmd.tasks, cmd.all_tasks)?;
     for n in task_entries.iter() {
         entries.set.insert(n);
@@ -2099,12 +2111,21 @@ mod tests {
 
     #[test]
     fn cache_entries_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = turbopath::AbsoluteSystemPath::from_std_path(dir.path()).unwrap();
+        let paths = turborepo_cache::EntryPaths::new(cache_dir, "0123456789abcdef");
+        for path in [paths.archive(), paths.meta(), paths.manifest()] {
+            let name = path.file_name().unwrap();
+            assert!(is_cache_entry(name), "{name}");
+        }
+
         for name in [
             "0123456789abcdef.tar.zst",
             "0123456789abcdef-meta.json",
             "0123456789abcdef-manifest.json",
             ".0123456789abcdef-meta.json.4711.tmp",
             ".0123456789abcdef.tar.zst.4711.3.tmp",
+            ".0123456789abcdef-manifest.json.4711.3.tmp",
         ] {
             assert!(is_cache_entry(name), "{name}");
         }
@@ -2118,6 +2139,11 @@ mod tests {
             "00123456789abcdef.tar.zst",
             "é123456789abcdef.tar.zst",
             "meta.json",
+            ".0123456789abcdef.tar.zst",
+            "0123456789abcdef.tar.zst.4711.tmp",
+            ".0123456789abcdef.tar.zstfoo.tmp",
+            ".0123456789abcdef.tar.zst.tmp",
+            ".0123456789abcdef.tar.zst.notes.tmp",
         ] {
             assert!(!is_cache_entry(name), "{name}");
         }

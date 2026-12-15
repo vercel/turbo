@@ -10,6 +10,16 @@
     "bootstrapping": {
       "installCommand": "bash scripts/vercel-ci-install-tools.sh",
       "installEnv": {}
-    }
+    },
+    "tasks": [
+      {
+        "name": "turborepo-crates#test",
+        "env": {
+          "TURBO_SCM_BASE": {
+            "constant": { "value": "origin/main" }
+          }
+        }
+      }
+    ]
   }
 }

@@ -27,9 +27,9 @@ use rkyv::{Archive, Deserialize, Serialize, util::AlignedVec};
 use turbopath::{MAX_TRACE_ARTIFACT_BYTES, read_regular_file_bounded_bytes};
 
 /// Version of the shard layout. Bump on any change to the types in this module.
-/// (45: the key of a file that imports a workspace package through a lockfile
-/// link has the config chain that governs the link's resolution.)
-pub const FORMAT_VERSION: u32 = 45;
+/// (46: `EdgeRec::request` carries the original module request separately from
+/// a human-readable framework edge label.)
+pub const FORMAT_VERSION: u32 = 46;
 
 const MAGIC: &[u8; 8] = b"DTSHARD\0";
 const HEADER: usize = 32;
@@ -394,6 +394,8 @@ pub struct EdgeRec {
     pub span: [u32; 2],
     /// The specifier as written.
     pub spec: String,
+    /// Original module request when `spec` is a human-readable framework label.
+    pub request: Option<String>,
     /// Where it points.
     pub target: TargetRec,
 }
@@ -1315,6 +1317,7 @@ mod tests {
                         attr: 7,
                         span: [1, 9],
                         spec: "./b".into(),
+                        request: None,
                         target: TargetRec::Cross(CrossRec {
                             name: "react".into(),
                             version: Some("18.0.0".into()),

@@ -581,6 +581,24 @@ fn mapper_edges_read_what_the_import_reads() {
     assert_eq!(run("jest:moduleNameMapper @r/other -> /r/index.ts"), 1);
     // Other framework edges read everything.
     assert_eq!(run("jest:setup_file index.ts"), 1);
+    // An unstructured alias edge with multiple ` -> ` delimiters is ambiguous
+    // and conservatively reads everything rather than matching a truncated prefix.
+    assert_eq!(
+        run("vitest:resolve.alias ./index.ts -> extra -> /r/index.ts"),
+        1
+    );
+    // With a structured request, an arrow-containing alias specifier matches
+    // verbatim.
+    let attr = EdgeAttr::new(RefKind::Require, Phase::Runtime, RefFlags::NONE);
+    let structured = Edge {
+        to: None,
+        attr,
+        line: 0,
+        span: None,
+        specifier: Some("vitest:resolve.alias foo -> bar -> /r/index.ts"),
+        request: Some("foo -> bar"),
+    };
+    assert_eq!(crate::barrel::aliased_edge(&structured), Some("foo -> bar"));
 }
 
 #[test]
@@ -591,6 +609,7 @@ fn hops() {
         line: 0,
         span: None,
         specifier: spec,
+        request: None,
     };
     assert_eq!(hop("a.ts", &e(RefKind::Import, Some("./b"))), Hop::Load);
     assert_eq!(

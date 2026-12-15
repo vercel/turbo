@@ -63,7 +63,7 @@ pub const MEMBERS_LANG: &str = "task-members";
 /// builds).
 pub const PART_LANG: &str = "task-part";
 /// Version of the task integration, part of the options digest.
-pub const TASKS_VERSION: &str = "tasks-13";
+pub const TASKS_VERSION: &str = "tasks-15";
 
 /// The task workspace of one build, with name and root indexes for dependency
 /// closures.
@@ -159,6 +159,14 @@ struct HubView<'a> {
     pattern: &'a str,
     exclude: &'a [String],
     own: bool,
+}
+
+/// Paths to look up for a task entry, input, or config, plus a truncation
+/// reason when a written absolute path exceeded the elsewhere budget.
+#[derive(Default)]
+struct NamedPaths {
+    paths: Vec<(PathBuf, Option<String>)>,
+    truncated: Option<String>,
 }
 
 /// Task discovery for one build.
@@ -265,6 +273,7 @@ impl<'a> Tasks<'a> {
                 flags: RefFlags::empty(),
                 span: Span::DUMMY,
                 spec: spec.into(),
+                request: None,
                 uncertainty,
             },
             succ,
@@ -306,10 +315,15 @@ impl<'a> Tasks<'a> {
     /// - a host path ([`Tasks::host`]): nothing;
     /// - a path inside the repository: itself.
     ///
-    /// A path of the list that does not exist is a probe.
-    fn named(&self, p: &Path, written: &[PathBuf]) -> Vec<(PathBuf, Option<String>)> {
+    /// A path of the list that does not exist is a probe. When an absolute
+    /// written path exceeds the elsewhere budget, `truncated` carries the
+    /// reason so the caller can attach an open uncertainty to the task instead
+    /// of silently dropping the dependency.
+    fn named(&self, p: &Path, written: &[PathBuf]) -> NamedPaths {
         if let Some(text) = p.to_str().filter(|_| written.iter().any(|w| w == p)) {
-            return turborepo_trace_core::fs::seen_from_elsewhere(None, text)
+            let seen = turborepo_trace_core::fs::seen_from_elsewhere(None, text);
+            let paths: Vec<(PathBuf, Option<String>)> = seen
+                .readings
                 .into_iter()
                 .map(|e| {
                     let label = format!(
@@ -320,11 +334,21 @@ impl<'a> Tasks<'a> {
                     (self.repo.join(&e.rel), Some(label))
                 })
                 .collect();
+            let truncated = seen.truncated.then(|| {
+                format!(
+                    "{text}: too long to read as the repository seen from another place; it may \
+                     name any file of the repository"
+                )
+            });
+            return NamedPaths { paths, truncated };
         }
         if self.host(p) {
-            return Vec::new();
+            return NamedPaths::default();
         }
-        vec![(p.to_path_buf(), None)]
+        NamedPaths {
+            paths: vec![(p.to_path_buf(), None)],
+            truncated: None,
+        }
     }
 
     /// A task's `inputs` (then its `data_inputs`, flagged `true`) in an order
@@ -813,9 +837,11 @@ impl<'a> Tasks<'a> {
                 let mut obs = shared_obs.clone();
                 obs.extend_from(&t.observations);
                 let mut edges = Vec::new();
+                let mut extra_uncertainties: Vec<String> = Vec::new();
                 let written = t.spec.written.as_slice();
                 for e in self.by_place(&t.spec.entries, |e| e.path.as_path()) {
-                    for (p, reading) in self.named(&e.path, written) {
+                    let named = self.named(&e.path, written);
+                    for (p, reading) in named.paths {
                         if fsx::exists(&p) {
                             let id = self.tracer.intern(&p);
                             edges.push(self.edge(
@@ -830,9 +856,26 @@ impl<'a> Tasks<'a> {
                             obs.missing.push(p);
                         }
                     }
+                    if let Some(detail) = named.truncated {
+                        edges.push(self.edge(
+                            &path,
+                            RefKind::Import,
+                            format!("task: {detail}"),
+                            Vec::new(),
+                            Vec::new(),
+                            Some(Uncertainty::new(
+                                UncertaintyKind::PatternTooBroad,
+                                Span::DUMMY,
+                                detail.clone(),
+                            )),
+                        ));
+                        extra_uncertainties
+                            .push(format!("{}: {detail}", UncertaintyKind::PatternTooBroad));
+                    }
                 }
                 for (i, data) in self.in_place_order(&t.spec.inputs, &t.spec.data_inputs) {
-                    for (p, reading) in self.named(i, written) {
+                    let named = self.named(i, written);
+                    for (p, reading) in named.paths {
                         if fsx::exists(&p) {
                             let id = self.tracer.intern(&p);
                             let e = self.edge(
@@ -851,14 +894,47 @@ impl<'a> Tasks<'a> {
                             obs.missing.push(p);
                         }
                     }
+                    if let Some(detail) = named.truncated {
+                        edges.push(self.edge(
+                            &path,
+                            RefKind::FsRead,
+                            format!("task: {detail}"),
+                            Vec::new(),
+                            Vec::new(),
+                            Some(Uncertainty::new(
+                                UncertaintyKind::PatternTooBroad,
+                                Span::DUMMY,
+                                detail.clone(),
+                            )),
+                        ));
+                        extra_uncertainties
+                            .push(format!("{}: {detail}", UncertaintyKind::PatternTooBroad));
+                    }
                 }
                 for c in self.by_place(&t.spec.configs, |c| c.as_path()) {
-                    for (p, _) in self.named(c, written) {
+                    let named = self.named(c, written);
+                    for (p, _) in named.paths {
                         if fsx::is_file(&p) {
                             obs.reads.push(p);
                         } else {
                             obs.missing.push(p);
                         }
+                    }
+                    if let Some(detail) = named.truncated {
+                        edges.push(self.edge(
+                            &path,
+                            RefKind::FsRead,
+                            format!("task: {detail}"),
+                            Vec::new(),
+                            Vec::new(),
+                            Some(Uncertainty::new(
+                                UncertaintyKind::PatternTooBroad,
+                                Span::DUMMY,
+                                detail.clone(),
+                            )),
+                        ));
+                        extra_uncertainties
+                            .push(format!("{}: {detail}", UncertaintyKind::PatternTooBroad));
                     }
                 }
                 for m in &t.spec.memberships {
@@ -1003,6 +1079,7 @@ impl<'a> Tasks<'a> {
                             crate::paths::without_repo(&self.repo.to_string_lossy(), &text)
                                 .into_owned()
                         })
+                        .chain(extra_uncertainties)
                         .collect(),
                     runs: encode_runs(&t.spec.runs, &t.spec.definition, &pkg.rel, self.repo),
                 };

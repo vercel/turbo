@@ -188,7 +188,7 @@ impl SCM {
                             package_path,
                             inputs,
                             selection,
-                            Some(&git.root),
+                            Some(git.root()),
                             git.git_attrs(),
                         )
                     }
@@ -263,11 +263,11 @@ impl SCM {
         };
         let mut candidates = Vec::new();
         for file in files {
-            let path = git.root.anchor(&file)?.to_unix();
+            let path = git.root().anchor(&file)?.to_unix();
             let mut logical: Option<&AbsoluteSystemPath> = Some(&file);
             let mut is_tracked = false;
-            while let Some(current) = logical.filter(|current| *current != &*git.root) {
-                let relative = git.root.anchor(current)?.to_unix();
+            while let Some(current) = logical.filter(|current| *current != git.root()) {
+                let relative = git.root().anchor(current)?.to_unix();
                 let tracked_entry = match repo_index {
                     Some(index) => index.is_tracked(&relative),
                     None => tracked.contains(&relative),
@@ -282,7 +282,7 @@ impl SCM {
                         .is_ok_and(|meta| meta.file_type().is_symlink())
                     {
                         let target = file.to_realpath()?;
-                        let real_root = git.root.to_realpath()?;
+                        let real_root = git.root().to_realpath()?;
                         if let Ok(relative) = real_root.anchor(&target) {
                             let relative = relative.to_unix();
                             is_tracked = match repo_index {
@@ -300,7 +300,7 @@ impl SCM {
             }
         }
         let full_pkg_path = turbo_root.resolve(package_path);
-        let pkg_prefix = git.root.anchor(&full_pkg_path)?.to_unix();
+        let pkg_prefix = git.root().anchor(&full_pkg_path)?.to_unix();
         let mut hashes = GitHashes::new();
         git.extend_hashes_from_candidates(
             turbo_root,
@@ -351,7 +351,7 @@ impl SCM {
 
 impl GitRepo {
     fn has_no_index_file(&self) -> bool {
-        crate::worktree::resolve_git_dir(&self.root).is_ok_and(|git_dir| {
+        crate::worktree::resolve_git_dir(self.root()).is_ok_and(|git_dir| {
             matches!(
                 git_dir.join_component("index").as_std_path().try_exists(),
                 Ok(false)
@@ -403,7 +403,7 @@ impl GitRepo {
         excludes: &[PackageInput],
     ) -> Result<GitHashes, Error> {
         let full_pkg_path = turbo_root.resolve(package_path);
-        let git_to_pkg_path = self.root.anchor(&full_pkg_path)?;
+        let git_to_pkg_path = self.root().anchor(&full_pkg_path)?;
         let pkg_prefix = git_to_pkg_path.to_unix();
 
         let (mut hashes, mut to_hash) = if let Some(index) = repo_index {
@@ -424,23 +424,23 @@ impl GitRepo {
         for path in linked {
             hashes.remove(&path);
             let repo_relative = self
-                .root
-                .anchor(full_pkg_path.join_unix_path(&path))?
+                .root()
+                .anchor(&full_pkg_path.join_unix_path(&path))?
                 .to_unix();
             if !to_hash.contains(&repo_relative) {
                 to_hash.push(repo_relative);
             }
         }
         to_hash
-            .retain(|path| !excluded_link(turbo_root, &self.root.join_unix_path(path), excludes));
+            .retain(|path| !excluded_link(turbo_root, &self.root().join_unix_path(path), excludes));
         let linked_directories = to_hash
             .iter()
             .filter(|path| {
-                std::fs::metadata(self.root.join_unix_path(path))
+                std::fs::metadata(self.root().join_unix_path(path))
                     .is_ok_and(|metadata| metadata.is_dir())
             })
             .map(|path| {
-                let absolute = self.root.join_unix_path(path);
+                let absolute = self.root().join_unix_path(path);
                 let relative = turbo_root.anchor(&absolute)?.to_unix();
                 relative
                     .as_str()
@@ -460,7 +460,7 @@ impl GitRepo {
                 globwalk::WalkType::Files,
                 globwalk::Settings::default().follow_links_within_base(),
             )? {
-                to_hash.push(self.root.anchor(&file)?.to_unix());
+                to_hash.push(self.root().anchor(&file)?.to_unix());
             }
         }
 
@@ -474,8 +474,8 @@ impl GitRepo {
         for path in env_files {
             hashes.remove(&path);
             let repo_relative = self
-                .root
-                .anchor(full_pkg_path.join_unix_path(&path))?
+                .root()
+                .anchor(&full_pkg_path.join_unix_path(&path))?
                 .to_unix();
             if !to_hash.contains(&repo_relative) {
                 to_hash.push(repo_relative);
@@ -485,7 +485,7 @@ impl GitRepo {
         // Note: to_hash is *git repo relative*
         hash_discovered_objects(
             turbo_root,
-            &self.root,
+            self.root(),
             &full_pkg_path,
             to_hash,
             &mut hashes,
@@ -504,7 +504,7 @@ impl GitRepo {
         let to_hash = self.repo_relative_paths(process_relative_to, files)?;
         // Note: to_hash is *git repo relative*
         hash_objects(
-            &self.root,
+            self.root(),
             process_relative_to,
             to_hash,
             &mut hashes,
@@ -523,7 +523,7 @@ impl GitRepo {
         let to_hash = self.repo_relative_paths(process_relative_to, files)?;
         hash_discovered_objects(
             process_relative_to,
-            &self.root,
+            self.root(),
             process_relative_to,
             to_hash,
             &mut hashes,
@@ -541,8 +541,8 @@ impl GitRepo {
         files
             .map(|file| {
                 Ok(self
-                    .root
-                    .anchor(process_relative_to.resolve(file.as_ref()))?
+                    .root()
+                    .anchor(&process_relative_to.resolve(file.as_ref()))?
                     .to_unix())
             })
             .collect()
@@ -558,7 +558,7 @@ impl GitRepo {
             .ok()
             .map(|stripped| stripped.to_owned())
             .unwrap_or_else(|| {
-                let full_file_path = self.root.join_unix_path(git_relative);
+                let full_file_path = self.root().join_unix_path(git_relative);
                 AnchoredSystemPathBuf::relative_path_between(full_pkg_path, &full_file_path)
                     .to_unix()
             })
@@ -588,7 +588,7 @@ impl GitRepo {
             if crate::crlf::is_env_local(git_relative.as_str())
                 || crate::hash_object::has_symlink(
                     turbo_root,
-                    &self.root.join_unix_path(&git_relative),
+                    &self.root().join_unix_path(&git_relative),
                 )
             {
                 to_hash.push(git_relative);
@@ -603,7 +603,7 @@ impl GitRepo {
             let mut new_hashes = GitHashes::with_capacity(to_hash.len());
             hash_discovered_objects(
                 turbo_root,
-                &self.root,
+                self.root(),
                 full_pkg_path,
                 to_hash,
                 &mut new_hashes,
@@ -629,7 +629,7 @@ impl GitRepo {
     ) -> Result<(), Error> {
         for file in files {
             let attr_path =
-                AnchoredSystemPathBuf::relative_path_between(&self.root, file).to_unix();
+                AnchoredSystemPathBuf::relative_path_between(self.root(), file).to_unix();
             if let Some(hash) = crate::manual::hash_discovered_file(
                 turbo_root,
                 file,
@@ -655,7 +655,7 @@ impl GitRepo {
     ) -> Result<GitHashes, Error> {
         let full_pkg_path = turbo_root.resolve(package_path);
         let package_unix_path_buf = package_path.to_unix();
-        let pkg_prefix = self.root.anchor(&full_pkg_path)?.to_unix();
+        let pkg_prefix = self.root().anchor(&full_pkg_path)?.to_unix();
         let package_unix_path = package_unix_path_buf.as_str();
 
         let extra_inputs: &[&str] = if include_configs {
@@ -705,7 +705,7 @@ impl GitRepo {
                     continue;
                 }
             }
-            match self.root.anchor(entry) {
+            match self.root().anchor(entry) {
                 Ok(git_relative) => candidate_paths.push(git_relative.to_unix()),
                 Err(PathError::NotParent(..)) => outside_root.push(entry.clone()),
                 Err(err) => return Err(err.into()),
@@ -794,7 +794,7 @@ impl GitRepo {
                             );
                         }
                         Ok(_) => {
-                            let git_relative = match self.root.anchor(&resolved) {
+                            let git_relative = match self.root().anchor(&resolved) {
                                 Ok(git_relative) => git_relative.to_unix(),
                                 Err(PathError::NotParent(..)) => {
                                     // The in-memory exclusion filter below can't
@@ -854,7 +854,7 @@ impl GitRepo {
 
                 let mut to_hash = Vec::new();
                 for entry in files {
-                    let git_relative = match self.root.anchor(&entry) {
+                    let git_relative = match self.root().anchor(&entry) {
                         Ok(git_relative) => git_relative.to_unix(),
                         Err(PathError::NotParent(..)) => {
                             outside_root.push(entry);
@@ -1864,7 +1864,7 @@ mod tests {
                 &package_path,
                 inputs,
                 *include_default_files,
-                Some(&git.root),
+                Some(git.root()),
                 git.git_attrs(),
             )?;
             assert_eq!(git_hashes, manual_hashes, "{inputs:?}");

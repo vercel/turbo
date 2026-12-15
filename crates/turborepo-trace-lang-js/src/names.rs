@@ -1627,7 +1627,13 @@ mod tests {
                 vec!["other/fixtures"],
             ),
             ("const d = path.join(base, 'a', '..', 'b');", vec![]),
-            ("const d = `../snapshots/${name}.snap`;", vec!["snapshots"]),
+            // The parent path is JavaScript input, not a fixture the Rust test reads.
+            (
+                include_str!(
+                    "../../turborepo-trace-testkit/fixtures/js/names/climbing-template.js"
+                ),
+                vec!["snapshots"],
+            ),
             // One climbing string marks the name, wherever else it occurs.
             (
                 "const a = 'shared/a.json'; const b = '../shared/a.json';",

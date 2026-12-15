@@ -175,6 +175,15 @@ impl ScopeTaskContract {
         }
     }
 
+    /// Package IDs and names from `cargo metadata` for a Cargo workspace
+    /// aggregate.
+    pub fn cargo_workspace_members(&self) -> Option<&std::collections::HashMap<String, String>> {
+        match self.dynamic.as_ref()? {
+            DynamicTaskContract::Cargo(contract) => contract.members.as_deref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn cargo(contract: crate::cargo::CargoTaskContract) -> Self {
         let dependency_source_inputs = contract.dependency_source_inputs();
         Self {

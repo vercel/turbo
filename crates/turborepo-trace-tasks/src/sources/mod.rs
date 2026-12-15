@@ -186,6 +186,9 @@ pub struct Workspace {
     pub root: PathBuf,
     /// Packages, sorted by `rel`; the root package (`.`) is always present.
     pub packages: Vec<Package>,
+    /// Cargo task owners when the host has resolved workspace membership.
+    #[serde(skip)]
+    pub cargo_members: Option<std::collections::BTreeSet<String>>,
     /// Lookup tables over [`Workspace::packages`], built on first use.
     #[serde(skip)]
     index: OnceLock<PackageIndex>,
@@ -310,6 +313,7 @@ impl Workspace {
         Workspace {
             root: root.to_path_buf(),
             packages,
+            cargo_members: None,
             index: OnceLock::new(),
         }
     }

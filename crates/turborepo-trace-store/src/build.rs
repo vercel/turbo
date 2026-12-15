@@ -191,6 +191,8 @@ pub fn options_digest_for(opts: &GraphOptions, tracer: &Tracer, build_id: &str) 
         h.update(s.as_bytes());
     };
     put("turbotrace-graph");
+    #[cfg(windows)]
+    put("confined-listings-4");
     put(env!("CARGO_PKG_VERSION"));
     put(build_id);
     put(&shard::FORMAT_VERSION.to_string());
@@ -442,8 +444,9 @@ impl Listings {
             return;
         }
         self.entries.retain(|(d, _), _| {
-            d.strip_prefix(repo)
-                .map_or(true, |r| !changed.under(&r.to_string_lossy()))
+            d.strip_prefix(repo).map_or(true, |r| {
+                !changed.under(&turborepo_trace_core::fs::graph_path(r))
+            })
         });
     }
 
@@ -1463,7 +1466,7 @@ fn tree_part(
     let rel = |p: &Path| -> Option<String> {
         p.strip_prefix(&cx.repo)
             .ok()
-            .map(|r| r.to_string_lossy().into_owned())
+            .map(|r| turborepo_trace_core::fs::graph_path(r).into_owned())
     };
     let mut exact: Vec<u64> = walked
         .iter()
@@ -1689,7 +1692,7 @@ pub(crate) fn found_digest(cx: &Cx, p: &Path) -> u128 {
         "first party"
     });
     if let Ok(rel) = p.strip_prefix(&cx.repo) {
-        let def = &cx.ws.packages[cx.ws.owner(&rel.to_string_lossy())];
+        let def = &cx.ws.packages[cx.ws.owner(&turborepo_trace_core::fs::graph_path(rel))];
         h.str(&def.name);
         h.str(&def.root);
     }
@@ -2148,6 +2151,13 @@ fn first_party_key(
     h.u128(cx.fw_configs.digest_for(&def.root));
     h.str(&def.name);
     h.str(&def.root);
+    // Membership changes native task discovery, not the portable graph format.
+    if let Some(members) = &cx.task_graph.ws.cargo_members {
+        let dir = if def.root.is_empty() { "." } else { &def.root };
+        if !members.contains(dir) {
+            h.str("not-cargo-member");
+        }
+    }
     h.u128(manifest_hash.unwrap_or(0));
     for (p, x) in entries {
         h.str(p);
@@ -2245,7 +2255,8 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
                     let ws = Workspace::discover_with(&repo, &files, &manifests, &*opts.members.0);
                     drop(t);
                     let _t = TG.enter();
-                    let tg = crate::tasks::TaskGraph::new(&repo, &ws, &manifests);
+                    let mut tg = crate::tasks::TaskGraph::new(&repo, &ws, &manifests);
+                    tg.ws.cargo_members = opts.members.0.cargo_members().cloned();
                     (ws, tg)
                 },
                 || {
@@ -2911,6 +2922,17 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
         lock_hashes,
         entries_out,
     );
+    // Never publish a graph that treated a Windows junction or symlink as
+    // a missing input. Selection falls back to the full workspace on error.
+    #[cfg(windows)]
+    if let Some(dir) = cx.fs().incomplete_listing() {
+        return Err(Error::io(
+            dir,
+            std::io::Error::other(
+                "incomplete Windows directory listing (reparse point or unreadable metadata)",
+            ),
+        ));
+    }
     flush_shards(&cx)?;
     mark("build: flush shards");
     manifest.files = crate::manifest::write_files(&store, &files);
@@ -2937,7 +2959,7 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
         let dirs: Vec<&PathBuf> = cx.walked_dirs.iter().collect();
         dirs.par_iter()
             .filter_map(|d| {
-                let rel = d.strip_prefix(&cx.repo).ok()?.to_string_lossy();
+                let rel = turborepo_trace_core::fs::graph_path(d.strip_prefix(&cx.repo).ok()?);
                 let k = dir_hash(&rel);
                 match cx.fs().cached_listing(d) {
                     Some(l) => Some((k, listing_digest(&l))),
@@ -3872,7 +3894,7 @@ impl TargetCx<'_> {
             }
         }
         if let Ok(rel) = path.strip_prefix(repo) {
-            let rel = rel.to_string_lossy();
+            let rel = turborepo_trace_core::fs::graph_path(rel);
             let owner = cx.ws.owner(&rel);
             if Some(owner) == self.own {
                 let prel = rel_to(self.root_abs, repo, path);
@@ -4081,6 +4103,12 @@ pub(crate) fn assemble(
     let spec_of = |e: &turborepo_trace_core::AnalyzedEdge| -> String {
         crate::paths::without_repo(repo_str, &e.edge.spec).into_owned()
     };
+    let request_of = |e: &turborepo_trace_core::AnalyzedEdge| -> Option<String> {
+        e.edge
+            .request
+            .as_deref()
+            .map(|r| crate::paths::without_repo(repo_str, r).into_owned())
+    };
     // `key_seen`: the key sets an earlier file of the chunk named, by identity.
     type KeySeen = std::collections::HashSet<usize>;
     let key_norms = KeyNorms::new();
@@ -4184,6 +4212,7 @@ pub(crate) fn assemble(
                             attr,
                             span,
                             spec: spec_of(e),
+                            request: request_of(e),
                             target: t,
                         });
                     }
@@ -4209,6 +4238,7 @@ pub(crate) fn assemble(
                         attr,
                         span,
                         spec: spec_of(e),
+                        request: request_of(e),
                         target: TargetRec::None,
                     });
                 }
@@ -4218,6 +4248,7 @@ pub(crate) fn assemble(
                         attr,
                         span,
                         spec: spec_of(e),
+                        request: request_of(e),
                         target: tcx.classify(&path, &links, &mut acc),
                     });
                 }
