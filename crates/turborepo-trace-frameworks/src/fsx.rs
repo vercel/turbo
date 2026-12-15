@@ -845,17 +845,23 @@ enum Enter {
 /// A symbolic link is another name for a directory the walk may reach by more
 /// than one route: an acyclic graph of aliases is compact, and walking every
 /// route to it costs exponential time and retains every route's path. The walk
-/// follows one alias route to each real directory: a link is skipped once the
-/// walk has followed another link to the same target, so it costs one traversal
-/// per real directory rather than one per route to it. A matching alias path is
-/// still reported when its target's own path was walked first, since a
-/// workspace glob can match only the alias and not the real path (`packages/ui`
-/// -> `packages/_shared/ui`). Entries are sorted, so the same route is the one
-/// on every machine.
+/// follows one alias route to each real directory at each depth: a link is
+/// skipped once the walk has followed another link to the same target from the
+/// same depth or a deeper one, so it costs one traversal per real directory per
+/// depth rather than one per route to it. Each depth keeps its own route,
+/// because a consumer of the walk filters the paths it is handed by their
+/// spelling: a project that leaves `**\/fixtures\/**` out of its tests still
+/// finds the spec a link below `fixtures` reaches when the same directory is
+/// linked from `src/lib`. A matching alias path is still reported when its
+/// target's own path was walked first, since a workspace glob can match only
+/// the alias and not the real path (`packages/ui` -> `packages/_shared/ui`).
+/// Entries are sorted, so the same route is the one kept on every machine.
 ///
 /// A route [`MAX_DEPTH`] stops before it walks anything claims no directory.
 /// When a directory was walked with little remaining depth, a shallower route
-/// walks it again: the deep walk could not reach its deeper descendants.
+/// walks it again: the deep walk could not reach its deeper descendants. Depths
+/// only ever go down for a target, so a target is walked at most [`MAX_DEPTH`]
+/// times.
 fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
     if depth > MAX_DEPTH {
         return Enter::Skip {
@@ -865,10 +871,10 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
     }
     if !e.link {
         if let Some(prev) = entered.plain.get(&e.path)
-            && !(prev.truncated && depth < prev.depth)
+            && depth >= prev.depth
         {
             return Enter::Skip {
-                truncated: prev.truncated && depth >= prev.depth,
+                truncated: prev.truncated,
                 alias: false,
             };
         }
@@ -884,10 +890,10 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
     let Some(fs) = active() else {
         let real = std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone());
         if let Some(prev) = entered.links.get(&real)
-            && !(prev.truncated && depth < prev.depth)
+            && depth >= prev.depth
         {
             return Enter::Skip {
-                truncated: prev.truncated && depth >= prev.depth,
+                truncated: prev.truncated,
                 alias: true,
             };
         }
@@ -902,13 +908,13 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
     };
     let real = fs.canonicalize(&e.path);
     if let Some(prev) = entered.links.get(&real.path)
-        && !(prev.truncated && depth < prev.depth)
+        && depth >= prev.depth
     {
         // Where this link leads decides that this is a second route to a target
-        // already walked; the deep walk's truncation decides what was missed.
+        // already walked from this depth or a deeper one.
         crossed(&real.links);
         return Enter::Skip {
-            truncated: prev.truncated && depth >= prev.depth,
+            truncated: prev.truncated,
             alias: true,
         };
     }
@@ -1617,12 +1623,12 @@ mod tests {
     }
 
     /// Two aliases per level make a compact acyclic graph whose route count
-    /// doubles per level. A real directory is walked by the first route that
-    /// reaches it and by its own path, so the CSS file at the end is reached by
-    /// two routes rather than one per route to it, and the tree's own path to
-    /// it is one of them.
+    /// doubles per level. A real directory is walked once per depth it appears
+    /// at, and the depths a target is walked at only go down, so the CSS file
+    /// at the end is reached once per depth rather than once per route to
+    /// it, and the tree's own path to it is one of them.
     #[test]
-    fn a_walk_costs_one_route_per_real_directory() {
+    fn a_walk_costs_one_route_per_real_directory_per_depth() {
         const DEPTH: usize = 12;
         let t = tempfile::tempdir().unwrap();
         let t = t.path().canonicalize().unwrap();
@@ -1648,9 +1654,9 @@ mod tests {
             })
         });
         assert!(css.contains(&level(DEPTH).join("a.css")), "{css:?}");
-        assert!(css.len() <= 2, "{css:?}");
-        // Every real directory is a directory of the walk, and no directory is
-        // walked more than twice: by the first route to it and by its own path.
+        assert!(css.len() <= MAX_DEPTH + 1, "{}", css.len());
+        // Every real directory is a directory of the walk, and none is walked
+        // more than once per depth of the walk.
         let mut dirs = Vec::new();
         with_fs(&fs, || {
             walk_dirs(&t.join("src"), &mut |d| dirs.push(d.to_path_buf()))
@@ -1658,7 +1664,35 @@ mod tests {
         for i in 0..=DEPTH {
             assert!(dirs.contains(&level(i)), "{dirs:?}");
         }
-        assert!(dirs.len() <= 8 * (DEPTH + 1) + 1, "{}", dirs.len());
+        assert!(
+            dirs.len() <= (MAX_DEPTH + 1) * (DEPTH + 1) + 1,
+            "{}",
+            dirs.len()
+        );
+    }
+
+    /// A consumer of a walk filters the paths it is handed by their spelling,
+    /// so a target reached at two depths keeps a route at each: a project
+    /// that leaves `**/fixtures/**` out of its tests still finds the spec
+    /// the link below `src/lib` reaches.
+    #[test]
+    fn a_walk_keeps_a_route_per_depth_to_a_shared_target() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "shared/foo.test.ts");
+        std::fs::create_dir_all(t.join("src/fixtures")).unwrap();
+        turborepo_trace_core::os::symlink("../../shared", t.join("src/fixtures/shared")).unwrap();
+        turborepo_trace_core::os::symlink("../shared", t.join("src/lib")).unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut files = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&t.join("src"), &mut |p| files.push(p.to_path_buf()))
+        });
+        assert!(
+            files.contains(&t.join("src/fixtures/shared/foo.test.ts")),
+            "{files:?}"
+        );
+        assert!(files.contains(&t.join("src/lib/foo.test.ts")), "{files:?}");
     }
 
     /// A workspace is discovered by the paths of the tree, so a directory an
