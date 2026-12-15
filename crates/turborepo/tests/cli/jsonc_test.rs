@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{fs, path::Path};
 
-use common::{run_turbo, setup};
+use crate::common::{run_turbo, setup};
 
 fn git_commit(dir: &Path, msg: &str) {
     std::process::Command::new("git")
@@ -24,7 +22,7 @@ fn git_commit(dir: &Path, msg: &str) {
 }
 
 fn basic_with_extends_json() -> std::path::PathBuf {
-    common::manifest_dir()
+    crate::common::manifest_dir()
         .join("../../turborepo-tests/integration/fixtures/turbo-configs/basic-with-extends.json")
 }
 

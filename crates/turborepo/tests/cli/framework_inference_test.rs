@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::fs;
 
-use common::{run_turbo, run_turbo_with_env, setup};
+use crate::common::{run_turbo, run_turbo_with_env, setup};
 
 fn setup_framework(dir: &std::path::Path) {
     setup::setup_integration_test(dir, "framework_inference", "npm@10.5.0", false).unwrap();

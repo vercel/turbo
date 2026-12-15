@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::{run_turbo, run_turbo_with_env, setup};
+use crate::common::{run_turbo, run_turbo_with_env, setup};
 
 #[test]
 fn test_fails_without_turbo_json() {

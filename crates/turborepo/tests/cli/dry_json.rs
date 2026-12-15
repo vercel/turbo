@@ -1,11 +1,10 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::path::Path;
 
-use common::{run_turbo, setup};
 use serde_json::Value;
+
+use crate::common::{run_turbo, setup};
 
 fn turbo_dry_json(test_dir: &Path, args: &[&str]) -> Result<Value, anyhow::Error> {
     let output = run_turbo(test_dir, args);
@@ -115,7 +114,7 @@ fn test_monorepo_env_var_in_summary() -> Result<(), anyhow::Error> {
 
     let config_dir = tempfile::tempdir()?;
     let mut cmd = assert_cmd::Command::cargo_bin("turbo")?;
-    for key in common::ambient_turbo_env_keys() {
+    for key in crate::common::ambient_turbo_env_keys() {
         cmd.env_remove(&key);
     }
     cmd.env("TURBO_GLOBAL_WARNING_DISABLED", "1")

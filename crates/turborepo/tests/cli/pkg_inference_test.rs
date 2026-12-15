@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::{run_turbo, setup};
+use crate::common::{run_turbo, setup};
 
 /// This test validates that running turbo from within a package subdirectory
 /// correctly infers the package scope. We use `current_dir` to simulate

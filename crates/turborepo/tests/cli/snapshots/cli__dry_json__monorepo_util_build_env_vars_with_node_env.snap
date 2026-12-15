@@ -1,5 +1,5 @@
 ---
-source: crates/turborepo/tests/dry_json.rs
+source: crates/turborepo/tests/cli/dry_json.rs
 expression: env_vars
 ---
 {

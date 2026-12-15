@@ -1,15 +1,14 @@
 ---
-source: crates/turborepo/tests/dry_json.rs
+source: crates/turborepo/tests/cli/dry_json.rs
 expression: task
 ---
 {
-  "taskId": "my-app#build",
+  "taskId": "util#build",
   "task": "build",
-  "package": "my-app",
-  "hash": "0555ce94ca234049",
+  "package": "util",
+  "hash": "bf1798d3e46e1b48",
   "inputs": {
-    ".env.local": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
-    "package.json": "1746e0db2361085b5953a6a3beab08c24af5bc08"
+    "package.json": "e755064fd7893809d10fc067bb409c7ae516327f"
   },
   "hashOfExternalDependencies": "459c029558afe716",
   "cache": {
@@ -20,30 +19,24 @@ expression: task
   },
   "command": "echo building",
   "cliArguments": [],
-  "outputs": [
-    "apple.json",
-    "banana.txt"
-  ],
+  "outputs": null,
   "excludedOutputs": null,
-  "logFile": "apps/my-app/.turbo/turbo-build.log",
-  "directory": "apps/my-app",
+  "logFile": "packages/util/.turbo/turbo-build.log",
+  "directory": "packages/util",
   "dependencies": [],
   "dependents": [],
   "with": [],
   "resolvedTaskDefinition": {
-    "outputs": [
-      "apple.json",
-      "banana.txt"
-    ],
+    "outputs": [],
     "cache": true,
     "dependsOn": [],
-    "inputs": [
-      ".env.local"
-    ],
+    "inputs": [],
     "outputLogs": "full",
     "persistent": false,
     "interruptible": false,
-    "env": [],
+    "env": [
+      "NODE_ENV"
+    ],
     "passThroughEnv": null,
     "interactive": false
   },
@@ -52,7 +45,9 @@ expression: task
   "envMode": "strict",
   "environmentVariables": {
     "specified": {
-      "env": [],
+      "env": [
+        "NODE_ENV"
+      ],
       "passThroughEnv": null
     },
     "configured": [],

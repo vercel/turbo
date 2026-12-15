@@ -1,13 +1,11 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::path::Path;
 
-use common::{run_turbo, setup};
+use crate::common::{run_turbo, setup};
 
 fn fixture_configs_dir() -> std::path::PathBuf {
-    common::manifest_dir()
+    crate::common::manifest_dir()
         .join("../../turborepo-tests/integration/tests/edit-turbo-json/fixture-configs")
 }
 
