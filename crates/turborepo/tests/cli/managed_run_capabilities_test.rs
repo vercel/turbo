@@ -75,7 +75,10 @@ fn assert_empty_report(output: &Output) {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     assert!(output.stdout.len() <= MAX_RESPONSE_BYTES);
-    let version = include_str!("../../../version.txt").lines().next().unwrap();
+    let version = include_str!("../../../../version.txt")
+        .lines()
+        .next()
+        .unwrap();
     let expected = Capabilities::current(version).encode().unwrap();
     assert_eq!(output.stdout, expected);
     let report = Capabilities::parse(&output.stdout).unwrap();
