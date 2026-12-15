@@ -1,9 +1,11 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use itertools::Itertools;
 use miette::Diagnostic;
 use thiserror::Error;
 use turborepo_daemon::DaemonError;
 use turborepo_json_rewrite::RewriteError;
-use turborepo_repository::package_graph;
+use turborepo_repository::package_graph::{self, ROOT_PKG_NAME};
 use turborepo_run::{self as run, builder::RunBuilder};
 use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_telemetry::events::command::CommandEventBuilder;
@@ -98,16 +100,40 @@ pub enum Error {
 
 const MAX_CHARS_PER_TASK_LINE: usize = 100;
 
+pub struct DiscoveredTasks {
+    pub tasks: BTreeMap<String, Vec<String>>,
+    pub root_tasks: BTreeSet<String>,
+}
+
+pub async fn discover_tasks(
+    base: &CommandBase,
+    telemetry: CommandEventBuilder,
+    handler: &SignalHandler,
+) -> Result<DiscoveredTasks, Error> {
+    let run_builder = RunBuilder::new(base.discovery_builder_input()?, None)?;
+    let (run, _analytics) = run_builder.build(handler, telemetry).await?;
+    let root_tasks = run
+        .root_turbo_json()
+        .tasks
+        .keys()
+        .filter(|name| name.package() == Some(ROOT_PKG_NAME))
+        .map(|name| name.task().to_owned())
+        .collect();
+    Ok(DiscoveredTasks {
+        tasks: run.get_potential_tasks()?,
+        root_tasks,
+    })
+}
+
 pub async fn potential_tasks(
     base: &CommandBase,
     telemetry: CommandEventBuilder,
-) -> Result<std::collections::BTreeMap<String, Vec<String>>, Error> {
+) -> Result<BTreeMap<String, Vec<String>>, Error> {
     let signal = get_signal()?;
     let handler = SignalHandler::new(signal);
-
-    let run_builder = RunBuilder::new(base.discovery_builder_input()?, None)?;
-    let (run, _analytics) = run_builder.build(&handler, telemetry).await?;
-    Ok(run.get_potential_tasks()?)
+    let result = discover_tasks(base, telemetry, &handler).await;
+    handler.close().await;
+    Ok(result?.tasks)
 }
 
 pub fn print_potential_tasks(

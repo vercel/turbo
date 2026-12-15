@@ -4,15 +4,18 @@ use std::{
 };
 
 use console::{Key, Style, Term, measure_text_width, truncate_str};
+use turborepo_repository::package_graph::ROOT_PKG_NAME;
 use turborepo_run_opts::Opts;
+use turborepo_signals::SignalHandler;
 use turborepo_ui::ColorConfig;
 
 pub(super) fn interactive() -> bool {
     io::stdin().is_terminal()
-        && io::stdout().is_terminal()
-        && io::stderr().is_terminal()
+        && turborepo_stdio::stdout().is_terminal()
+        && turborepo_stdio::stderr().is_terminal()
         && !turborepo_ci::is_ci()
         && std::env::var("TERM").as_deref() != Ok("dumb")
+        && !(cfg!(windows) && std::env::var_os("__TURBO_WINDOWS_CTRL_C_FD").is_some())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,12 +24,20 @@ enum GroupBy {
     Package,
 }
 
+enum KeyRead {
+    Key(Key),
+    Interrupted,
+}
+
 struct Choice {
     id: String,
     search: String,
     label: String,
     detail: String,
     parent: Option<usize>,
+    // Whether selecting this group can collapse to its bare task name (`id`)
+    // without pulling in a root `//#<task>` that was not displayed.
+    collapse: bool,
     // Package-qualified task IDs stay the same when the rows move.
     targets: Vec<String>,
 }
@@ -35,9 +46,22 @@ impl Choice {
     fn checked(&self, selected: &BTreeSet<String>) -> bool {
         self.targets.iter().all(|id| selected.contains(id))
     }
+
+    fn push_args(&self, out: &mut Vec<String>) {
+        if self.collapse {
+            out.push(self.id.clone());
+        } else {
+            out.extend(self.targets.iter().cloned());
+        }
+    }
 }
 
-fn choices(tasks: &BTreeMap<String, Vec<String>>, grouping: GroupBy, single: bool) -> Vec<Choice> {
+fn choices(
+    tasks: &BTreeMap<String, Vec<String>>,
+    root_tasks: &BTreeSet<String>,
+    grouping: GroupBy,
+    single: bool,
+) -> Vec<Choice> {
     let mut groups = BTreeMap::<&str, Vec<&str>>::new();
     for (task, packages) in tasks {
         if single {
@@ -69,12 +93,15 @@ fn choices(tasks: &BTreeMap<String, Vec<String>>, grouping: GroupBy, single: boo
                 GroupBy::Task => "packages",
                 GroupBy::Package => "tasks",
             };
+            let collapse = grouping == GroupBy::Task
+                && (!root_tasks.contains(group) || children.contains(&ROOT_PKG_NAME));
             rows.push(Choice {
                 id: group.to_owned(),
                 search: group.to_lowercase(),
                 label: group.to_owned(),
                 detail: format!("All {unit} ({})", children.len()),
                 parent: None,
+                collapse,
                 targets: targets.clone(),
             });
         }
@@ -87,6 +114,7 @@ fn choices(tasks: &BTreeMap<String, Vec<String>>, grouping: GroupBy, single: boo
                     child.to_owned()
                 },
                 parent,
+                collapse: false,
                 targets: vec![id.clone()],
                 search: id.to_lowercase(),
                 id,
@@ -94,6 +122,29 @@ fn choices(tasks: &BTreeMap<String, Vec<String>>, grouping: GroupBy, single: boo
         }
     }
     rows
+}
+
+fn focused_tasks(row: Option<&Choice>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(row) = row {
+        row.push_args(&mut out);
+    }
+    out
+}
+
+fn selected_tasks(task_rows: &[Choice], selected: &BTreeSet<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rows = task_rows.iter();
+    while let Some(row) = rows.next() {
+        if row.checked(selected) {
+            row.push_args(&mut out);
+            if row.targets.len() > 1 {
+                rows.nth(row.targets.len() - 1);
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 struct Results<'a> {
@@ -119,13 +170,47 @@ impl<'a> Results<'a> {
     }
 }
 
-pub(super) fn pick(
+pub(super) async fn pick(
     tasks: BTreeMap<String, Vec<String>>,
+    root_tasks: BTreeSet<String>,
+    opts: Opts,
+    color: ColorConfig,
+    handler: &SignalHandler,
+) -> io::Result<Option<Vec<String>>> {
+    let (wake_tx, wake_rx) = input::wake_channel()?;
+    let watcher = tokio::spawn({
+        let handler = handler.clone();
+        async move {
+            handler.signal_started().await;
+            wake_tx.wake();
+        }
+    });
+    let blocking_handler = handler.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        pick_blocking(tasks, root_tasks, opts, color, &wake_rx, &blocking_handler)
+    })
+    .await
+    .map_err(io::Error::other)?;
+    watcher.abort();
+    let _ = watcher.await;
+    result
+}
+
+fn pick_blocking(
+    tasks: BTreeMap<String, Vec<String>>,
+    root_tasks: BTreeSet<String>,
     mut opts: Opts,
     color: ColorConfig,
+    wake: &input::WakeReceiver,
+    handler: &SignalHandler,
 ) -> io::Result<Option<Vec<String>>> {
-    let task_rows = choices(&tasks, GroupBy::Task, opts.run_opts.single_package);
-    let package_rows = choices(&tasks, GroupBy::Package, false);
+    let task_rows = choices(
+        &tasks,
+        &root_tasks,
+        GroupBy::Task,
+        opts.run_opts.single_package,
+    );
+    let package_rows = choices(&tasks, &root_tasks, GroupBy::Package, false);
     let mut grouping = GroupBy::Task;
     // Native Windows cursor operations bypass console's output buffer.
     let term = if cfg!(windows) {
@@ -154,14 +239,7 @@ pub(super) fn pick(
         let matches = &results.rows;
         let current = matches.get(cursor).copied();
         if selected.is_empty() {
-            opts.run_opts.tasks.clear();
-            if let Some(row) = current {
-                if grouping == GroupBy::Task {
-                    opts.run_opts.tasks.push(row.id.clone());
-                } else {
-                    opts.run_opts.tasks.extend(row.targets.iter().cloned());
-                }
-            }
+            opts.run_opts.tasks = focused_tasks(current);
         }
         let command = opts.synthesize_command();
         let (height, width) = term.size();
@@ -290,13 +368,19 @@ pub(super) fn pick(
         term.move_cursor_up(offset)?;
         term.move_cursor_right((5 + measure_text_width(&query)).min(width))?;
         term.flush()?;
-        let key = term.read_key_raw();
+        let key = input::read_key(&term, wake, handler);
         term.move_cursor_down(offset)?;
         term.clear_last_lines(lines)?;
         if key.is_err() {
             term.flush()?;
         }
-        let key = key?;
+        let key = match key? {
+            KeyRead::Key(key) => key,
+            KeyRead::Interrupted => {
+                term.flush()?;
+                return Ok(None);
+            }
+        };
         match key {
             Key::Escape | Key::CtrlC => {
                 term.flush()?;
@@ -338,17 +422,7 @@ pub(super) fn pick(
                         selected.extend(row.targets.iter().cloned());
                     }
                     // Only a selection change can alter a checked command.
-                    opts.run_opts.tasks.clear();
-                    let mut rows = task_rows.iter();
-                    while let Some(row) = rows.next() {
-                        if row.checked(&selected) {
-                            opts.run_opts.tasks.push(row.id.clone());
-                            if row.targets.len() > 1 {
-                                rows.nth(row.targets.len() - 1);
-                            }
-                        }
-                    }
-                    opts.run_opts.tasks.sort();
+                    opts.run_opts.tasks = selected_tasks(&task_rows, &selected);
                 }
             }
             Key::Enter if !opts.run_opts.tasks.is_empty() => {
@@ -370,5 +444,480 @@ pub(super) fn pick(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(unix)]
+mod input {
+    use std::{
+        io, mem,
+        os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    };
+
+    use console::Term;
+    use turborepo_signals::{ShutdownReason, SignalHandler};
+
+    use super::KeyRead;
+
+    pub(super) struct WakeSender(OwnedFd);
+    pub(super) struct WakeReceiver(pub(super) OwnedFd);
+
+    pub(super) fn wake_channel() -> io::Result<(WakeSender, WakeReceiver)> {
+        let mut fds = [0; 2];
+        // SAFETY: `fds` points to two writable `c_int` slots.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `pipe` succeeded and initialized both unique file descriptors.
+        let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        for fd in [read.as_raw_fd(), write.as_raw_fd()] {
+            // SAFETY: `fd` is a valid open descriptor owned by this function.
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        }
+        Ok((WakeSender(write), WakeReceiver(read)))
+    }
+
+    impl WakeSender {
+        pub(super) fn wake(self) {
+            let byte = [1u8];
+            // Write a byte and drop the write end so `select`/`poll` sees both
+            // readability and EOF regardless of platform quirks.
+            // SAFETY: `self.0` is a valid open write fd; `byte` is 1 readable byte.
+            let _ = unsafe { libc::write(self.0.as_raw_fd(), byte.as_ptr().cast(), 1) };
+        }
+    }
+
+    struct RawModeGuard {
+        fd: RawFd,
+        original: libc::termios,
+    }
+
+    impl RawModeGuard {
+        fn enter(fd: RawFd) -> io::Result<Self> {
+            let mut termios = mem::MaybeUninit::uninit();
+            // SAFETY: `termios` is valid writable storage for `libc::termios`.
+            if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: `tcgetattr` succeeded and initialized `termios`.
+            let original = unsafe { termios.assume_init() };
+            let mut raw = original;
+            // SAFETY: `raw` is an initialized `libc::termios`.
+            unsafe { libc::cfmakeraw(&mut raw) };
+            // Keep output processing enabled so stderr rendering stays unchanged.
+            raw.c_oflag = original.c_oflag;
+            // SAFETY: `raw` is a valid `libc::termios` for `fd`.
+            if unsafe { libc::tcsetattr(fd, libc::TCSADRAIN, &raw) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { fd, original })
+        }
+    }
+
+    impl Drop for RawModeGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.original` is the saved termios from `tcgetattr`.
+            let _ = unsafe { libc::tcsetattr(self.fd, libc::TCSADRAIN, &self.original) };
+        }
+    }
+
+    pub(super) fn read_key(
+        term: &Term,
+        wake: &WakeReceiver,
+        handler: &SignalHandler,
+    ) -> io::Result<KeyRead> {
+        if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
+            return Ok(KeyRead::Interrupted);
+        }
+        let stdin_fd = io::stdin().as_raw_fd();
+        let _raw = RawModeGuard::enter(stdin_fd)?;
+        if !wait_for_input_or_wake(stdin_fd, wake.0.as_raw_fd(), handler)? {
+            return Ok(KeyRead::Interrupted);
+        }
+        match term.read_key_raw() {
+            Ok(key) => Ok(KeyRead::Key(key)),
+            Err(_) if handler.shutdown_reason() == Some(ShutdownReason::Signal) => {
+                Ok(KeyRead::Interrupted)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Returns `Ok(true)` when `stdin_fd` is readable and `Ok(false)` when a
+    /// shutdown signal fired.
+    pub(super) fn wait_for_input_or_wake(
+        stdin_fd: RawFd,
+        wake_fd: RawFd,
+        handler: &SignalHandler,
+    ) -> io::Result<bool> {
+        loop {
+            if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
+                return Ok(false);
+            }
+            match wait_once(stdin_fd, wake_fd) {
+                Ok(WaitReady::Wake) => return Ok(false),
+                Ok(WaitReady::Input) => {
+                    if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
+                        return Ok(false);
+                    }
+                    return Ok(true);
+                }
+                Ok(WaitReady::Neither) => continue,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    enum WaitReady {
+        Wake,
+        Input,
+        Neither,
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wait_once(stdin_fd: RawFd, wake_fd: RawFd) -> io::Result<WaitReady> {
+        // macOS ttys cannot be polled with `poll(2)`, so use `select(2)` like
+        // `console`.
+        let max_fd = stdin_fd.max(wake_fd);
+        if stdin_fd < 0 || wake_fd < 0 || max_fd >= libc::FD_SETSIZE as RawFd {
+            return wait_once_poll(stdin_fd, wake_fd);
+        }
+        let mut readfds = mem::MaybeUninit::<libc::fd_set>::uninit();
+        // SAFETY: `readfds` is valid storage; both fds are in `0..FD_SETSIZE`.
+        let ready = unsafe {
+            libc::FD_ZERO(readfds.as_mut_ptr());
+            libc::FD_SET(stdin_fd, readfds.as_mut_ptr());
+            libc::FD_SET(wake_fd, readfds.as_mut_ptr());
+            libc::select(
+                max_fd + 1,
+                readfds.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ready < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `select` succeeded, so `readfds` is initialized.
+        let readfds = unsafe { readfds.assume_init() };
+        // Check `wake_fd` first so a shutdown signal wins if both are ready.
+        if unsafe { libc::FD_ISSET(wake_fd, &readfds) } {
+            Ok(WaitReady::Wake)
+        } else if unsafe { libc::FD_ISSET(stdin_fd, &readfds) } {
+            Ok(WaitReady::Input)
+        } else {
+            Ok(WaitReady::Neither)
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn wait_once(stdin_fd: RawFd, wake_fd: RawFd) -> io::Result<WaitReady> {
+        wait_once_poll(stdin_fd, wake_fd)
+    }
+
+    fn wait_once_poll(stdin_fd: RawFd, wake_fd: RawFd) -> io::Result<WaitReady> {
+        let mut pollfds = [
+            libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stdin_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `pollfds` has length 2 and lives for the duration of `poll`.
+        let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as libc::nfds_t, -1) };
+        if ready < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if pollfds[0].revents != 0 {
+            Ok(WaitReady::Wake)
+        } else if pollfds[1].revents != 0 {
+            Ok(WaitReady::Input)
+        } else {
+            Ok(WaitReady::Neither)
+        }
+    }
+}
+
+#[cfg(windows)]
+mod input {
+    use std::{io, mem, ptr, sync::Arc};
+
+    use console::Term;
+    use turborepo_signals::{ShutdownReason, SignalHandler};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+        System::{
+            Console::{
+                CONSOLE_MODE, ENABLE_PROCESSED_INPUT, GetConsoleMode, GetStdHandle, INPUT_RECORD,
+                KEY_EVENT, PeekConsoleInputW, ReadConsoleInputW, STD_INPUT_HANDLE, SetConsoleMode,
+            },
+            Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects},
+        },
+    };
+
+    use super::KeyRead;
+
+    struct OwnedEvent(HANDLE);
+
+    // SAFETY: Win32 event HANDLEs are thread-safe kernel objects that can be
+    // signaled and waited on from any thread.
+    unsafe impl Send for OwnedEvent {}
+    unsafe impl Sync for OwnedEvent {}
+
+    impl Drop for OwnedEvent {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was returned by `CreateEventW` and is owned uniquely.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    pub(super) struct WakeSender(Arc<OwnedEvent>);
+    pub(super) struct WakeReceiver(Arc<OwnedEvent>);
+
+    pub(super) fn wake_channel() -> io::Result<(WakeSender, WakeReceiver)> {
+        // Manual-reset, initially unsignaled event.
+        // SAFETY: All pointers are null; Win32 allocates a new unnamed event.
+        let handle = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let event = Arc::new(OwnedEvent(handle));
+        Ok((WakeSender(Arc::clone(&event)), WakeReceiver(event)))
+    }
+
+    impl WakeSender {
+        pub(super) fn wake(self) {
+            // SAFETY: `self.0.0` is a live Win32 event handle.
+            unsafe {
+                SetEvent(self.0.0);
+            }
+        }
+    }
+
+    struct ConsoleModeGuard {
+        handle: HANDLE,
+        original: CONSOLE_MODE,
+    }
+
+    impl ConsoleModeGuard {
+        fn disable_processed_input(handle: HANDLE) -> Option<Self> {
+            let mut original: CONSOLE_MODE = 0;
+            // SAFETY: `original` is valid writable storage for `GetConsoleMode`.
+            if unsafe { GetConsoleMode(handle, &mut original) } == 0 {
+                return None;
+            }
+            let raw = original & !ENABLE_PROCESSED_INPUT;
+            // SAFETY: `handle` is the console input handle retrieved above.
+            if unsafe { SetConsoleMode(handle, raw) } == 0 {
+                return None;
+            }
+            Some(Self { handle, original })
+        }
+    }
+
+    impl Drop for ConsoleModeGuard {
+        fn drop(&mut self) {
+            // SAFETY: Restores the console mode saved in `disable_processed_input`.
+            unsafe {
+                SetConsoleMode(self.handle, self.original);
+            }
+        }
+    }
+
+    pub(super) fn read_key(
+        term: &Term,
+        wake: &WakeReceiver,
+        handler: &SignalHandler,
+    ) -> io::Result<KeyRead> {
+        if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
+            return Ok(KeyRead::Interrupted);
+        }
+        // SAFETY: `GetStdHandle` has no safety preconditions.
+        let stdin_handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if stdin_handle == INVALID_HANDLE_VALUE || stdin_handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let _mode = ConsoleModeGuard::disable_processed_input(stdin_handle);
+        let handles = [wake.0.0, stdin_handle];
+        loop {
+            if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
+                return Ok(KeyRead::Interrupted);
+            }
+            // SAFETY: `handles` contains two valid waitable kernel handles.
+            let waited = unsafe {
+                WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE)
+            };
+            if waited == WAIT_OBJECT_0 {
+                return Ok(KeyRead::Interrupted);
+            }
+            if waited != WAIT_OBJECT_0 + 1 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut record: INPUT_RECORD = unsafe { mem::zeroed() };
+            let mut count: u32 = 0;
+            // SAFETY: `record` and `count` are valid writable storage.
+            if unsafe { PeekConsoleInputW(stdin_handle, &mut record, 1, &mut count) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if count == 0 {
+                continue;
+            }
+            // SAFETY: `record.EventType == KEY_EVENT` guarantees `KeyEvent` is active.
+            let is_key_down = record.EventType == KEY_EVENT as u16
+                && unsafe { record.Event.KeyEvent.bKeyDown != 0 };
+            if is_key_down {
+                return match term.read_key_raw() {
+                    Ok(key) => Ok(KeyRead::Key(key)),
+                    Err(_) if handler.shutdown_reason() == Some(ShutdownReason::Signal) => {
+                        Ok(KeyRead::Interrupted)
+                    }
+                    Err(err) => Err(err),
+                };
+            }
+            // Discard non-key-down console records so the next wait blocks cleanly.
+            // SAFETY: `record` and `count` are valid writable storage.
+            if unsafe { ReadConsoleInputW(stdin_handle, &mut record, 1, &mut count) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::{GroupBy, choices, focused_tasks, selected_tasks};
+
+    #[test]
+    fn root_task_prevents_collapsing_selected_packages_to_bare_task() {
+        let tasks = BTreeMap::from([
+            (
+                "lint".to_owned(),
+                vec!["admin".to_owned(), "web".to_owned()],
+            ),
+            ("dev".to_owned(), vec!["admin".to_owned(), "web".to_owned()]),
+        ]);
+        let root_tasks = BTreeSet::from(["lint".to_owned()]);
+        let task_rows = choices(&tasks, &root_tasks, GroupBy::Task, false);
+
+        let dev_group = task_rows.iter().find(|row| row.id == "dev").unwrap();
+        let lint_group = task_rows.iter().find(|row| row.id == "lint").unwrap();
+
+        // `dev` has no hidden `//#dev`, so focusing or selecting all packages
+        // collapses cleanly to bare `dev`.
+        assert_eq!(focused_tasks(Some(dev_group)), vec!["dev"]);
+        assert_eq!(
+            selected_tasks(
+                &task_rows,
+                &BTreeSet::from(["admin#dev".to_owned(), "web#dev".to_owned()])
+            ),
+            vec!["dev"]
+        );
+
+        // `lint` has a hidden `//#lint`, so focusing the group or selecting
+        // both displayed packages must keep explicit package#task targets.
+        assert_eq!(
+            focused_tasks(Some(lint_group)),
+            vec!["admin#lint", "web#lint"]
+        );
+        assert_eq!(
+            selected_tasks(
+                &task_rows,
+                &BTreeSet::from(["admin#lint".to_owned(), "web#lint".to_owned()])
+            ),
+            vec!["admin#lint", "web#lint"]
+        );
+    }
+
+    #[test]
+    fn visible_root_package_allows_collapsing_to_bare_task() {
+        let tasks =
+            BTreeMap::from([("lint".to_owned(), vec!["//".to_owned(), "admin".to_owned()])]);
+        let root_tasks = BTreeSet::from(["lint".to_owned()]);
+        let task_rows = choices(&tasks, &root_tasks, GroupBy::Task, false);
+
+        let lint_group = task_rows.iter().find(|row| row.id == "lint").unwrap();
+        assert_eq!(focused_tasks(Some(lint_group)), vec!["lint"]);
+        assert_eq!(
+            selected_tasks(
+                &task_rows,
+                &BTreeSet::from(["//#lint".to_owned(), "admin#lint".to_owned()])
+            ),
+            vec!["lint"]
+        );
+    }
+
+    #[test]
+    fn single_package_mode_always_uses_bare_task_names() {
+        let tasks = BTreeMap::from([("lint".to_owned(), vec!["//".to_owned()])]);
+        let root_tasks = BTreeSet::from(["lint".to_owned()]);
+        let task_rows = choices(&tasks, &root_tasks, GroupBy::Task, true);
+
+        assert_eq!(focused_tasks(task_rows.first()), vec!["lint"]);
+        assert_eq!(
+            selected_tasks(&task_rows, &BTreeSet::from(["lint".to_owned()])),
+            vec!["lint"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_wait_wakes_immediately_on_shutdown_signal() {
+        use std::{os::fd::AsRawFd, time::Duration};
+
+        use futures::stream;
+        use tokio::sync::oneshot;
+        use turborepo_signals::{SignalHandler, signals::Signal};
+
+        let (sig_tx, sig_rx) = oneshot::channel();
+        let handler = SignalHandler::new(stream::once(async move {
+            sig_rx.await.ok();
+            Some(Signal::Terminate)
+        }));
+
+        // Idle pipe pretending to be stdin with no keyboard input arriving.
+        let (_idle_stdin_tx, idle_stdin_rx) = super::input::wake_channel().unwrap();
+        let (wake_tx, wake_rx) = super::input::wake_channel().unwrap();
+        let watcher = tokio::spawn({
+            let handler = handler.clone();
+            async move {
+                handler.signal_started().await;
+                wake_tx.wake();
+            }
+        });
+
+        let wait = tokio::task::spawn_blocking({
+            let handler = handler.clone();
+            move || {
+                super::input::wait_for_input_or_wake(
+                    idle_stdin_rx.0.as_raw_fd(),
+                    wake_rx.0.as_raw_fd(),
+                    &handler,
+                )
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        sig_tx.send(()).unwrap();
+
+        let readable = tokio::time::timeout(Duration::from_secs(2), wait)
+            .await
+            .expect("wait should wake promptly on signal")
+            .unwrap()
+            .unwrap();
+        assert!(!readable, "shutdown signal should interrupt input wait");
+        watcher.await.unwrap();
     }
 }

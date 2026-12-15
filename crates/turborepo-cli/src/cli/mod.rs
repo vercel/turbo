@@ -8,6 +8,7 @@ use turborepo_api_client::SharedHttpClient;
 use turborepo_config::ConfigurationFileInputs;
 use turborepo_repository::inference::{RepoMode, RepoState};
 use turborepo_shim::TurboState;
+use turborepo_signals::{ShutdownReason, SignalHandler, listeners::get_signal};
 use turborepo_telemetry::{
     TelemetryHandle,
     events::{EventBuilder, command::CommandEventBuilder, generic::GenericEventBuilder},
@@ -792,15 +793,42 @@ async fn run_main(
             event.track_ui_mode(base.opts.run_opts.ui_mode);
 
             if execution_args.tasks.is_empty() {
-                let tasks = error::potential_tasks(&base, event.clone()).await?;
-                if tasks.is_empty() || !picker::interactive() {
-                    print_potential_tasks(tasks, color_config);
+                let signal = get_signal()?;
+                let handler = SignalHandler::new(signal);
+                let discovered = error::discover_tasks(&base, event.clone(), &handler).await;
+                let discovered = match discovered {
+                    Ok(discovered) => discovered,
+                    Err(err) => {
+                        handler.close().await;
+                        return Err(err);
+                    }
+                };
+                if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
+                    handler.done().await;
+                    finalize_chrome_profile(logger, version);
+                    return Ok(0);
+                }
+                if discovered.tasks.is_empty() || !picker::interactive() {
+                    handler.close().await;
+                    print_potential_tasks(discovered.tasks, color_config);
                     finalize_chrome_profile(logger, version);
                     return Ok(1);
                 }
-                let Some(selected) = picker::pick(tasks, base.opts.clone(), color_config)
-                    .map_err(error::Error::Picker)?
-                else {
+                let picked = picker::pick(
+                    discovered.tasks,
+                    discovered.root_tasks,
+                    base.opts.clone(),
+                    color_config,
+                    &handler,
+                )
+                .await
+                .map_err(error::Error::Picker);
+                handler.close().await;
+                if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
+                    finalize_chrome_profile(logger, version);
+                    return Ok(0);
+                }
+                let Some(selected) = picked? else {
                     finalize_chrome_profile(logger, version);
                     return Ok(0);
                 };
