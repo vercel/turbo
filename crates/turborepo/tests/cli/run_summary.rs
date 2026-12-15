@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{fs, path::Path};
 
-use common::{run_turbo, setup};
+use crate::common::{run_turbo, setup};
 
 fn read_run_summaries(dir: &Path) -> Vec<serde_json::Value> {
     let runs_dir = dir.join(".turbo/runs");

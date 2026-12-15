@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::{
+use crate::common::{
     git, git_commit_staged_if_changed, run_turbo, run_turbo_with_env, setup, turbo_command,
 };
 

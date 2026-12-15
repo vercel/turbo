@@ -1,8 +1,7 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-#[path = "common/tui.rs"]
+#[path = "../common/tui.rs"]
 mod tui;
 
 use std::{
@@ -37,8 +36,8 @@ fn launch_tui_with(
     prepare: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<TuiContext> {
     let directory = tempfile::tempdir()?;
-    common::setup::copy_fixture("tui", directory.path())?;
-    common::setup::setup_git(directory.path())?;
+    crate::common::setup::copy_fixture("tui", directory.path())?;
+    crate::common::setup::setup_git(directory.path())?;
     prepare(directory.path())?;
 
     let config_dir = directory.path().join("config");

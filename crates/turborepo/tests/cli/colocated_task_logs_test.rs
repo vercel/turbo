@@ -3,8 +3,6 @@
 //! neither Go nor Cargo builds (nor package-manager installs) are needed.
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -12,8 +10,9 @@ use std::{
     time::Duration,
 };
 
-use common::setup;
 use serde_json::{Value, json};
+
+use crate::common::setup;
 
 // The first three identities share one physical directory. The others exercise
 // the legacy log layout, including a Go library with a package dependency.
@@ -149,7 +148,7 @@ fn setup_workspace(dir: &Path) {
         assert!(
             output.status.success(),
             "git {args:?}: {}",
-            common::combined_output(&output)
+            crate::common::combined_output(&output)
         );
     }
     setup::setup_git(dir).unwrap();
@@ -170,7 +169,7 @@ fn run(dir: &Path, state: &Path, dry: bool, filter: Option<&str>, warm: bool) ->
     let cargo_home = state.join("cargo-home");
     fs::create_dir_all(&cargo_home).unwrap();
     let timeout = Duration::from_secs(if cfg!(windows) { 180 } else { 60 });
-    let mut command = common::turbo_command(dir);
+    let mut command = crate::common::turbo_command(dir);
     command
         .args([
             "run",
@@ -201,7 +200,7 @@ fn run(dir: &Path, state: &Path, dry: bool, filter: Option<&str>, warm: bool) ->
         command.arg(format!("--filter={package}"));
     }
     let output = command.output().expect("failed to execute turbo");
-    let combined = common::combined_output(&output);
+    let combined = crate::common::combined_output(&output);
     assert!(
         output.status.success(),
         "dry={dry}, filter={filter:?}, warm={warm}, status={}, timeout={timeout:?}: {combined}",

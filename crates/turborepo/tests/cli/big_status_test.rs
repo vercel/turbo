@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::fs;
 
-use common::{run_turbo, setup};
+use crate::common::{run_turbo, setup};
 
 #[test]
 fn test_large_git_status_with_spaces() {
