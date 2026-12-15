@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::fs;
 
-use common::{run_turbo, setup};
+use crate::common::{run_turbo, setup};
 
 fn set_engines(dir: &std::path::Path, node_version: &str) {
     let pkg_path = dir.join("package.json");

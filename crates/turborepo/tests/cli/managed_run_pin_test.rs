@@ -7,8 +7,6 @@
 ))]
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::{
     ffi::OsString,
     fs,
@@ -55,7 +53,7 @@ impl Repo {
         ] {
             fs::write(root.join(name), contents).unwrap();
         }
-        common::git(&root, &["init", "--quiet"]);
+        crate::common::git(&root, &["init", "--quiet"]);
         let git = which::which("git").unwrap();
         let mut dirs = vec![bin, git.parent().unwrap().to_owned()];
         if let Some(system) = std::env::var_os("SystemRoot") {
@@ -175,7 +173,7 @@ impl Repo {
         }
         command.envs(env.iter().copied());
         let output = command.output().unwrap();
-        let text = common::combined_output(&output);
+        let text = crate::common::combined_output(&output);
         (output.status.code().unwrap_or(-1), text)
     }
 
@@ -266,7 +264,10 @@ fn managed_run_keeps_compatible_local_turbo_and_refuses_incompatible_pins() {
 
     // This build copied into the repository is compatible: managed run hands
     // off to it and the selection holds after handoff.
-    let version = include_str!("../../../version.txt").lines().next().unwrap();
+    let version = include_str!("../../../../version.txt")
+        .lines()
+        .next()
+        .unwrap();
     repo.pin(Path::new(env!("CARGO_BIN_EXE_turbo")), version);
     let (code, text) = repo.turbo(&build);
     assert_eq!(code, 0, "{text}");
