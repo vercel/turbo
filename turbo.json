@@ -14,8 +14,7 @@
     },
     "additionalTools": {
       "cargo-deny": "0.19.2",
-      "protoc": "26.1",
-      "zig": "0.17.0"
+      "protoc": "26.1"
     }
   },
   // The following are used by tools such as pnpm, gh actions to setup pnpm, etc.
@@ -32,6 +31,7 @@
     "SCCACHE_REGION",
     "AWS_ACCESS_KEY_ID",
     "AWS_SECRET_ACCESS_KEY",
+    "GHOSTTY_DIR",
     "RUSTC_WRAPPER",
     "SDKROOT",
     "CARGO_INCREMENTAL",
