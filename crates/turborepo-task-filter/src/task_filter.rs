@@ -258,15 +258,20 @@ fn resolve_selector_to_tasks(
         );
     }
 
-    let base_tasks = resolve_base_tasks(
-        engine,
-        selector,
-        pkg_dep_graph,
-        scm,
-        repo_root,
-        entrypoints,
-        context,
-    )?;
+    let base_tasks = resolve_base_tasks(engine, selector, pkg_dep_graph, scm, repo_root, context)?;
+
+    // Entrypoints describe the tasks the run requested. They restrict which
+    // matched tasks are selected as themselves, never the seeds of `...`
+    // traversal: a changed task the run did not request still leads to the
+    // requested tasks that depend on it.
+    let selected_base: HashSet<TaskId<'static>> = match entrypoints {
+        Some(entrypoints) => base_tasks
+            .iter()
+            .filter(|task| entrypoints.contains(*task))
+            .cloned()
+            .collect(),
+        None => base_tasks.clone(),
+    };
 
     let mut result = HashSet::new();
 
@@ -288,10 +293,10 @@ fn resolve_selector_to_tasks(
                 result.remove(t);
             }
         } else {
-            result.extend(base_tasks);
+            result.extend(selected_base);
         }
     } else {
-        result.extend(base_tasks);
+        result.extend(selected_base);
     }
 
     Ok(result)
@@ -301,14 +306,15 @@ fn resolve_selector_to_tasks(
 ///
 /// Combines name/directory matching (package-level) with git-range matching
 /// (task-level via inputs). When both are present, the result is their
-/// intersection (same semantics as the package-level filter).
+/// intersection (same semantics as the package-level filter). Requested
+/// entrypoints restrict this set in `resolve_selector_to_tasks`, after the
+/// traversal that starts from it.
 fn resolve_base_tasks(
     engine: &Engine,
     selector: &TargetSelector,
     pkg_dep_graph: &PackageGraph,
     scm: &impl ChangedFilesDetector,
     repo_root: &AbsoluteSystemPath,
-    entrypoints: Option<&HashSet<TaskId<'static>>>,
     context: &TaskSelectorContext<'_>,
 ) -> Result<HashSet<TaskId<'static>>, crate::Error> {
     let tasks_from_packages = resolve_name_and_dir(engine, selector, pkg_dep_graph, context);
@@ -322,18 +328,14 @@ fn resolve_base_tasks(
         context.managed_setup,
     )?;
 
-    let mut tasks = match (tasks_from_packages, tasks_from_git_range) {
+    Ok(match (tasks_from_packages, tasks_from_git_range) {
         (Some(pkg_tasks), Some(git_tasks)) => {
             // Intersection: task must match both name/dir AND git range.
             pkg_tasks.intersection(&git_tasks).cloned().collect()
         }
         (Some(tasks), None) | (None, Some(tasks)) => tasks,
         (None, None) => HashSet::new(),
-    };
-    if let Some(entrypoints) = entrypoints {
-        tasks.retain(|task| entrypoints.contains(task));
-    }
-    Ok(tasks)
+    })
 }
 
 /// Matches tasks by package name pattern and/or directory.
@@ -2203,6 +2205,48 @@ version = "0.1.0""#
         assert!(
             !selected.contains(&acme_test),
             "workspace aggregate is not a selected entrypoint: {selected:?}"
+        );
+    }
+
+    /// Regression: dependent expansion must start from the tasks the git range
+    /// matched, not from the requested entrypoints that survive restricting
+    /// them. Requesting `test` with `--filter=...[main]` while only `build`'s
+    /// inputs changed has to select the unchanged `test` task.
+    #[tokio::test]
+    async fn git_range_dependents_reach_requested_task_through_changed_dependency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let app_build = TaskId::new("app", "build");
+        let app_test = TaskId::new("app", "test");
+        let engine = make_engine(
+            &[
+                (app_build.clone(), def_with_inputs(&["src/**"], false)),
+                (app_test.clone(), def_with_inputs(&["tests/**"], false)),
+            ],
+            &[(app_test.clone(), app_build.clone())],
+        );
+        // A source-only change touches `build`'s inputs and nothing of `test`'s.
+        let changed_files = fixed_changed_files(&["packages/app/src/index.ts"]);
+        let selector: TargetSelector = "...[main]".parse().unwrap();
+        let entrypoints = HashSet::from([app_test.clone()]);
+        let empty = HashSet::new();
+
+        let result = filter_cargo_task_graph(
+            engine,
+            &[selector],
+            &pkg_graph,
+            &changed_files,
+            root,
+            &empty,
+            Some(&entrypoints),
+            &empty,
+        );
+        let selected: HashSet<_> = result.task_ids().cloned().collect();
+
+        assert!(
+            selected.contains(&app_test),
+            "the requested test task is selected through its changed dependency: {selected:?}"
         );
     }
 
