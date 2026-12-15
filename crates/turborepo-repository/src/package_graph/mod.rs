@@ -2857,6 +2857,75 @@ snapshots:
         }
     }
 
+    #[test]
+    fn pnpm_v9_override_rewritten_range_specifier_affects_consumer() {
+        let lockfile = |override_value: &str, version: &str, inner: &str| {
+            format!(
+                r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+overrides:
+  has-symbols@>=1 <1.2.0: {override_value}
+
+importers:
+
+  .: {{}}
+
+  apps/a:
+    dependencies:
+      has-symbols:
+        specifier: {override_value}
+        version: {version}
+
+  apps/b:
+    dependencies:
+      function-bind:
+        specifier: ^1.1.1
+        version: 1.1.1
+
+packages:
+
+  function-bind@1.1.1:
+    resolution: {{integrity: sha512-function-bind}}
+
+  has-symbols@{version}:
+    resolution: {{integrity: sha512-has-symbols}}
+
+  inner@{inner}:
+    resolution: {{integrity: sha512-inner}}
+
+snapshots:
+
+  function-bind@1.1.1: {{}}
+
+  has-symbols@{version}:
+    dependencies:
+      inner: {inner}
+
+  inner@{inner}: {{}}
+"#
+            )
+        };
+        let expected = vec![PackageName::from("a")];
+        assert_eq!(
+            pnpm_v9_changed_packages(
+                &lockfile("^1.2.0", "1.2.0", "1.0.0"),
+                &lockfile("^1.2.0", "1.2.0", "1.0.1")
+            ),
+            expected
+        );
+        assert_eq!(
+            pnpm_v9_changed_packages(
+                &lockfile("^1.2.0", "1.2.0", "1.0.0"),
+                &lockfile("^1.2.1", "1.2.1", "1.0.0")
+            ),
+            expected
+        );
+    }
+
     // The workspaces `changed_packages_from_lockfile` reports, sorted, when the
     // lockfile_aware_caching fixture's pnpm v9 lockfile changes from `before`
     // to `after`.

@@ -874,9 +874,10 @@ impl PnpmLockfile {
             Some(resolved_version)
         } else if self.has_package_by_parts(name, specifier, key_buf) {
             Some(specifier)
-        } else if resolved_specifier == resolved_version
-            && self.has_package_by_parts(name, resolved_version, key_buf)
-        {
+        } else if self.has_package_by_parts(name, resolved_version, key_buf) {
+            // pnpm can rewrite `specifier` to an override's range while
+            // `version` stays the installed package version, with its peer
+            // suffix when present.
             Some(resolved_version)
         } else if self.has_package_by_parts(name, override_specifier, key_buf) {
             Some(override_specifier)
@@ -2430,6 +2431,48 @@ snapshots:
             .unwrap()
             .expect("override-rewritten out-of-range specifier should resolve");
         assert_eq!(out_of_range.key, "ms@2.0.0");
+    }
+
+    #[test]
+    fn test_pnpm_v9_resolves_range_override_with_peer_suffix() {
+        let yaml = r#"lockfileVersion: '9.0'
+
+overrides:
+  axios@>=1 <1.20.0: ^1.20.0
+
+importers:
+
+  .: {}
+
+  apps/a:
+    dependencies:
+      axios:
+        specifier: ^1.20.0
+        version: 1.20.0(debug@4.4.3)
+
+packages:
+
+  axios@1.20.0:
+    resolution: {integrity: sha512-abc}
+
+  debug@4.4.3:
+    resolution: {integrity: sha512-def}
+
+snapshots:
+
+  axios@1.20.0(debug@4.4.3):
+    dependencies:
+      debug: 4.4.3
+
+  debug@4.4.3: {}
+"#;
+
+        let lockfile = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap();
+        let package = lockfile
+            .resolve_package("apps/a", "axios", "^1.7.2")
+            .unwrap()
+            .expect("override-rewritten range specifier should resolve");
+        assert_eq!(package.key, "axios@1.20.0(debug@4.4.3)");
     }
 
     #[test]
