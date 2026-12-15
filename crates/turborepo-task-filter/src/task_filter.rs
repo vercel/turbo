@@ -213,15 +213,19 @@ pub fn filter_engine_to_tasks_with_context(
         return Ok(engine.retain_filtered_tasks(&included_tasks));
     }
 
+    // Dependent expansion was already handled during selector resolution via
+    // `include_dependents`.
+    Ok(retain_execution_closure(engine, included_tasks))
+}
+
+/// Prunes the engine to the given entrypoints and everything they need to
+/// execute: transitive dependencies and `with` siblings.
+pub fn retain_execution_closure(engine: Engine, entrypoints: HashSet<TaskId<'static>>) -> Engine {
     // `with` relationships have no graph edges. Close both relationships
     // before pruning: dependencies may have siblings, and those siblings may
     // introduce further dependencies with their own siblings.
-    let included_tasks = expand_dependencies_and_with(&engine, included_tasks);
-
-    // retain_filtered_tasks includes transitive dependencies for
-    // execution and prunes the rest. Dependent expansion was already
-    // handled during selector resolution via `include_dependents`.
-    Ok(engine.retain_filtered_tasks(&included_tasks))
+    let retained = expand_dependencies_and_with(&engine, entrypoints);
+    engine.retain_filtered_tasks(&retained)
 }
 
 /// Resolves a single selector to the set of matching task IDs.

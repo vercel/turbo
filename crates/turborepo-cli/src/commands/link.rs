@@ -1,7 +1,5 @@
 use std::io;
 
-#[cfg(not(test))]
-use console::Style;
 use console::StyledObject;
 use dialoguer::Confirm;
 #[cfg(not(test))]
@@ -314,13 +312,7 @@ fn select_team<'a>(base: &CommandBase, teams: &'a [Team]) -> Result<SelectedTeam
         .map(|team| team.name.as_str())
         .collect::<Vec<_>>();
 
-    let theme = DialoguerTheme {
-        active_item_style: Style::new().cyan().bold(),
-        active_item_prefix: Style::new().cyan().bold().apply_to(">".to_string()),
-        prompt_prefix: Style::new().dim().bold().apply_to("?".to_string()),
-        values_style: Style::new().cyan(),
-        ..DialoguerTheme::default()
-    };
+    let theme = turborepo_ui::list_prompt_theme();
 
     let prompt = format!(
         "{}\n  {}",

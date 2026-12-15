@@ -191,6 +191,15 @@ impl MicrofrontendsConfigs {
         Some(&info.tasks)
     }
 
+    /// Every configured application's development task, paired with the
+    /// application's name.
+    pub fn development_tasks(&self) -> impl Iterator<Item = (&TaskId<'static>, &str)> {
+        self.configs
+            .values()
+            .flat_map(|info| &info.tasks)
+            .map(|(task, application)| (task, application.as_str()))
+    }
+
     pub fn task_has_mfe_proxy(&self, task_id: &TaskId) -> bool {
         self.configs
             .values()

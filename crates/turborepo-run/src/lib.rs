@@ -9,6 +9,7 @@ pub mod builder;
 pub mod engine_loader;
 mod error;
 mod managed;
+mod microfrontend_selection;
 
 pub use managed::ManagedRun;
 pub use turborepo_task_graph::ManagedEnvironment;

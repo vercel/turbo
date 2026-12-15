@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    io::ErrorKind,
+    io::{ErrorKind, IsTerminal},
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -421,7 +421,13 @@ use turborepo_turbo_json::{TurboJson, TurboJsonReader};
 
 use crate::{
     Error, ExecutionContext, PendingRepoIndex, RemoteCacheStatus, RemoteCacheUnavailableReason,
-    Run, RunBuilderInput, RunCache, RunServices, engine_loader::EngineTurboJsonLoader, scope,
+    Run, RunBuilderInput, RunCache, RunServices,
+    engine_loader::EngineTurboJsonLoader,
+    microfrontend_selection::{
+        RequestedTasks, packages_without_tasks, prompt_for_removals, remove_applications,
+        selectable_applications,
+    },
+    scope,
 };
 
 fn project_task_io_environment(
@@ -1492,6 +1498,8 @@ impl RunBuilder {
             &turbo_json_loader,
             scm,
         )?;
+        let settled =
+            self.select_microfrontend_applications(settled, micro_frontend_configs.as_ref())?;
         self.finalize_engine(&settled, &root_turbo_json, scm, untracked_scan_scope_tx)?;
         let SettledEngine {
             pkg_dep_graph,
@@ -2163,6 +2171,66 @@ impl RunBuilder {
             unqualified_entrypoint_packages,
             all_pkgs,
             task_level_affected_package_scope,
+        })
+    }
+
+    /// Whether someone is at the terminal to choose applications for a run
+    /// they have not already narrowed themselves.
+    fn can_prompt_for_applications(&self) -> bool {
+        self.will_execute_tasks()
+            && self.should_validate_engine
+            && !self.add_all_tasks
+            // `turbo watch` builds a new run for every change it reacts to.
+            && self.output_watcher.is_none()
+            && self.opts.scope_opts.filter_patterns.is_empty()
+            && self.opts.scope_opts.affected_range.is_none()
+            && !self.opts.json
+            && std::io::stdin().is_terminal()
+            && turborepo_stdio::stdout().is_terminal()
+            && turborepo_stdio::stderr().is_terminal()
+            && !turborepo_ci::is_ci()
+            && turborepo_ai_agents::get_agent().is_none()
+    }
+
+    /// Offers a checklist of the microfrontends applications the run would
+    /// start and removes the ones left unchecked from the engine.
+    fn select_microfrontend_applications(
+        &self,
+        settled: SettledEngine,
+        micro_frontend_configs: Option<&MicrofrontendsConfigs>,
+    ) -> Result<SettledEngine, Error> {
+        let Some(configs) = micro_frontend_configs.filter(|_| self.can_prompt_for_applications())
+        else {
+            return Ok(settled);
+        };
+        let requests: Vec<_> =
+            requested_tasks(&settled.pkg_dep_graph, &self.opts.run_opts.tasks).collect();
+        let packages_in_scope = settled.filtered_pkgs.keys().cloned().collect();
+        let requested = RequestedTasks {
+            requests: &requests,
+            packages_in_scope: &packages_in_scope,
+        };
+        let applications = selectable_applications(&settled.engine, configs, &requested);
+        if applications.len() < 2 {
+            return Ok(settled);
+        }
+        let removed = turborepo_rayon_compat::block_in_place(|| {
+            prompt_for_removals(&applications, self.color_config)
+        })?;
+        if removed.is_empty() {
+            return Ok(settled);
+        }
+        let engine = remove_applications(settled.engine, &requested, &removed);
+        let departed = packages_without_tasks(&engine, &removed);
+        let filtered_pkgs = settled
+            .filtered_pkgs
+            .into_iter()
+            .filter(|(package, _)| !departed.contains(package))
+            .collect();
+        Ok(SettledEngine {
+            engine,
+            filtered_pkgs,
+            ..settled
         })
     }
 

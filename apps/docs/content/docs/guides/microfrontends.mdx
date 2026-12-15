@@ -163,6 +163,21 @@ When you run `turbo dev`, Turborepo will:
 
 Now you can access all of your microfrontends applications at `http://localhost:3024`.
 
+#### Choosing which applications to run
+
+When `turbo dev` would start more than one application from an interactive terminal, Turborepo first asks which of them you want:
+
+```txt title="Terminal"
+? Which microfrontends applications do you want to run?
+  [Space to toggle, Enter to confirm] ›
+✔ docs
+✔ web
+```
+
+Every application starts checked. Press `Space` to uncheck the ones you don't need and `Enter` to start the rest. Pressing `Esc` runs all of them. Applications you leave out are not started, so the proxy sends their routes to [`development.fallback`](#developmentfallback) when one is configured.
+
+Turborepo skips the question when you have already narrowed the run with `--filter` or `--affected`, when you request an application's task directly (for example, `turbo run web#dev`), and when the terminal is not interactive, such as in CI or when output is piped.
+
 <Callout type="info">
   Turborepo's microfrontends proxy and Module Federation solve different parts
   of local development. The proxy composes independently running applications by

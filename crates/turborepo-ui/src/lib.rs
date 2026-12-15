@@ -64,6 +64,10 @@ pub enum Error {
     CannotReadLogs(#[source] std::io::Error),
     #[error("Cannot write logs: {0}")]
     CannotWriteLogs(#[source] std::io::Error),
+    #[error("Cannot read selection: {0}")]
+    Prompt(#[source] dialoguer::Error),
+    #[error("Selection cancelled.")]
+    PromptCancelled,
 }
 
 pub fn start_spinner(message: &str) -> ProgressBar {
@@ -298,6 +302,38 @@ pub static BOLD_RED: LazyLock<Style> = LazyLock::new(|| Style::new().red().bold(
 pub const RESET: &str = "\x1b[0m";
 
 pub use dialoguer::theme::ColorfulTheme as DialoguerTheme;
+
+/// The theme shared by prompts that present a list to pick from.
+pub fn list_prompt_theme() -> DialoguerTheme {
+    DialoguerTheme {
+        active_item_style: Style::new().cyan().bold(),
+        active_item_prefix: Style::new().cyan().bold().apply_to(">".to_string()),
+        prompt_prefix: Style::new().dim().bold().apply_to("?".to_string()),
+        values_style: Style::new().cyan(),
+        ..DialoguerTheme::default()
+    }
+}
+
+/// Presents `items` as a checklist with every item checked and returns the
+/// indices still checked on confirmation, or `None` if the prompt was
+/// dismissed.
+pub fn prompt_checklist(prompt: &str, items: &[String]) -> Result<Option<Vec<usize>>, Error> {
+    let selection = dialoguer::MultiSelect::with_theme(&list_prompt_theme())
+        .with_prompt(prompt)
+        .items(items)
+        .defaults(&vec![true; items.len()])
+        .interact_opt();
+    selection.map_err(|error| {
+        // A prompt that ends early leaves the cursor hidden.
+        let _ = console::Term::stderr().show_cursor();
+        match error {
+            dialoguer::Error::IO(io) if io.kind() == std::io::ErrorKind::Interrupted => {
+                Error::PromptCancelled
+            }
+            error => Error::Prompt(error),
+        }
+    })
+}
 
 #[cfg(test)]
 mod test {
