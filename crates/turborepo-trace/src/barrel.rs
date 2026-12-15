@@ -857,8 +857,9 @@ impl<'a> DiskSource<'a> {
     /// A mock call names its module by a request; whether a request names a
     /// consulted file is decided by name, on the side of naming too much:
     /// the request's last segment is the file's name without its extension,
-    /// or, for an index file, the directory it fills or the file's own name.
-    /// A request that is not a literal names every module.
+    /// or, for an index file, the directory it fills (the empty name, for the
+    /// `index` of the repository root) or the file's own name. A request that
+    /// is not a literal names every module.
     fn mocking(&self) -> Vec<(Vec<String>, Vec<String>)> {
         let relied = match self.stats.lock() {
             Ok(s) => s.relied.clone(),
@@ -872,19 +873,20 @@ impl<'a> DiskSource<'a> {
         };
         // What a request has to end with (a file) or be (a package) to name each
         // builder source: the file's name without its extension, and for an index
-        // file the directory it fills too, since a request may name either.
+        // file the directory it fills too, since a request may name either. The
+        // directory of the `index` of the repository root is the empty name, which
+        // a request for the root (`..`) gives.
         let names_of = |what: &str| -> Vec<String> {
             match what.strip_prefix("pkg:") {
                 Some(p) => vec![p.to_owned()],
                 None => {
                     let (dir, file) = what.rsplit_once('/').unwrap_or(("", what));
                     let stem = file.split('.').next().unwrap_or(file);
-                    let dir = dir.rsplit('/').next().unwrap_or(dir);
-                    if stem != "index" || dir.is_empty() {
-                        vec![stem.to_owned()]
-                    } else {
-                        vec![dir.to_owned(), stem.to_owned()]
+                    if stem != "index" {
+                        return vec![stem.to_owned()];
                     }
+                    let dir = dir.rsplit('/').next().unwrap_or(dir);
+                    vec![dir.to_owned(), stem.to_owned()]
                 }
             }
         };

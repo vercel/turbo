@@ -663,6 +663,51 @@ fn a_mock_naming_an_index_module_by_its_file_selects_the_tests_relying_on_it() {
 }
 
 #[test]
+fn a_mock_naming_the_root_index_module_by_the_root_selects_the_tests_relying_on_it() {
+    // The builder is the `index` of the repository: a request for the root
+    // names it by the root, not by a name.
+    let d = commit(&[
+        (
+            "index.ts",
+            "export const declareFlag = (o: { key: string }) => ({ o });\n",
+        ),
+        (
+            "src/flags.ts",
+            "import { declareFlag } from '..';\nexport const flagX = declareFlag({ key: 'x' \
+             });\nexport const other = 1;\n",
+        ),
+        (
+            "test/other.test.ts",
+            "import { other } from '../src/flags';\ntest('other', () => expect(other).toBe(1));\n",
+        ),
+        (
+            "test/root.test.ts",
+            "import { other } from '../src/flags';\nimport { declareFlag } from \
+             '..';\njest.mock('..', () => ({ declareFlag: jest.fn((o) => o) }));\ntest('calls', \
+             () => expect([other, (declareFlag as jest.Mock).mock.calls.length]).toEqual([1, \
+             1]));\n",
+        ),
+    ]);
+    let r = d.path();
+    write(
+        r,
+        "src/flags.ts",
+        "import { declareFlag } from '..';\nexport const flagX = declareFlag({ key: 'y' \
+         });\nexport const other = 1;\n",
+    );
+    assert_eq!(affected(r), ["test/root.test.ts"]);
+    let e = explain(r, "test/root.test.ts");
+    assert!(
+        e.contains(
+            "  test/root.test.ts mocks a module whose function src/flags.ts calls while it is \
+             loaded (.. for index.ts): the call was taken to only build a value, and the mock \
+             sees it\n"
+        ),
+        "{e}"
+    );
+}
+
+#[test]
 fn a_function_that_reads_this_reads_the_namespace_of_a_barrel() {
     // `api.viaThis()` hands the namespace of the barrel to `viaThis`, which reads
     // `hidden` from it: a change of `hidden` reaches the test although it names
