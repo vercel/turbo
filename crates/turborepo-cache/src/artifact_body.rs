@@ -76,8 +76,16 @@ impl ArtifactBody {
         self: &Arc<Self>,
         anchor: &AbsoluteSystemPath,
     ) -> Result<(Vec<AnchoredSystemPathBuf>, Artifact), cache_archive::Error> {
+        self.restore_with_manifest(anchor, None)
+    }
+
+    pub(crate) fn restore_with_manifest(
+        self: &Arc<Self>,
+        anchor: &AbsoluteSystemPath,
+        previous_manifest: Option<&RestoreManifest>,
+    ) -> Result<(Vec<AnchoredSystemPathBuf>, Artifact), cache_archive::Error> {
         let mut cache_reader = CacheReader::from_reader(self.reader()?, true)?;
-        let (files, manifest) = cache_reader.restore(anchor, None)?;
+        let (files, manifest) = cache_reader.restore(anchor, previous_manifest)?;
         Ok((
             files,
             Artifact {

@@ -35,6 +35,7 @@ mod outage_breaker;
 pub mod signature_authentication;
 /// Human-readable byte size parsing (e.g. "10GB", "500MB")
 pub mod size;
+mod store;
 #[cfg(test)]
 mod test_cases;
 mod upload_progress;
