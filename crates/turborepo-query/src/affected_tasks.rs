@@ -48,12 +48,16 @@ pub struct AffectedTask {
 ///    change (lockfile, global dep, missing git ref), every task in the engine
 ///    is returned immediately with the corresponding reason.
 ///
-/// 2. **Direct input matching**: Each task's `inputs` globs are checked against
+/// 2. **Resolution fallback**: A changed file the global hash covers as a
+///    conservative external-resolution fallback — the root manifest of a
+///    workspace without a readable lockfile — affects every task.
+///
+/// 3. **Direct input matching**: Each task's `inputs` globs are checked against
 ///    the changed files. Packages whose lockfile-derived external dependency
 ///    closure changed seed their own tasks directly, even when no package-local
 ///    file changed.
 ///
-/// 3. **Graph propagation**: BFS from directly affected tasks through the task
+/// 4. **Graph propagation**: BFS from directly affected tasks through the task
 ///    dependency graph in O(V + E). If task A depends on task B and B is
 ///    affected, A is marked affected with a `DependencyTaskChanged` reason.
 pub fn calculate_affected_tasks(
@@ -137,6 +141,27 @@ pub(crate) fn calculate_affected_tasks_with_packages(
 
     // Get the raw changed files for input-level matching
     let changed_files = run.changed_files(base.as_deref(), head.as_deref())?;
+
+    // A resolution fallback input is a global hash input: without a readable
+    // lockfile the root manifest stands in for external resolution, so its
+    // change moves every task hash even though no lockfile path changed.
+    if let Some(fallback) = run
+        .repo_context()
+        .pkg_dep_graph()
+        .changed_external_resolution_fallback(&changed_files.files)
+    {
+        let file_path = fallback.to_string();
+        return Ok(run
+            .task_ids()
+            .into_iter()
+            .map(|task_id| AffectedTask {
+                task_id,
+                reason: TaskChangeReason::GlobalFileChanged {
+                    file_path: file_path.clone(),
+                },
+            })
+            .collect());
+    }
 
     // Phase 1: Direct task affectedness — check each task's inputs against
     // changed files. The run side owns the engine-specific matching and returns
@@ -293,6 +318,13 @@ mod tests {
             };
             pkgs.insert(path, pkg);
         }
+        // A lockfile that parses keeps external resolution exact, so the root
+        // manifest is not a global-hash fallback.
+        std::fs::write(
+            repo_root.join_component("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+        )
+        .unwrap();
         PackageGraph::builder(repo_root, PackageJson::default())
             .with_package_discovery(MockDiscovery)
             .with_package_jsons(Some(pkgs))

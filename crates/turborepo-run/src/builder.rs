@@ -3989,6 +3989,13 @@ mod origins_match_tests {
     fn task_level_affected_filter_matches_root_inputs_without_globalizing_package_json() {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(temp_dir.path()).unwrap();
+        // A lockfile that parses keeps external resolution exact, so the root
+        // manifest is not a global-hash fallback.
+        std::fs::write(
+            repo_root.join_component("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+        )
+        .unwrap();
         let graph = package_graph_with_dependencies(&repo_root, &[("lib-a", "placeholder")]);
         let builder = run_builder(&repo_root, &[]);
         let test_task = TaskId::new("lib-a", "test").into_owned();

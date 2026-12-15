@@ -2069,6 +2069,29 @@ impl PackageGraph {
         (!paths.is_empty()).then_some(paths)
     }
 
+    /// The changed file that this graph hashes as a conservative
+    /// external-resolution fallback, if any.
+    ///
+    /// A fallback input is a global hash input, so its change moves every task
+    /// hash. Affected detection reads the same inputs to stay consistent with
+    /// hashing when no lockfile path changed, as in a workspace whose lockfile
+    /// cannot be read and whose root `package.json` is the fallback.
+    pub fn changed_external_resolution_fallback<'a>(
+        &self,
+        changed_files: &'a HashSet<AnchoredSystemPathBuf>,
+    ) -> Option<&'a AnchoredSystemPath> {
+        let repo_root = self.repo_root();
+        let fallback_inputs: HashSet<AnchoredSystemPathBuf> = self
+            .external_resolution_fallback_inputs()?
+            .iter()
+            .filter_map(|path| repo_root.anchor(path).ok())
+            .collect();
+        changed_files
+            .iter()
+            .find(|changed| fallback_inputs.contains(*changed))
+            .map(|changed| &**changed)
+    }
+
     /// Resolve a lockfile package to the generation identity that shares its
     /// exact `(key, version)`, retaining any stored human name.
     ///

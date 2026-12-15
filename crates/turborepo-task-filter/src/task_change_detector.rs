@@ -100,6 +100,10 @@ pub fn filter_existing_changed_files(
 /// When the change cannot be resolved (watch mode, missing history, parse
 /// failures) every task is selected.
 ///
+/// A resolution fallback input (the root `package.json` of a workspace without
+/// a readable lockfile) is a global change: the global hash covers it, so every
+/// task hash moves with it and no lockfile path has to change.
+///
 /// # Error handling
 ///
 /// Invalid glob patterns in task `inputs` are logged at `warn` level and
@@ -153,7 +157,9 @@ pub fn affected_task_ids_with_managed_setup(
     managed_setup: bool,
     lockfile_contents: impl FnOnce() -> LockfileContents,
 ) -> HashSet<TaskId<'static>> {
-    if is_global_change(&changed_files.files, global_deps, managed_setup) {
+    if is_global_change(&changed_files.files, global_deps, managed_setup)
+        || touches_resolution_fallback(&changed_files.files, pkg_dep_graph)
+    {
         return engine.task_ids().cloned().collect();
     }
     let root_dependency_changed =
@@ -202,6 +208,18 @@ fn touches_root_internal_dependency(
             .iter()
             .any(|dir| file.as_path().starts_with(dir.as_path()))
     })
+}
+
+/// Whether a changed file is a global hash input through the graph's
+/// conservative external-resolution fallback, which a workspace without a
+/// readable lockfile fires with its root manifest.
+fn touches_resolution_fallback(
+    changed_files: &HashSet<AnchoredSystemPathBuf>,
+    pkg_dep_graph: &PackageGraph,
+) -> bool {
+    pkg_dep_graph
+        .changed_external_resolution_fallback(changed_files)
+        .is_some()
 }
 
 fn package_manager_lockfile_changed(
@@ -307,15 +325,43 @@ mod tests {
     use super::*;
     use crate::Building;
 
+    /// Lockfile state of the fixture repository, which decides what JavaScript
+    /// external resolution contributes to the global hash.
+    #[derive(Clone, Copy)]
+    enum LockfileState {
+        /// External dependencies are never loaded, leaving the graph without a
+        /// resolution generation.
+        Unloaded,
+        /// No lockfile on disk: resolution is unavailable and the root manifest
+        /// is the global-hash fallback.
+        Missing,
+        /// A lockfile that parses, so resolution is exact and has no fallback.
+        Parsed,
+    }
+
     async fn make_pkg_graph(repo_root: &AbsoluteSystemPath, packages: &[&str]) -> PackageGraph {
-        make_pkg_graph_with_root(repo_root, packages, PackageJson::default()).await
+        make_pkg_graph_with_root(
+            repo_root,
+            packages,
+            PackageJson::default(),
+            LockfileState::Unloaded,
+        )
+        .await
     }
 
     async fn make_pkg_graph_with_root(
         repo_root: &AbsoluteSystemPath,
         packages: &[&str],
         root_package_json: PackageJson,
+        lockfile: LockfileState,
     ) -> PackageGraph {
+        if matches!(lockfile, LockfileState::Parsed) {
+            std::fs::write(
+                repo_root.join_component("package-lock.json"),
+                r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+            )
+            .unwrap();
+        }
         let manifests: HashMap<_, _> = packages
             .iter()
             .map(|name| {
@@ -338,7 +384,7 @@ mod tests {
             package_manager: PackageManager::Npm,
         };
 
-        PackageGraph::builder(repo_root, root_package_json)
+        let builder = PackageGraph::builder(repo_root, root_package_json)
             .with_package_discovery(move || {
                 let response = response.clone();
                 async move { Ok(response) }
@@ -351,11 +397,12 @@ mod tests {
                     )
                     .into()
                 })
-            })
-            .without_external_dependencies()
-            .build()
-            .await
-            .unwrap()
+            });
+        let builder = match lockfile {
+            LockfileState::Unloaded => builder.without_external_dependencies(),
+            LockfileState::Missing | LockfileState::Parsed => builder,
+        };
+        builder.build().await.unwrap()
     }
 
     fn make_engine(
@@ -433,7 +480,13 @@ mod tests {
     async fn root_package_json_change_is_not_global() {
         let tmp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
-        let pkg_graph = make_pkg_graph(root, &["lib-a"]).await;
+        let pkg_graph = make_pkg_graph_with_root(
+            root,
+            &["lib-a"],
+            PackageJson::default(),
+            LockfileState::Parsed,
+        )
+        .await;
 
         let a_build = TaskId::new("lib-a", "build");
         let a_test = TaskId::new("lib-a", "test");
@@ -452,6 +505,44 @@ mod tests {
             result.is_empty(),
             "root package.json should not globally affect tasks: {result:?}"
         );
+    }
+
+    /// Without a lockfile the root manifest is the conservative
+    /// external-resolution fallback, so it is a global hash input: a dependency
+    /// change in it moves every task hash even though no lockfile path changed
+    /// and default workspace inputs exclude the root manifest.
+    #[tokio::test]
+    async fn root_package_json_change_without_lockfile_returns_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph_with_root(
+            root,
+            &["lib-a", "lib-b"],
+            PackageJson::default(),
+            LockfileState::Missing,
+        )
+        .await;
+        let fallback_inputs = pkg_graph.external_resolution_fallback_inputs();
+        assert!(
+            fallback_inputs.as_deref().is_some_and(|paths| paths
+                .iter()
+                .any(|path| path.file_name() == Some("package.json"))),
+            "a missing lockfile must leave the root manifest as a global fallback: \
+             {fallback_inputs:?}"
+        );
+
+        let a_build = TaskId::new("lib-a", "build");
+        let b_test = TaskId::new("lib-b", "test");
+        let engine = make_engine(
+            &[
+                (a_build.clone(), default_def()),
+                (b_test.clone(), default_def()),
+            ],
+            &[],
+        );
+
+        let result = affected_task_ids(&engine, &pkg_graph, &changed(&["package.json"]), &[]);
+        assert_eq!(result, HashSet::from([a_build, b_test]));
     }
 
     #[tokio::test]
@@ -739,8 +830,13 @@ mod tests {
             ..Default::default()
         };
         // `lib-ab` shares a name prefix with the root dependency `lib-a`.
-        let pkg_graph =
-            make_pkg_graph_with_root(root, &["lib-a", "lib-ab"], root_package_json).await;
+        let pkg_graph = make_pkg_graph_with_root(
+            root,
+            &["lib-a", "lib-ab"],
+            root_package_json,
+            LockfileState::Unloaded,
+        )
+        .await;
 
         let a_build = TaskId::new("lib-a", "build");
         let ab_build = TaskId::new("lib-ab", "build");
