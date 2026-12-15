@@ -54,7 +54,7 @@
 
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::HashMap,
     io,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -739,32 +739,93 @@ pub fn walk_files(root: &Path, f: &mut dyn FnMut(&Path)) {
     walk(root, 0, false, &mut Entered::new(), f);
 }
 
-fn walk(dir: &Path, depth: usize, linked: bool, entered: &mut Entered, f: &mut dyn FnMut(&Path)) {
+fn walk(
+    dir: &Path,
+    depth: usize,
+    linked: bool,
+    entered: &mut Entered,
+    f: &mut dyn FnMut(&Path),
+) -> bool {
     if depth > MAX_DEPTH {
-        return;
+        return true;
     }
     if linked {
         listed_behind(dir);
     }
     let Some(entries) = entries(dir) else {
-        return;
+        return false;
     };
+    let mut truncated = false;
     for e in entries {
         if e.link {
             asked(&e.path);
         }
         if e.dir {
-            if !skip_dir(&name_of(&e.path)) && enters(&e, depth + 1, entered) {
-                walk(&e.path, depth + 1, linked || e.link, entered, f);
+            if skip_dir(&name_of(&e.path)) {
+                continue;
+            }
+            match enters(&e, depth + 1, entered) {
+                Enter::Walk(key) => {
+                    if walk(&e.path, depth + 1, linked || e.link, entered, f) {
+                        entered.mark_truncated(&key);
+                        truncated = true;
+                    }
+                }
+                Enter::Skip { truncated: short } => truncated |= short,
             }
         } else {
             f(&e.path);
         }
     }
+    truncated
 }
 
-/// The real directories a walk has entered ([`enters`]).
-type Entered = HashSet<PathBuf>;
+/// How a walk last entered a directory: the depth it was walked at, and whether
+/// the depth limit cut that walk short.
+#[derive(Clone, Copy)]
+struct Walked {
+    depth: usize,
+    truncated: bool,
+}
+
+/// The directories a walk has entered ([`enters`]): plain names by their path,
+/// and link targets by the real directory behind the link.
+#[derive(Default)]
+struct Entered {
+    plain: HashMap<PathBuf, Walked>,
+    links: HashMap<PathBuf, Walked>,
+}
+
+impl Entered {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn mark_truncated(&mut self, key: &WalkKey) {
+        match key {
+            WalkKey::Plain(path) => {
+                if let Some(w) = self.plain.get_mut(path) {
+                    w.truncated = true;
+                }
+            }
+            WalkKey::Link(path) => {
+                if let Some(w) = self.links.get_mut(path) {
+                    w.truncated = true;
+                }
+            }
+        }
+    }
+}
+
+enum WalkKey {
+    Plain(PathBuf),
+    Link(PathBuf),
+}
+
+enum Enter {
+    Walk(WalkKey),
+    Skip { truncated: bool },
+}
 
 /// Whether a walk enters the directory of `e`, `depth` being the depth that
 /// directory has in the walk (one below the depth of `e`'s directory).
@@ -777,35 +838,76 @@ type Entered = HashSet<PathBuf>;
 ///
 /// A symbolic link is another name for a directory the walk may reach by more
 /// than one route: an acyclic graph of aliases is compact, and walking every
-/// route to it costs exponential time and retains every route's path. A link is
-/// entered only when the walk has not entered the real directory behind it, so
-/// the walk costs one traversal per real directory rather than one per route to
-/// it; entries are sorted, so the same route is the one on every machine. A
-/// route [`MAX_DEPTH`] stops before it walks anything claims no directory, so a
-/// shorter route to the same target is not refused what the long one did not
-/// walk.
-fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> bool {
-    if !e.link {
-        entered.insert(e.path.clone());
-        return true;
-    }
+/// route to it costs exponential time and retains every route's path. The walk
+/// follows one alias route to each real directory: a link is skipped once the
+/// walk has followed another link to the same target, so it costs one traversal
+/// per real directory rather than one per route to it. A matching alias path is
+/// still reported when its target's own path was walked first, since a
+/// workspace glob can match only the alias and not the real path (`packages/ui`
+/// -> `packages/_shared/ui`). Entries are sorted, so the same route is the one
+/// on every machine.
+///
+/// A route [`MAX_DEPTH`] stops before it walks anything claims no directory.
+/// When a directory was walked with little remaining depth, a shallower route
+/// walks it again: the deep walk could not reach its deeper descendants.
+fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
     if depth > MAX_DEPTH {
-        return true;
+        return Enter::Skip { truncated: true };
+    }
+    if !e.link {
+        if let Some(prev) = entered.plain.get(&e.path)
+            && !(prev.truncated && depth < prev.depth)
+        {
+            return Enter::Skip {
+                truncated: prev.truncated && depth >= prev.depth,
+            };
+        }
+        entered.plain.insert(
+            e.path.clone(),
+            Walked {
+                depth,
+                truncated: false,
+            },
+        );
+        return Enter::Walk(WalkKey::Plain(e.path.clone()));
     }
     let Some(fs) = active() else {
-        let target = std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone());
-        return entered.insert(target);
+        let real = std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone());
+        if let Some(prev) = entered.links.get(&real)
+            && !(prev.truncated && depth < prev.depth)
+        {
+            return Enter::Skip {
+                truncated: prev.truncated && depth >= prev.depth,
+            };
+        }
+        entered.links.insert(
+            real.clone(),
+            Walked {
+                depth,
+                truncated: false,
+            },
+        );
+        return Enter::Walk(WalkKey::Link(real));
     };
     let real = fs.canonicalize(&e.path);
-    if entered.contains(&real.path) {
-        // A target already walked: what the walk found does not change with the
-        // rest of this route's names, but it does with where this link leads,
-        // which is what makes it a second route to that directory.
+    if let Some(prev) = entered.links.get(&real.path)
+        && !(prev.truncated && depth < prev.depth)
+    {
+        // Where this link leads decides that this is a second route to a target
+        // already walked; the deep walk's truncation decides what was missed.
         crossed(&real.links);
-        return false;
+        return Enter::Skip {
+            truncated: prev.truncated && depth >= prev.depth,
+        };
     }
-    entered.insert(real.path);
-    true
+    entered.links.insert(
+        real.path.clone(),
+        Walked {
+            depth,
+            truncated: false,
+        },
+    );
+    Enter::Walk(WalkKey::Link(real.path))
 }
 
 /// Calls `f` for every directory under `root` (including `root`), skipping
@@ -824,25 +926,38 @@ fn walk_dirs_inner(
     linked: bool,
     entered: &mut Entered,
     f: &mut dyn FnMut(&Path),
-) {
+) -> bool {
     if depth > MAX_DEPTH {
-        return;
+        return true;
     }
     f(dir);
     if linked {
         listed_behind(dir);
     }
     let Some(entries) = entries(dir) else {
-        return;
+        return false;
     };
+    let mut truncated = false;
     for e in entries {
         if e.link {
             asked(&e.path);
         }
-        if e.dir && !skip_dir(&name_of(&e.path)) && enters(&e, depth + 1, entered) {
-            walk_dirs_inner(&e.path, depth + 1, linked || e.link, entered, f);
+        if e.dir {
+            if skip_dir(&name_of(&e.path)) {
+                continue;
+            }
+            match enters(&e, depth + 1, entered) {
+                Enter::Walk(key) => {
+                    if walk_dirs_inner(&e.path, depth + 1, linked || e.link, entered, f) {
+                        entered.mark_truncated(&key);
+                        truncated = true;
+                    }
+                }
+                Enter::Skip { truncated: short } => truncated |= short,
+            }
         }
     }
+    truncated
 }
 
 /// How the glob library of a runner treats a symbolic link to a directory on
@@ -1584,6 +1699,77 @@ mod tests {
             })
         });
         assert_eq!(css, [root.join("z/y/a.css")], "{css:?}");
+    }
+
+    /// A workspace glob can match only the alias path, not the deeper real
+    /// path: the walk follows one alias route even when the real directory was
+    /// walked first.
+    #[test]
+    fn a_walk_keeps_a_matching_workspace_alias() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "packages/_shared/ui/package.json");
+        turborepo_trace_core::os::symlink("_shared/ui", t.join("packages/ui")).unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut dirs = Vec::new();
+        with_fs(&fs, || {
+            walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()));
+        });
+        assert!(dirs.contains(&t.join("packages/ui")), "dirs = {dirs:?}");
+        assert!(
+            dirs.contains(&t.join("packages/_shared/ui")),
+            "dirs = {dirs:?}"
+        );
+        let mut files = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&t.join("packages"), &mut |p| files.push(p.to_path_buf()));
+        });
+        assert!(
+            files.contains(&t.join("packages/ui/package.json")),
+            "files = {files:?}"
+        );
+    }
+
+    /// A target first reached by a deep route is walked again by a shallower
+    /// route, which has enough remaining depth to find the deeper descendants.
+    #[test]
+    fn a_shallow_route_walks_a_target_a_deep_route_truncated() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        let target = t.join("target");
+        for i in 0..=5 {
+            let dir = if i == 0 {
+                target.clone()
+            } else {
+                target.join(format!("d{i}"))
+            };
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        touch(&t, "target/d1/d2/d3/d4/d5/leaf.ts");
+        let root = t.join("repo");
+        let mut deep = root.join("a");
+        std::fs::create_dir_all(&deep).unwrap();
+        for i in 2..=60 {
+            deep = deep.join(format!("d{i}"));
+            std::fs::create_dir_all(&deep).unwrap();
+        }
+        turborepo_trace_core::os::symlink(&target, deep.join("to-target")).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        turborepo_trace_core::os::symlink(&target, root.join("shallow")).unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut found = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&root, &mut |p| {
+                if p.file_name().is_some_and(|n| n == "leaf.ts") {
+                    found.push(p.to_path_buf());
+                }
+            });
+        });
+        assert_eq!(
+            found,
+            [root.join("shallow/d1/d2/d3/d4/d5/leaf.ts")],
+            "found = {found:?}"
+        );
     }
 
     #[test]

@@ -1,0 +1,63 @@
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests
+// do.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::Arc;
+
+use turborepo_trace_core::DirCache;
+use turborepo_trace_frameworks::fsx::with_fs;
+use turborepo_trace_tasks::sources::Workspace;
+
+fn discover(root: &std::path::Path) -> Workspace {
+    let fs = Arc::new(DirCache::new());
+    with_fs(&fs, || Workspace::discover(root))
+}
+
+fn write(root: &std::path::Path, rel: &str, contents: &str) {
+    let p = root.join(rel);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(p, contents).unwrap();
+}
+
+fn workspace_root() -> (tempfile::TempDir, std::path::PathBuf) {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    write(&root, "package.json", r#"{"workspaces":["packages/*"]}"#);
+    (t, root)
+}
+
+fn package(root: &std::path::Path, dir: &str, name: &str) {
+    write(
+        root,
+        &format!("{dir}/package.json"),
+        &format!(r#"{{"name":"{name}","version":"1.0.0"}}"#),
+    );
+}
+
+#[test]
+fn discover_keeps_a_real_workspace_when_a_link_reaches_it_first() {
+    let (_t, root) = workspace_root();
+    package(&root, "packages/app", "app");
+    package(&root, "packages/shared", "shared");
+    // `app` sorts before `shared`, so a depth-first walk enters this alias
+    // before it reaches `packages/shared` by its real path.
+    turborepo_trace_core::os::symlink(
+        root.join("packages/shared"),
+        root.join("packages/app/shared"),
+    )
+    .unwrap();
+
+    let ws = discover(&root);
+    assert!(ws.package("shared").is_some(), "{:?}", ws.packages);
+}
+
+#[test]
+fn discover_keeps_a_workspace_whose_matching_path_is_an_alias() {
+    let (_t, root) = workspace_root();
+    package(&root, "packages/_shared/ui", "ui");
+    turborepo_trace_core::os::symlink("_shared/ui", root.join("packages/ui")).unwrap();
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(found.contains(&"packages/ui"), "{found:?}");
+}
