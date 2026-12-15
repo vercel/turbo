@@ -536,7 +536,10 @@ impl Lexer {
     }
 
     fn word(&mut self, env: &Env, start: usize) -> Tok {
-        let mut w = Word::default();
+        let mut w = Word {
+            explicit: true,
+            ..Default::default()
+        };
         let mut bare = true;
         let mut assign: Option<String> = None;
         // The assignment does not give the variable a value this parser knows: an
@@ -632,6 +635,7 @@ impl Lexer {
             value.dynamic = true;
             let mut whole = Word::lit(format!("{name}={}", value.text));
             whole.dynamic = true;
+            whole.explicit = false;
             return Tok::Word {
                 word: whole,
                 assign: Some((name, value)),
@@ -723,10 +727,14 @@ impl Lexer {
                 }
                 '~' if self.i == first => {
                     match env.get("HOME") {
-                        Some(h) => w.text.push_str(h),
+                        Some(h) => {
+                            w.text.push_str(h);
+                            w.explicit = false;
+                        }
                         None => {
                             w.dynamic = true;
                             w.text.push('~');
+                            w.explicit = false;
                         }
                     }
                     self.i += 1;
@@ -749,6 +757,7 @@ impl Lexer {
             Some(name) => {
                 let mut whole = Word::lit(format!("{name}={}", w.text));
                 whole.dynamic = w.dynamic;
+                whole.explicit = w.explicit;
                 Tok::Word {
                     word: whole,
                     assign: Some((name, w)),
@@ -783,6 +792,7 @@ impl Lexer {
         w.text
             .push_str(&self.s[a..self.i].iter().collect::<String>());
         w.dynamic = true;
+        w.explicit = false;
     }
 
     /// At a `$`: expands a known variable or keeps the source and marks the
@@ -805,6 +815,7 @@ impl Lexer {
                         .collect();
                     if let Some(dir) = self.directory_of(&inner, env) {
                         w.text.push_str(&dir);
+                        w.explicit = false;
                         return;
                     }
                 }
@@ -816,6 +827,7 @@ impl Lexer {
                 w.text
                     .push_str(&self.s[a..self.i].iter().collect::<String>());
                 w.dynamic = true;
+                w.explicit = false;
             }
             Some('\'') if !quoted => self.ansi_c(w),
             Some('{') => {
@@ -835,12 +847,16 @@ impl Lexer {
                 let rest = &inner[name_end..];
                 let val = env.get(name).cloned();
                 match (val, rest) {
-                    (Some(v), "") => w.text.push_str(&v),
+                    (Some(v), "") => {
+                        w.text.push_str(&v);
+                        w.explicit = false;
+                    }
                     (Some(v), r) if r.starts_with(":-") || r.starts_with('-') => {
                         if v.is_empty() && r.starts_with(":-") {
                             w.text.push_str(r.trim_start_matches(":-"));
                         } else {
                             w.text.push_str(&v);
+                            w.explicit = false;
                         }
                     }
                     _ => {
@@ -848,6 +864,7 @@ impl Lexer {
                         w.text
                             .push_str(&self.s[a..self.i].iter().collect::<String>());
                         w.dynamic = true;
+                        w.explicit = false;
                     }
                 }
             }
@@ -861,12 +878,16 @@ impl Lexer {
                 }
                 let name: String = self.s[b..self.i].iter().collect();
                 match env.get(&name) {
-                    Some(v) => w.text.push_str(v),
+                    Some(v) => {
+                        w.text.push_str(v);
+                        w.explicit = false;
+                    }
                     None => {
                         self.issue(format!("unknown variable `${name}`"));
                         w.text.push('$');
                         w.text.push_str(&name);
                         w.dynamic = true;
+                        w.explicit = false;
                     }
                 }
             }
@@ -878,6 +899,7 @@ impl Lexer {
                 w.text.push('$');
                 w.text.push(c);
                 w.dynamic = true;
+                w.explicit = false;
             }
             _ => w.text.push('$'),
         }
