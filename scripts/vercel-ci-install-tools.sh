@@ -23,12 +23,6 @@ turbo="$runtime/node_modules/.bin/turbo"
 # the Ubuntu task image does not. pnpm exec adds this directory to PATH.
 install -Dm755 "$(command -v unzip)" lockfile-tests/node_modules/.bin/unzip
 
-# Vercel CI snapshots files, not shell exports, for each task. Let Cargo
-# resolve the prebuilt library relative to the task's checkout.
+# Give the Vercel tasks in vercel.json a stable path into the checksum cache.
 ghostty_dir="$("$turbo" exec -- node scripts/setup-ghostty.mjs)"
-awk -v dir="${ghostty_dir#"$PWD"/}" '
-  /^GHOSTTY_DIR = / { next }
-  { print }
-  /^\[env\]$/ { printf "GHOSTTY_DIR = { value = \"%s\", relative = true }\n", dir }
-' .cargo/config.toml > .cargo/config.toml.tmp
-mv .cargo/config.toml.tmp .cargo/config.toml
+ln -sfn "${ghostty_dir##*/}" target/ghostty/ci

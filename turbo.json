@@ -59,6 +59,7 @@
       "dependsOn": [],
       "inputs": [
         "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
         "$TURBO_ROOT$/version.txt",
         "$TURBO_ROOT$/.config/insta.yaml",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
@@ -73,6 +74,7 @@
       "dependsOn": [],
       "inputs": [
         "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
         "$TURBO_ROOT$/version.txt",
         "$TURBO_ROOT$/.config/insta.yaml",
         "$TURBO_ROOT$/turborepo-tests/integration/**"
@@ -88,6 +90,7 @@
     "turborepo-crates#lint": {
       "inputs": [
         "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
         "$TURBO_ROOT$/clippy.toml",
         "$TURBO_ROOT$/Cargo.lock"
       ],
@@ -209,6 +212,7 @@
     "turbo#build": {
       "inputs": [
         "$TURBO_DEFAULT$",
+        "$TURBO_ROOT$/scripts/setup-ghostty.mjs",
         "$TURBO_ROOT$/version.txt",
         "$TURBO_ROOT$/packages/turbo-types/src/json/frameworks.json"
       ],

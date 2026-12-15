@@ -344,7 +344,7 @@ mod selection_tests {
             .selected_text()
             .expect("selected text")
             .expect("selection");
-        assert!(text.starts_with("anchor"));
+        assert_eq!(text, "anchor\nnext\nnew");
     }
 
     #[test]
