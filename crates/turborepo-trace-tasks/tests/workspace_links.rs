@@ -85,3 +85,30 @@ fn discover_keeps_a_package_only_a_skipped_alias_names() {
     let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
     assert!(ws.package("nested").is_some(), "{found:?}");
 }
+
+#[test]
+fn discover_keeps_a_package_a_skipped_alias_reaches_through_a_link() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    write(
+        &root,
+        "package.json",
+        r#"{"workspaces":["packages/**","!packages/_shared/**"]}"#,
+    );
+    package(&root, "actual/nested", "inner");
+    std::fs::create_dir_all(root.join("packages/_shared/ui")).unwrap();
+    // The excluded alias sorts first and is entered at the same depth as the
+    // matching one, so the replay of `packages/y/ui` is what names `nested`.
+    turborepo_trace_core::os::symlink("ui", root.join("packages/_shared/alt")).unwrap();
+    std::fs::create_dir_all(root.join("packages/y")).unwrap();
+    turborepo_trace_core::os::symlink("../_shared/ui", root.join("packages/y/ui")).unwrap();
+    turborepo_trace_core::os::symlink(
+        root.join("actual/nested"),
+        root.join("packages/_shared/ui/nested"),
+    )
+    .unwrap();
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(ws.package("inner").is_some(), "{found:?}");
+}
