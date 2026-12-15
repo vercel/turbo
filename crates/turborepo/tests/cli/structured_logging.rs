@@ -1,8 +1,6 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
-use common::{run_turbo, setup};
+use crate::common::{run_turbo, setup};
 
 /// Verify `--log-file` produces a valid JSON array file
 /// containing task output entries.

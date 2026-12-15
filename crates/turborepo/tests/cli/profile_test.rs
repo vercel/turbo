@@ -1,10 +1,8 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod common;
-
 use std::fs;
 
-use common::{run_turbo, setup};
+use crate::common::{run_turbo, setup};
 
 fn setup_and_run(args: &[&str]) -> (tempfile::TempDir, std::process::Output) {
     let tempdir = tempfile::tempdir().unwrap();

@@ -245,7 +245,7 @@ devturbo run build --ui=tui --skip-infer 2> ~/tmp/logs.txt
 On Linux, the black-box Terminal UI tests run as part of the standard Rust suite. Run them directly with:
 
 ```bash
-cargo test --package turbo --test tui_test
+cargo test --package turbo --test cli -- tui_test
 ```
 
 Known TUI regressions are marked ignored. Reproduce them with `-- --ignored`.
