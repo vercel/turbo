@@ -16,4 +16,15 @@ runtime="$(dirname "$(pwd)")/.vercel-ci-runtime"
 # fixtures and are not preinstalled in the Vercel CI image.
 npm install --prefix "$runtime" --no-audit --no-fund turbo@canary bun yarn corepack
 
-"$runtime/node_modules/.bin/turbo" setup --frozen
+turbo="$runtime/node_modules/.bin/turbo"
+"$turbo" setup --frozen
+
+# Vercel CI snapshots files, not shell exports, for each task. Let Cargo
+# resolve the prebuilt library relative to the task's checkout.
+ghostty_dir="$("$turbo" exec -- node scripts/setup-ghostty.mjs)"
+awk -v dir="${ghostty_dir#"$PWD"/}" '
+  /^GHOSTTY_DIR = / { next }
+  { print }
+  /^\[env\]$/ { printf "GHOSTTY_DIR = { value = \"%s\", relative = true }\n", dir }
+' .cargo/config.toml > .cargo/config.toml.tmp
+mv .cargo/config.toml.tmp .cargo/config.toml
