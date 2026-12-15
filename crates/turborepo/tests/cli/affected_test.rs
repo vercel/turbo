@@ -1102,6 +1102,40 @@ fn test_task_level_affected_tracked_outputs_match_hashes() {
 }
 
 #[test]
+fn test_task_level_affected_root_package_json_without_lockfile() {
+    let tempdir = tempfile::tempdir().unwrap();
+    let dir = tempdir.path();
+    setup::setup_integration_test(dir, "affected_tasks_inputs", "npm@10.5.0", false).unwrap();
+    fs::write(dir.join("turbo.json"), TURBO_JSON_WITH_TASK_INPUTS_FLAG).unwrap();
+    // Without a lockfile, external resolution is unavailable and the global
+    // hash falls back to the root manifest.
+    fs::remove_file(dir.join("package-lock.json")).unwrap();
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-m", "drop the lockfile", "--quiet"]);
+    git(dir, &["checkout", "-b", "my-branch"]);
+
+    let before = typecheck_hash(dir).expect("eager hash before edit");
+
+    // A dependency only the root manifest names, with no lockfile to record it.
+    let root_pkg = dir.join("package.json");
+    let mut pkg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&root_pkg).unwrap()).unwrap();
+    pkg["devDependencies"] = serde_json::json!({ "left-pad": "1.3.0" });
+    fs::write(&root_pkg, serde_json::to_string_pretty(&pkg).unwrap()).unwrap();
+
+    let after = typecheck_hash(dir).expect("eager hash after edit");
+    assert_ne!(
+        before, after,
+        "the root manifest is a global hash input without a lockfile"
+    );
+    assert_eq!(
+        typecheck_affected(dir),
+        (true, true),
+        "(run, query) affectedness for a root manifest change without a lockfile"
+    );
+}
+
+#[test]
 fn test_task_level_affected_root_package_json_not_global() {
     let tempdir = tempfile::tempdir().unwrap();
     setup_task_level_affected(tempdir.path());
