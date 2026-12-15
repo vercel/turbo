@@ -13,7 +13,7 @@ use super::{
     value::{ArrV, Builtin, FnRef, ImportRef, MAX_ITEMS, ObjV, Trust, V, join},
 };
 use crate::extract::{
-    evaluator::{self, Anchor, Func, JsVal, Obj, Scope},
+    evaluator::{self, Anchor, Func, JsVal, MAX_STR, Obj, Scope},
     origin::{self, Tag},
 };
 
@@ -2718,11 +2718,20 @@ impl<'a, 's> Engine<'a, 's> {
                         V::Js(JsVal::Str(Value::Str(from))),
                         V::Js(JsVal::Str(Value::Str(to))),
                         // `$&`, `$1`, `$$` in the replacement are patterns.
-                    ) if !from.is_empty() && !to.contains('$') => V::str(if name == "replace" {
-                        s.replacen(&from, &to, 1)
-                    } else {
-                        s.replace(&from, &to)
-                    }),
+                    ) if !from.is_empty() && !to.contains('$') => {
+                        if replacement_fits(&s, &from, &to, name == "replaceAll") {
+                            V::str(if name == "replace" {
+                                s.replacen(&from, &to, 1)
+                            } else {
+                                s.replace(&from, &to)
+                            })
+                        } else {
+                            // A chain of replacements grows the string at every step
+                            // (`'a'.replaceAll('a', 'aa')` doubles it), and a step is one
+                            // eval: the result is unknown once it passes [`MAX_STR`].
+                            self.derived(&j, span)
+                        }
+                    }
                     _ => self.derived(&j, span),
                 }
             }
@@ -3203,6 +3212,27 @@ fn always_truthy(v: &V<'_>) -> bool {
         V::Object(_) | V::Array(_) | V::Func(_) => true,
         _ => false,
     })
+}
+
+/// Whether the string `s` stays within [`MAX_STR`] once `replace` (`all`:
+/// `replaceAll`) rewrites its `from` occurrences by `to`. Decided before
+/// anything is allocated, so that an expansion that would not fit never
+/// happens.
+fn replacement_fits(s: &str, from: &str, to: &str, all: bool) -> bool {
+    let hits = match all {
+        true => s.matches(from).count(),
+        false => usize::from(s.contains(from)),
+    };
+    let Some(gone) = hits.checked_mul(from.len()) else {
+        return false;
+    };
+    let Some(added) = hits.checked_mul(to.len()) else {
+        return false;
+    };
+    s.len()
+        .checked_sub(gone)
+        .and_then(|n| n.checked_add(added))
+        .is_some_and(|n| n <= MAX_STR)
 }
 
 /// What `String.prototype.trim` removes: ECMAScript white space and line
