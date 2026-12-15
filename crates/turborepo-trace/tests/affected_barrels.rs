@@ -513,3 +513,65 @@ fn files_imported_besides_the_barrel_select() {
     write(r, "src/b.ts", "export const b = 3;\n");
     assert_eq!(affected(r), ["test/b.test.ts", "test/c.test.ts"]);
 }
+
+#[test]
+fn repeated_star_reexports_are_validated_once() {
+    // Four barrel layers, each repeating the same star re-export 100 times. An
+    // absent name asks the link check to walk all four layers: without
+    // memoization that is 100^4 leaf validations, while repeated declarations
+    // are deduplicated and answers cached per module, name and depth. The query
+    // must finish and keep the modified file selected (`absent` may be missing
+    // when modules are linked).
+    let stars = |next: &str| format!("export * from './{next}';\n").repeat(100);
+    let l1 = stars("layer2");
+    let l2 = stars("layer3");
+    let l3 = stars("layer4");
+    let l4 = stars("leaf");
+    let d = repo(&[
+        (
+            "src/b.ts",
+            "import { real } from './layer1';\nexport function b(): number {\n  return real;\n}\n",
+        ),
+        ("src/layer1.ts", &l1),
+        ("src/layer2.ts", &l2),
+        ("src/layer3.ts", &l3),
+        ("src/layer4.ts", &l4),
+        ("src/leaf.ts", "export const real = 1;\n"),
+    ]);
+    let r = d.path();
+    write(
+        r,
+        "src/b.ts",
+        "import { real, absent } from './layer1';\nexport function b(): number {\n  return \
+         real;\n}\n",
+    );
+    let mut child = Command::new(support::harness())
+        .args(["affected", "--tests", "jest", "--since", "HEAD"])
+        .current_dir(r)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if start.elapsed() > std::time::Duration::from_secs(30) {
+            let _ = child.kill();
+            panic!("repeated star re-exports stalled the affected query");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        status.success(),
+        "harness failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let out = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        ["test/a.test.ts", "test/b.test.ts"]
+    );
+}
