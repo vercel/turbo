@@ -4,8 +4,9 @@ use itertools::Itertools;
 use miette::Diagnostic;
 use thiserror::Error;
 use turborepo_daemon::DaemonError;
+use turborepo_engine::task_participates;
 use turborepo_json_rewrite::RewriteError;
-use turborepo_repository::package_graph::{self, ROOT_PKG_NAME};
+use turborepo_repository::package_graph::{self, PackageName, ROOT_PKG_NAME};
 use turborepo_run::{self as run, builder::RunBuilder};
 use turborepo_signals::{SignalHandler, listeners::get_signal};
 use turborepo_telemetry::events::command::CommandEventBuilder;
@@ -102,16 +103,19 @@ const MAX_CHARS_PER_TASK_LINE: usize = 100;
 
 pub struct DiscoveredTasks {
     pub tasks: BTreeMap<String, Vec<String>>,
+    pub potential_tasks: BTreeMap<String, Vec<String>>,
     pub root_tasks: BTreeSet<String>,
     pub single_package: bool,
 }
 
-pub async fn discover_tasks(
+pub async fn discover_picker_tasks(
     base: &CommandBase,
     telemetry: CommandEventBuilder,
     handler: &SignalHandler,
 ) -> Result<DiscoveredTasks, Error> {
-    let run_builder = RunBuilder::new(base.discovery_builder_input()?, None)?;
+    let run_builder = RunBuilder::new(base.discovery_builder_input()?, None)?
+        .add_all_tasks()
+        .do_not_validate_engine();
     let (run, _analytics) = run_builder.build(handler, telemetry).await?;
     let root_tasks = run
         .root_turbo_json()
@@ -120,8 +124,27 @@ pub async fn discover_tasks(
         .filter(|name| name.package() == Some(ROOT_PKG_NAME))
         .map(|name| name.task().to_owned())
         .collect();
+    let mut executable: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for task_id in run.engine().task_ids() {
+        let package = PackageName::from(task_id.package());
+        if !run.filtered_pkgs().contains(&package) {
+            continue;
+        }
+        if !task_participates(run.engine(), run.pkg_dep_graph(), task_id) {
+            continue;
+        }
+        executable
+            .entry(task_id.task().to_owned())
+            .or_default()
+            .insert(task_id.package().to_owned());
+    }
+    let tasks = executable
+        .into_iter()
+        .map(|(task, packages)| (task, packages.into_iter().collect()))
+        .collect();
     Ok(DiscoveredTasks {
-        tasks: run.get_potential_tasks()?,
+        tasks,
+        potential_tasks: run.get_potential_tasks()?,
         root_tasks,
         single_package: run.opts().run_opts.single_package,
     })
@@ -133,9 +156,11 @@ pub async fn potential_tasks(
 ) -> Result<BTreeMap<String, Vec<String>>, Error> {
     let signal = get_signal()?;
     let handler = SignalHandler::new(signal);
-    let result = discover_tasks(base, telemetry, &handler).await;
+    let run_builder = RunBuilder::new(base.discovery_builder_input()?, None)?;
+    let result = run_builder.build(&handler, telemetry).await;
     handler.close().await;
-    Ok(result?.tasks)
+    let (run, _analytics) = result?;
+    Ok(run.get_potential_tasks()?)
 }
 
 pub fn print_potential_tasks(

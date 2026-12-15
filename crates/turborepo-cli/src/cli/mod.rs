@@ -793,9 +793,15 @@ async fn run_main(
             event.track_ui_mode(base.opts.run_opts.ui_mode);
 
             if execution_args.tasks.is_empty() {
+                if !picker::interactive() {
+                    let tasks = error::potential_tasks(&base, event.clone()).await?;
+                    print_potential_tasks(tasks, color_config);
+                    finalize_chrome_profile(logger, version);
+                    return Ok(1);
+                }
                 let signal = get_signal()?;
                 let handler = SignalHandler::new(signal);
-                let discovered = error::discover_tasks(&base, event.clone(), &handler).await;
+                let discovered = error::discover_picker_tasks(&base, event.clone(), &handler).await;
                 let discovered = match discovered {
                     Ok(discovered) => discovered,
                     Err(err) => {
@@ -808,9 +814,9 @@ async fn run_main(
                     finalize_chrome_profile(logger, version);
                     return Ok(0);
                 }
-                if discovered.tasks.is_empty() || !picker::interactive() {
+                if discovered.tasks.is_empty() {
                     handler.close().await;
-                    print_potential_tasks(discovered.tasks, color_config);
+                    print_potential_tasks(discovered.potential_tasks, color_config);
                     finalize_chrome_profile(logger, version);
                     return Ok(1);
                 }

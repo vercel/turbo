@@ -388,9 +388,12 @@ mod picker_pty_tests {
             reader_thread,
         } = spawn_picker_in_pty(tempdir.path(), &["run", "--single-package", "--dry=json"]);
         // Cargo workspaces veto `--single-package`, so the picker should show
-        // the multi-package Packages tab and preserve package-qualified targets.
+        // the multi-package Packages tab and let the user select an individual
+        // crate.
         wait_for_output(&output, "Packages", Duration::from_secs(15));
-        wait_for_output(&output, "turbo run js-pkg#build", Duration::from_secs(5));
+        writer.write_all(b"lib-a#build").unwrap();
+        writer.flush().unwrap();
+        wait_for_output(&output, "turbo run lib-a#build", Duration::from_secs(5));
         writer.write_all(b"\r").unwrap();
         writer.flush().unwrap();
 
@@ -399,6 +402,40 @@ mod picker_pty_tests {
         let _ = reader_thread.join();
         let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
         assert!(status.success(), "dry-run failed ({status:?}):\n{text}");
-        assert_eq!(extract_dry_run_task_ids(&text), vec!["js-pkg#build"]);
+        assert_eq!(extract_dry_run_task_ids(&text), vec!["lib-a#build"]);
+    }
+
+    #[test]
+    fn test_picker_excludes_unconfigured_scripts() {
+        let tempdir = tempfile::tempdir().unwrap();
+        setup::setup_integration_test(tempdir.path(), "basic_monorepo", "npm@10.5.0", false)
+            .unwrap();
+
+        // In `basic_monorepo`, `another/package.json` defines `dev`, which is
+        // not configured in `turbo.json`. The picker must exclude it so users
+        // cannot pick a task that fails with MissingTaskDefinition.
+        let PickerPty {
+            mut child,
+            mut writer,
+            output,
+            reader_thread,
+        } = spawn_picker_in_pty(tempdir.path(), &["run", "--dry=json"]);
+        wait_for_output(&output, "Search tasks or packages", Duration::from_secs(15));
+        writer.write_all(b"dev").unwrap();
+        writer.flush().unwrap();
+        wait_for_output(&output, "No matches. Tab to clear.", Duration::from_secs(5));
+
+        writer.write_all(b"\tmy-app#build").unwrap();
+        writer.flush().unwrap();
+        wait_for_output(&output, "turbo run my-app#build", Duration::from_secs(5));
+        writer.write_all(b"\r").unwrap();
+        writer.flush().unwrap();
+
+        let status = wait_for_exit(&mut child, &output, Duration::from_secs(15));
+        drop(writer);
+        let _ = reader_thread.join();
+        let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
+        assert!(status.success(), "dry-run failed ({status:?}):\n{text}");
+        assert_eq!(extract_dry_run_task_ids(&text), vec!["my-app#build"]);
     }
 }

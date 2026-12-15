@@ -455,6 +455,9 @@ const GLOBAL_OPTIONAL_VALUE_FLAGS = new Set([
 
 // Run and execution flags. Keep in step with RunArgs and ExecutionArgs in
 // crates/turborepo-cli/src/cli/args.rs.
+// `--single-package` is intentionally omitted: native parsing strips it before
+// identifying subcommands (see `Args::remove_single_package`), so
+// `turbo --single-package run` selects the `run` command rather than a task.
 const RUN_BOOL_FLAGS = new Set([
   "--affected",
   "--continue",
@@ -464,7 +467,6 @@ const RUN_BOOL_FLAGS = new Set([
   "--no-daemon",
   "--only",
   "--parallel",
-  "--single-package",
 ]);
 
 const RUN_VALUE_FLAGS = new Set([
