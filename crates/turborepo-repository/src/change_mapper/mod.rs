@@ -119,6 +119,37 @@ pub fn merge_changed_packages<T: Hash + Eq>(
     }
 }
 
+/// Merges lockfile-derived changes into the packages changed by files.
+///
+/// Each package carries a single reason, but a package can be invalidated for
+/// two independent reasons at once: a file inside it changed, and its resolved
+/// dependency closure changed. Task-level affectedness seeds a package's tasks
+/// from its lockfile reason, so a file change must not swallow it.
+pub fn merge_lockfile_changes(
+    changed_packages: &mut HashMap<WorkspacePackage, PackageInclusionReason>,
+    lockfile_changes: impl IntoIterator<Item = ExternalDependencyChange>,
+) {
+    for change in lockfile_changes {
+        let already_lockfile_change = changed_packages.get(&change.package).is_some_and(|reason| {
+            matches!(
+                reason,
+                PackageInclusionReason::LockfileChanged { .. }
+                    | PackageInclusionReason::ConservativeRootLockfileChanged
+            )
+        });
+        if already_lockfile_change {
+            continue;
+        }
+        changed_packages.insert(
+            change.package,
+            PackageInclusionReason::LockfileChanged {
+                added: change.added,
+                removed: change.removed,
+            },
+        );
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PackageChanges {
     All(AllPackageChangeReason),
@@ -257,20 +288,7 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
             "found {} packages changed by lockfile",
             lockfile_changes.len()
         );
-        merge_changed_packages(
-            &mut changed_pkgs,
-            lockfile_changes.into_iter().map(|change| {
-                let ExternalDependencyChange {
-                    package,
-                    added,
-                    removed,
-                } = change;
-                (
-                    package,
-                    PackageInclusionReason::LockfileChanged { added, removed },
-                )
-            }),
-        );
+        merge_lockfile_changes(&mut changed_pkgs, lockfile_changes);
 
         if let Err(error) = self.add_relationship_affected_packages(&mut changed_pkgs) {
             tracing::error!(%error, "relationship affectedness projection failed");
