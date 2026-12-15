@@ -478,7 +478,6 @@ impl RouteTable {
                 DirKind::Private => {}
                 DirKind::Slot => {
                     let ci = self.dirs.len();
-                    self.dirs[idx].slots.push(ci);
                     self.walk_app(
                         root,
                         &child,
@@ -488,6 +487,11 @@ impl RouteTable {
                         intercept.clone(),
                         depth + 1,
                     );
+                    // A slot past the depth limit is not walked, so it has no
+                    // index for the closure to look up.
+                    if self.dirs.get(ci).is_some() {
+                        self.dirs[idx].slots.push(ci);
+                    }
                 }
                 DirKind::Group => self.walk_app(
                     root,
@@ -845,4 +849,66 @@ pub(crate) fn rank_against(segs: &[Seg], parts: &[Option<&str>]) -> Option<Vec<u
         rank.push(s.rank());
     }
     (i == parts.len()).then_some(rank)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    const PAGE: &str = "export default function Page() {}\n";
+
+    /// `app/d1/.../d<depth>`, the deepest directory at walk depth `depth`.
+    fn nested(app: &Path, depth: usize) -> PathBuf {
+        (1..=depth).fold(app.to_path_buf(), |p, i| p.join(format!("d{i}")))
+    }
+
+    /// Scans an app whose only page sits `depth` directories below `app/`.
+    fn scan_page_at(root: &Path, depth: usize) -> (RouteTable, String) {
+        write(&nested(&root.join("app"), depth).join("page.tsx"), PAGE);
+        let t = RouteTable::scan(root, &[]);
+        let id = t
+            .routes
+            .iter()
+            .find(|r| r.kind == RouteKind::Page)
+            .expect("the page is a route")
+            .id
+            .clone();
+        (t, id)
+    }
+
+    #[test]
+    fn slot_inside_the_walk_limit_renders_in_the_closure() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &nested(&tmp.path().join("app"), 63).join("@modal/default.tsx"),
+            PAGE,
+        );
+        let (t, id) = scan_page_at(tmp.path(), 63);
+        let closure = t.segment_closure(t.route(&id).unwrap());
+        assert!(
+            closure
+                .files
+                .iter()
+                .any(|f| f.ends_with("@modal/default.tsx")),
+            "{closure:?}"
+        );
+    }
+
+    #[test]
+    fn slot_beyond_the_walk_limit_is_not_indexed() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &nested(&tmp.path().join("app"), 64).join("@modal/default.tsx"),
+            PAGE,
+        );
+        let (t, id) = scan_page_at(tmp.path(), 64);
+        let closure = t.segment_closure(t.route(&id).unwrap());
+        assert_eq!(closure.files.len(), 1, "{closure:?}");
+        assert!(closure.soft.is_empty(), "{closure:?}");
+    }
 }
