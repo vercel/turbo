@@ -260,10 +260,10 @@ fn resolve_selector_to_tasks(
 
     let base_tasks = resolve_base_tasks(engine, selector, pkg_dep_graph, scm, repo_root, context)?;
 
-    // Entrypoints describe the tasks the run requested. They restrict which
-    // matched tasks are selected as themselves, never the seeds of `...`
-    // traversal: a changed task the run did not request still leads to the
-    // requested tasks that depend on it.
+    // Requested entrypoints restrict which matched tasks are selected as
+    // themselves. Dependent expansion is the exception: it starts from every
+    // matched task, because a changed task the run did not request is what
+    // reaches the requested tasks that depend on it.
     let selected_base: HashSet<TaskId<'static>> = match entrypoints {
         Some(entrypoints) => base_tasks
             .iter()
@@ -276,7 +276,7 @@ fn resolve_selector_to_tasks(
     let mut result = HashSet::new();
 
     if selector.include_dependencies {
-        let deps = engine.collect_task_dependencies(&base_tasks);
+        let deps = engine.collect_task_dependencies(&selected_base);
         result.extend(deps);
     }
 
@@ -288,8 +288,14 @@ fn resolve_selector_to_tasks(
     if selector.include_dependencies || selector.include_dependents {
         if selector.exclude_self {
             // Remove the originally matched tasks, keeping only the
-            // traversed deps/dependents.
-            for t in &base_tasks {
+            // traversed deps/dependents. Dependent expansion started from
+            // every matched task, so all of them count as self here.
+            let matched = if selector.include_dependents {
+                &base_tasks
+            } else {
+                &selected_base
+            };
+            for t in matched {
                 result.remove(t);
             }
         } else {
@@ -2247,6 +2253,49 @@ version = "0.1.0""#
         assert!(
             selected.contains(&app_test),
             "the requested test task is selected through its changed dependency: {selected:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn git_range_dependencies_do_not_select_unrequested_tasks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph(root, &["app", "lib"]).await;
+        let app_build = TaskId::new("app", "build");
+        let app_test = TaskId::new("app", "test");
+        let lib_build = TaskId::new("lib", "build");
+        let engine = make_engine(
+            &[
+                (app_build.clone(), def_with_inputs(&["src/**"], false)),
+                (app_test.clone(), def_with_inputs(&["tests/**"], false)),
+                (lib_build.clone(), def_with_inputs(&["src/**"], false)),
+            ],
+            &[
+                (app_test.clone(), app_build.clone()),
+                (app_build.clone(), lib_build),
+            ],
+        );
+        // A source-only change touches `build`'s inputs and nothing of `test`'s.
+        let changed_files = fixed_changed_files(&["packages/app/src/index.ts"]);
+        let selector: TargetSelector = "[main]...".parse().unwrap();
+        let entrypoints = HashSet::from([app_test]);
+        let empty = HashSet::new();
+
+        let result = filter_cargo_task_graph(
+            engine,
+            &[selector],
+            &pkg_graph,
+            &changed_files,
+            root,
+            &empty,
+            Some(&entrypoints),
+            &empty,
+        );
+        let selected: HashSet<_> = result.task_ids().cloned().collect();
+
+        assert!(
+            selected.is_empty(),
+            "dependency expansion keeps its requested scope: {selected:?}"
         );
     }
 
