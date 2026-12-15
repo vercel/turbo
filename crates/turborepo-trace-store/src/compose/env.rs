@@ -182,6 +182,10 @@ const MAX_DEPTH: u32 = 8;
 /// covers (calls of helpers nested in helpers) gives up here, with the use's
 /// record kept, instead of spending more CPU on one file read.
 const MAX_STEPS: usize = 500_000;
+/// Maximum expressions the recovery pass of one use visits. Recovery follows
+/// helper summaries without evaluating them; repeated invocations are
+/// memoized, and this bounds the rest.
+const MAX_RECOVERY_STEPS: usize = 500_000;
 /// Stands for unknown text in an assembled path.
 const WILD: char = '\u{0}';
 
@@ -389,6 +393,30 @@ struct NameFrame<'a> {
     call: &'a EnvCall,
     calls: &'a [EnvCall],
     node: u32,
+}
+
+/// What the recovery pass of one use has collected: the variable names it has
+/// seen (each once), the helper invocations it has already expanded, and its
+/// step budget.
+#[derive(Default)]
+struct Recovery {
+    names: Vec<String>,
+    seen: HashSet<String>,
+    helpers: HashSet<u64>,
+    steps: usize,
+}
+
+impl Recovery {
+    fn push(&mut self, name: String) {
+        if self.seen.insert(name.clone()) {
+            self.names.push(name);
+        }
+    }
+
+    fn step(&mut self) -> bool {
+        self.steps += 1;
+        self.steps <= MAX_RECOVERY_STEPS
+    }
 }
 
 /// What a variable means by convention when the repository does not assign it.
@@ -773,7 +801,7 @@ impl<'g> Eval<'g> {
         let mut queue: Vec<String> = roots.to_vec();
         let mut seen: HashSet<String> = queue.iter().cloned().collect();
         let mut found: Vec<u32> = Vec::new();
-        let mut named: Vec<String> = Vec::new();
+        let mut recovery = Recovery::default();
         while let Some(name) = queue.pop() {
             // Command lines of tasks: `X=value cmd`.
             for t in self.tasks.get(&name).map_or(&[][..], Vec::as_slice) {
@@ -790,12 +818,13 @@ impl<'g> Eval<'g> {
                 if !found.contains(&s.node) {
                     found.push(s.node);
                 }
+                let mut bindings = Vec::new();
                 self.named_vars(
                     &s.value.alts,
                     &s.value.calls,
                     s.node,
-                    &mut Vec::new(),
-                    &mut named,
+                    &mut bindings,
+                    &mut recovery,
                     0,
                 );
                 // A cross-file evaluator answers for the expressions the file's own
@@ -808,9 +837,10 @@ impl<'g> Eval<'g> {
                             found.push(f.0);
                         }
                     }
-                    self.named_vars(&answer.alts, &[], s.node, &mut Vec::new(), &mut named, 0);
+                    let mut bindings = Vec::new();
+                    self.named_vars(&answer.alts, &[], s.node, &mut bindings, &mut recovery, 0);
                 }
-                for n in named.drain(..) {
+                for n in recovery.names.drain(..) {
                     if seen.insert(n.clone()) {
                         queue.push(n);
                     }
@@ -830,10 +860,10 @@ impl<'g> Eval<'g> {
         calls: &'a [EnvCall],
         node: u32,
         bindings: &mut Vec<NameFrame<'a>>,
-        out: &mut Vec<String>,
+        out: &mut Recovery,
         depth: u32,
     ) {
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || !out.step() {
             return;
         }
         for a in alts {
@@ -858,25 +888,59 @@ impl<'g> Eval<'g> {
         }
     }
 
-    /// The variable names the value of argument `i` supplies, in a helper
+    /// The variable names the value of argument `i` assembles, in a helper
     /// summary whose invocation is the top binding frame.
     fn arg_name_vars<'a>(
         &'a self,
         i: u32,
         bindings: &mut Vec<NameFrame<'a>>,
-        out: &mut Vec<String>,
+        out: &mut Recovery,
         depth: u32,
     ) {
         let Some(frame) = bindings.pop() else {
             return;
         };
         if let Some(arg) = frame.call.args.get(i as usize) {
-            self.name_exprs(&arg.value, frame.calls, frame.node, bindings, out, depth);
+            let names = self.name_values(&arg.value, frame.calls, frame.node, bindings, out, depth);
+            for name in names {
+                out.push(name);
+            }
             if let Some(returns) = &arg.returns {
-                self.name_exprs(returns, frame.calls, frame.node, bindings, out, depth);
+                let names =
+                    self.name_values(returns, frame.calls, frame.node, bindings, out, depth);
+                for name in names {
+                    out.push(name);
+                }
             }
         }
         bindings.push(frame);
+    }
+
+    /// The literal variable names argument `i` can assemble, in a helper
+    /// summary whose invocation is the top binding frame.
+    fn arg_name_values<'a>(
+        &'a self,
+        i: u32,
+        returns: bool,
+        bindings: &mut Vec<NameFrame<'a>>,
+        out: &mut Recovery,
+        depth: u32,
+    ) -> Vec<String> {
+        let Some(frame) = bindings.pop() else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        if let Some(arg) = frame.call.args.get(i as usize) {
+            if returns {
+                if let Some(r) = &arg.returns {
+                    names = self.name_values(r, frame.calls, frame.node, bindings, out, depth);
+                }
+            } else {
+                names = self.name_values(&arg.value, frame.calls, frame.node, bindings, out, depth);
+            }
+        }
+        bindings.push(frame);
+        names
     }
 
     /// The variables the value of argument `i` reads, in a helper summary
@@ -885,7 +949,7 @@ impl<'g> Eval<'g> {
         &'a self,
         i: u32,
         bindings: &mut Vec<NameFrame<'a>>,
-        out: &mut Vec<String>,
+        out: &mut Recovery,
         depth: u32,
     ) {
         let Some(frame) = bindings.pop() else {
@@ -907,9 +971,12 @@ impl<'g> Eval<'g> {
         calls: &'a [EnvCall],
         node: u32,
         bindings: &mut Vec<NameFrame<'a>>,
-        out: &mut Vec<String>,
+        out: &mut Recovery,
         depth: u32,
     ) {
+        if depth > MAX_DEPTH || !out.step() {
+            return;
+        }
         let Some(call) = calls.get(i as usize) else {
             return;
         };
@@ -925,6 +992,10 @@ impl<'g> Eval<'g> {
                 && GraphView::lang(self.g, target) == Some("js")
                 && let Some(helper) = self.helpers.get(&(target.0, call.export.as_str()))
             {
+                let key = self.helper_key(target.0, call, calls, bindings, depth);
+                if !out.helpers.insert(key) {
+                    continue;
+                }
                 bindings.push(NameFrame { call, calls, node });
                 self.named_vars(&helper.alts, &helper.calls, target.0, bindings, out, depth);
                 bindings.pop();
@@ -932,39 +1003,252 @@ impl<'g> Eval<'g> {
         }
     }
 
-    /// The variable names an expression can supply where a variable name is
-    /// expected (`process.env[arg]`). A literal string is a name itself, and a
-    /// forwarded helper argument resolves through the enclosing call frames.
-    fn name_exprs<'a>(
+    /// The literal variable names an expression can assemble, for a name read
+    /// from the environment (`process.env[arg]`). Literal parts and the values
+    /// of forwarded arguments concatenate, so `'CHAIN_' + key` with `key =
+    /// 'INDEP'` names `CHAIN_INDEP`; variables the expression reads are
+    /// collected in `out`.
+    fn name_values<'a>(
         &'a self,
         alts: &'a [EnvAlt],
         calls: &'a [EnvCall],
         node: u32,
         bindings: &mut Vec<NameFrame<'a>>,
-        out: &mut Vec<String>,
+        out: &mut Recovery,
         depth: u32,
-    ) {
-        if depth > MAX_DEPTH {
-            return;
+    ) -> Vec<String> {
+        if depth > MAX_DEPTH || !out.step() {
+            return Vec::new();
         }
+        let mut names: Vec<String> = Vec::new();
         for a in alts {
             let EnvAlt::Term(t) = a else { continue };
-            if let [EnvPart::Lit(s)] = t.parts.as_slice() {
-                out.push(s.clone());
+            if !matches!(t.base, EnvBase::Str) {
+                // An anchored path is not an environment variable name; keep the
+                // variables it reads.
+                self.named_vars(
+                    std::slice::from_ref(a),
+                    calls,
+                    node,
+                    bindings,
+                    out,
+                    depth + 1,
+                );
                 continue;
             }
-            for p in &t.parts {
-                match p {
-                    EnvPart::Var(EnvName::Name(n)) => out.push(n.clone()),
-                    EnvPart::Var(EnvName::Arg(i)) | EnvPart::Arg(i) | EnvPart::ArgCall(i) => {
-                        self.arg_name_vars(*i, bindings, out, depth + 1);
+            let mut acc = vec![String::new()];
+            let mut literal = true;
+            for part in &t.parts {
+                let values: Vec<String> = match part {
+                    EnvPart::Lit(s) => vec![s.clone()],
+                    EnvPart::Wild => {
+                        literal = false;
+                        break;
+                    }
+                    EnvPart::Arg(i) => self.arg_name_values(*i, false, bindings, out, depth + 1),
+                    EnvPart::ArgCall(i) => self.arg_name_values(*i, true, bindings, out, depth + 1),
+                    EnvPart::Var(EnvName::Arg(i)) => {
+                        self.arg_name_values(*i, false, bindings, out, depth + 1)
+                    }
+                    EnvPart::Var(EnvName::Name(n)) => {
+                        out.push(n.clone());
+                        literal = false;
+                        break;
                     }
                     EnvPart::Call(i) => {
                         self.call_vars(*i, calls, node, bindings, out, depth + 1);
+                        literal = false;
+                        break;
                     }
-                    _ => {}
+                };
+                if values.is_empty() {
+                    literal = false;
+                    break;
+                }
+                let mut next: Vec<String> = Vec::new();
+                'combine: for prefix in &acc {
+                    for value in &values {
+                        let mut joined = prefix.clone();
+                        joined.push_str(value);
+                        if !next.contains(&joined) {
+                            next.push(joined);
+                            if next.len() > MAX_VALUES {
+                                break 'combine;
+                            }
+                        }
+                    }
+                }
+                if next.len() > MAX_VALUES {
+                    literal = false;
+                    break;
+                }
+                acc = next;
+            }
+            if literal {
+                for name in acc {
+                    if !name.is_empty() && !names.contains(&name) {
+                        names.push(name);
+                        if names.len() >= MAX_VALUES {
+                            return names;
+                        }
+                    }
                 }
             }
+        }
+        names
+    }
+
+    /// A fingerprint of a helper invocation: the helper and its arguments after
+    /// forwarded arguments are resolved through `bindings`. Two invocations
+    /// with the same fingerprint collect the same variable names.
+    fn helper_key<'a>(
+        &'a self,
+        target: u32,
+        call: &'a EnvCall,
+        calls: &'a [EnvCall],
+        bindings: &[NameFrame<'a>],
+        depth: u32,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = xxhash_rust::xxh3::Xxh3::new();
+        target.hash(&mut h);
+        call.module.hash(&mut h);
+        call.export.hash(&mut h);
+        call.args.len().hash(&mut h);
+        for arg in &call.args {
+            self.hash_value(&arg.value, calls, bindings, &mut h, 0);
+            match &arg.returns {
+                Some(returns) => {
+                    1u8.hash(&mut h);
+                    self.hash_value(returns, calls, bindings, &mut h, 0);
+                }
+                None => 0u8.hash(&mut h),
+            }
+        }
+        depth.hash(&mut h);
+        h.finish()
+    }
+
+    fn hash_value<'a>(
+        &'a self,
+        alts: &'a [EnvAlt],
+        calls: &'a [EnvCall],
+        bindings: &[NameFrame<'a>],
+        h: &mut impl std::hash::Hasher,
+        depth: u32,
+    ) {
+        use std::hash::Hash;
+        if depth > MAX_DEPTH {
+            255u8.hash(h);
+            return;
+        }
+        alts.len().hash(h);
+        for a in alts {
+            match a {
+                EnvAlt::Unknown(reason) => {
+                    0u8.hash(h);
+                    reason.hash(h);
+                }
+                EnvAlt::Term(t) => {
+                    1u8.hash(h);
+                    t.base.hash(h);
+                    t.parts.len().hash(h);
+                    for p in &t.parts {
+                        match p {
+                            EnvPart::Lit(s) => {
+                                0u8.hash(h);
+                                s.hash(h);
+                            }
+                            EnvPart::Wild => 1u8.hash(h),
+                            EnvPart::Var(EnvName::Name(n)) => {
+                                2u8.hash(h);
+                                n.hash(h);
+                            }
+                            EnvPart::Var(EnvName::Arg(k)) => {
+                                3u8.hash(h);
+                                self.hash_frame_arg(*k, false, bindings, h, depth + 1);
+                            }
+                            EnvPart::Arg(k) => {
+                                4u8.hash(h);
+                                self.hash_frame_arg(*k, false, bindings, h, depth + 1);
+                            }
+                            EnvPart::ArgCall(k) => {
+                                5u8.hash(h);
+                                self.hash_frame_arg(*k, true, bindings, h, depth + 1);
+                            }
+                            EnvPart::Call(k) => {
+                                6u8.hash(h);
+                                match calls.get(*k as usize) {
+                                    Some(call) => {
+                                        call.module.hash(h);
+                                        call.export.hash(h);
+                                        call.args.len().hash(h);
+                                        for arg in &call.args {
+                                            self.hash_value(
+                                                &arg.value,
+                                                calls,
+                                                bindings,
+                                                h,
+                                                depth + 1,
+                                            );
+                                            match &arg.returns {
+                                                Some(r) => {
+                                                    1u8.hash(h);
+                                                    self.hash_value(
+                                                        r,
+                                                        calls,
+                                                        bindings,
+                                                        h,
+                                                        depth + 1,
+                                                    );
+                                                }
+                                                None => 0u8.hash(h),
+                                            }
+                                        }
+                                    }
+                                    None => 7u8.hash(h),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn hash_frame_arg<'a>(
+        &'a self,
+        k: u32,
+        returns: bool,
+        bindings: &[NameFrame<'a>],
+        h: &mut impl std::hash::Hasher,
+        depth: u32,
+    ) {
+        use std::hash::Hash;
+        let Some(frame) = bindings.last() else {
+            0u8.hash(h);
+            return;
+        };
+        let Some(arg) = frame.call.args.get(k as usize) else {
+            0u8.hash(h);
+            return;
+        };
+        if returns {
+            match &arg.returns {
+                Some(r) => {
+                    1u8.hash(h);
+                    self.hash_value(r, frame.calls, &bindings[..bindings.len() - 1], h, depth);
+                }
+                None => 0u8.hash(h),
+            }
+        } else {
+            self.hash_value(
+                &arg.value,
+                frame.calls,
+                &bindings[..bindings.len() - 1],
+                h,
+                depth,
+            );
         }
     }
 
@@ -1933,14 +2217,21 @@ impl Graph {
             // inputs too, starting from the variables of the use's own expression.
             if ev.steps > MAX_STEPS {
                 let mut roots = ev.vars.clone();
+                let mut bindings = Vec::new();
+                let mut recovery = Recovery::default();
                 ev.named_vars(
                     &u.value.alts,
                     &u.value.calls,
                     u.node,
-                    &mut Vec::new(),
-                    &mut roots,
+                    &mut bindings,
+                    &mut recovery,
                     0,
                 );
+                for name in recovery.names {
+                    if !roots.contains(&name) {
+                        roots.push(name);
+                    }
+                }
                 for s in ev.assignment_files(&roots) {
                     if s != u.node && !ev.sites.contains(&s) {
                         patch.input(from, self.path_of(s as usize));
