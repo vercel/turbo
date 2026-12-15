@@ -151,12 +151,15 @@ jobs:
           - &macos
             name: macos
             runner: macos-15-xlarge
+            target: aarch64-apple-darwin
             shards: 2
           - name: ubuntu
             runner: ubuntu-latest-8-core-oss
+            target: x86_64-unknown-linux-gnu
             shards: 3
           - name: windows
             runner: windows-latest-8-core-oss
+            target: x86_64-pc-windows-msvc
             shards: 3
         shard: [1, 2, 3]
         exclude:
@@ -358,7 +361,13 @@ jobs:
             target/debug/deps/*.dll
             target/debug/deps/*.lib
             target/debug/deps/*.d
-          key: cargo-libs-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'packages/turbo-repository/rust/Cargo.toml') }}
+          key: cargo-libs-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock', 'Cargo.toml', 'scripts/setup-ghostty.mjs', 'crates/*/Cargo.toml', 'packages/turbo-repository/rust/Cargo.toml') }}
+
+      - name: Setup Ghostty
+        if: steps.partition.outputs.args != 'skip'
+        uses: ./.github/actions/setup-ghostty
+        with:
+          target: ${{ matrix.os.target }}
 
       - name: Run tests
         if: steps.partition.outputs.args != 'skip'
@@ -504,9 +513,6 @@ jobs:
           shared-cache-key: turborepo-debug-build
           save-cache: true
           github-token: "${{ secrets.GITHUB_TOKEN }}"
-
-      - name: Setup Zig
-        uses: ./.github/actions/setup-zig
 
       - name: Setup uv
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
