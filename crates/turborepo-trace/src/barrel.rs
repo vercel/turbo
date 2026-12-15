@@ -35,9 +35,12 @@
 //! measurements.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 // Where the time of export-level tracking goes (`TURBO_TRACE_DEBUG_TIMING=1`).
@@ -242,10 +245,38 @@ pub struct DiskSource<'a> {
     /// [`ExportFacts::any_this`], once asked.
     any_this: std::sync::OnceLock<bool>,
     stats: Mutex<SymbolStats>,
+    /// Answers of [`DiskSource::provides`] by resolved module (or unresolved
+    /// specifier), requested name and remaining star depth.
+    provisions: Mutex<HashMap<ProvidesKey, bool>>,
+    /// Validations left for [`DiskSource::provides`] in this query.
+    provides_budget: AtomicUsize,
+}
+
+/// One question [`DiskSource::provides`] memoizes.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ProvidesKey {
+    /// A file of the graph the import resolved to, the name asked of it and the
+    /// remaining star depth.
+    Module {
+        path: String,
+        name: String,
+        fuel: u8,
+    },
+    /// A specifier that resolves to no file: a package (assumed) or an absent
+    /// path.
+    Unresolved { spec: String },
 }
 
 /// The fewest files [`ModuleSource::prepare`] hands to other threads.
 const PREPARE_MIN: usize = 2;
+
+/// Files one query may read and validate while checking whether a module
+/// provides an export through star re-exports. Repeated declarations are
+/// checked once and answers are memoized; this bound caps a checkout with many
+/// modules or names. Past it a name is taken not to be provided, which
+/// conservatively rejects export-level pruning (the modified file stays
+/// selected).
+const MAX_PROVIDES: usize = 4_096;
 
 /// How many of the likely files [`Relations::any_this`] looks at, one after the
 /// other, before it looks at every file.
@@ -653,6 +684,8 @@ impl<'a> DiskSource<'a> {
             check: turborepo_trace_core::debug::var_os("EXPORTS_CHECK").is_some_and(|v| v == "1"),
             any_this: std::sync::OnceLock::new(),
             stats: Mutex::default(),
+            provisions: Mutex::default(),
+            provides_budget: AtomicUsize::new(MAX_PROVIDES),
         }
     }
 
@@ -732,34 +765,80 @@ impl<'a> DiskSource<'a> {
     /// name, or stars a module that provides it. A package is taken to
     /// provide what is asked of it, except under `--strict`; a module
     /// that is not found, or one whose exports cannot be read (CommonJS), is
-    /// not.
+    /// not. Answers are memoized and capped by [`MAX_PROVIDES`]; once the
+    /// budget is spent the answer is no.
     fn provides(&self, from: &str, spec: &str, name: &str, fuel: u8) -> bool {
-        let Some(target) = self.resolve.as_ref().and_then(|r| r(from, spec)) else {
-            let relative = spec.starts_with('.') || spec.starts_with('/');
-            let assumed = self.packages && !relative;
-            if assumed && let Ok(mut s) = self.stats.lock() {
-                s.assumed_names.insert(spec.to_owned());
-            }
-            return assumed;
+        if self.provides_budget.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let target = self.resolve.as_ref().and_then(|r| r(from, spec));
+        let key = match &target {
+            Some(path) => ProvidesKey::Module {
+                path: path.clone(),
+                name: name.to_owned(),
+                fuel,
+            },
+            None => ProvidesKey::Unresolved {
+                spec: spec.to_owned(),
+            },
         };
-        let Ok(src) = std::fs::read_to_string(self.root.join(&target)) else {
+        if let Some(answer) = self
+            .provisions
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&key).copied())
+        {
+            return answer;
+        }
+        if self
+            .provides_budget
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        let answer = match target {
+            None => {
+                let relative = spec.starts_with('.') || spec.starts_with('/');
+                let assumed = self.packages && !relative;
+                if assumed && let Ok(mut s) = self.stats.lock() {
+                    s.assumed_names.insert(spec.to_owned());
+                }
+                assumed
+            }
+            Some(target) => self.provides_file(&target, name, fuel),
+        };
+        if let Ok(mut cache) = self.provisions.lock() {
+            cache.insert(key, answer);
+        }
+        answer
+    }
+
+    /// [`Self::provides`] for a file of the graph, without memoization.
+    fn provides_file(&self, target: &str, name: &str, fuel: u8) -> bool {
+        let Ok(src) = std::fs::read_to_string(self.root.join(target)) else {
             return false;
         };
-        let shape = scan_shape(src.as_bytes(), Dialect::from_path(Path::new(&target)));
+        let shape = scan_shape(src.as_bytes(), Dialect::from_path(Path::new(target)));
         if !shape.understood || !shape.module_syntax {
             return false;
         }
-        if clean_exports(&target, &src).is_some_and(|names| names.iter().any(|n| n == name)) {
+        if clean_exports(target, &src).is_some_and(|names| names.iter().any(|n| n == name)) {
             return true;
         }
         // `export *` hands on every name but `default`.
-        fuel > 0
-            && name != "default"
-            && shape.reexports.iter().any(|r| {
-                !r.type_only
-                    && r.kind == ex::ReExportKind::Star
-                    && self.provides(&target, r.spec, name, fuel - 1)
-            })
+        if fuel == 0 || name == "default" {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        shape.reexports.iter().any(|r| {
+            !r.type_only
+                && r.kind == ex::ReExportKind::Star
+                && seen.insert(r.spec)
+                && self.provides(target, r.spec, name, fuel - 1)
+        })
     }
 
     /// Whether some file of the graph hands out a function that reads `this`.
