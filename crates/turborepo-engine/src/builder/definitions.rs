@@ -715,10 +715,30 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
             }
         }
 
-        let mut read_stack = vec![(ReadReq::Infer(package_name.clone()), vec![])];
+        enum Pending<'b> {
+            Read {
+                read_req: ReadReq,
+                path: Vec<PackageName>,
+            },
+            // A package's turbo.json is added after its extends chain so the
+            // chain is ordered from least to most specific.
+            Resolved(&'b TurboJson),
+        }
+
+        let mut read_stack = vec![Pending::Read {
+            read_req: ReadReq::Infer(package_name.clone()),
+            path: vec![],
+        }];
         let mut visited = std::collections::HashSet::new();
 
-        while let Some((read_req, mut path)) = read_stack.pop() {
+        while let Some(pending) = read_stack.pop() {
+            let (read_req, mut path) = match pending {
+                Pending::Resolved(turbo_json) => {
+                    turbo_jsons.push(turbo_json);
+                    continue;
+                }
+                Pending::Read { read_req, path } => (read_req, path),
+            };
             let package_name = read_req.package_name();
 
             // Check for cycle by seeing if this package is already in the current path
@@ -776,29 +796,33 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
                         .map(turborepo_config::Error::from)
                         .collect(),
                 )?;
-                turbo_jsons.push(turbo_json);
                 visited.insert(package_name.clone());
+                read_stack.push(Pending::Resolved(turbo_json));
 
                 // Add current package to path for cycle detection
                 path.push(package_name.clone());
 
-                // Add the new turbo.json we are extending from
+                // Add the new turbo.json we are extending from, in reverse so
+                // the first entry in `extends` is processed first.
                 let (extends, span) = turbo_json.extends.clone().split();
-                for extend_package in extends {
+                for extend_package in extends.into_iter().rev() {
                     let extend_package_name =
                         resolve_extends(Some(self.package_graph), package_name, &extend_package)?;
-                    read_stack.push((
-                        ReadReq::Request(span.clone().to(extend_package_name)),
-                        path.clone(),
-                    ));
+                    read_stack.push(Pending::Read {
+                        read_req: ReadReq::Request(span.clone().to(extend_package_name)),
+                        path: path.clone(),
+                    });
                 }
             } else if turbo_jsons.is_empty() {
                 // If there is no package turbo.json extend from root by default
-                read_stack.push((ReadReq::Infer(PackageName::Root), path));
+                read_stack.push(Pending::Read {
+                    read_req: ReadReq::Infer(PackageName::Root),
+                    path,
+                });
             }
         }
 
-        Ok(turbo_jsons.into_iter().rev().collect())
+        Ok(turbo_jsons)
     }
 }
 

@@ -1205,6 +1205,132 @@ fn test_extends_order_affects_resolution() {
     assert_eq!(tasks.len(), 1, "Should only have one unique task");
 }
 
+#[test]
+fn test_multiple_extends_merge_in_extends_order() {
+    let repo_root_dir = TempDir::with_prefix("repo").unwrap();
+    let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
+    let package_graph = mock_package_graph(
+        &repo_root,
+        package_jsons! {
+            repo_root,
+            "app" => [],
+            "preset-a" => [],
+            "preset-b" => []
+        },
+    );
+
+    let turbo_jsons = vec![
+        (
+            PackageName::Root,
+            turbo_json(json!({
+                "tasks": {
+                    "build": { "outputs": ["dist/**"], "env": ["NODE_ENV"] }
+                }
+            })),
+        ),
+        (
+            PackageName::from("preset-a"),
+            turbo_json(json!({
+                "extends": ["//"],
+                "tasks": {
+                    "build": { "outputs": [".output/**"], "env": ["VITE_*"] }
+                }
+            })),
+        ),
+        (
+            PackageName::from("preset-b"),
+            turbo_json(json!({
+                "extends": ["//"],
+                "tasks": {
+                    "build": { "dependsOn": ["^build"] }
+                }
+            })),
+        ),
+        (
+            PackageName::from("app"),
+            turbo_json(json!({
+                "extends": ["//", "preset-a", "preset-b"],
+                "tasks": {}
+            })),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let loader = TestTurboJsonLoader::new(turbo_jsons);
+    let engine = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
+        .with_tasks(Some(Spanned::new(TaskName::from("build"))))
+        .with_workspaces(vec![PackageName::from("app")])
+        .build()
+        .unwrap();
+
+    let task = task_definition(&engine, "app#build");
+    assert_eq!(task.outputs.inclusions, vec![".output/**"]);
+    assert_eq!(task.env, vec!["VITE_*"]);
+    assert_eq!(
+        task.topological_dependencies
+            .iter()
+            .map(|dep| dep.as_inner().to_string())
+            .collect::<Vec<_>>(),
+        vec!["build"]
+    );
+}
+
+#[test]
+fn test_multiple_extends_later_entry_overrides_earlier() {
+    let repo_root_dir = TempDir::with_prefix("repo").unwrap();
+    let repo_root = AbsoluteSystemPathBuf::new(repo_root_dir.path().to_str().unwrap()).unwrap();
+    let package_graph = mock_package_graph(
+        &repo_root,
+        package_jsons! {
+            repo_root,
+            "app" => [],
+            "preset-a" => [],
+            "preset-b" => []
+        },
+    );
+
+    let turbo_jsons = vec![
+        (
+            PackageName::Root,
+            turbo_json(json!({"tasks": {"build": {}}})),
+        ),
+        (
+            PackageName::from("preset-a"),
+            turbo_json(json!({
+                "extends": ["//"],
+                "tasks": {"build": {"outputs": ["a/**"]}}
+            })),
+        ),
+        (
+            PackageName::from("preset-b"),
+            turbo_json(json!({
+                "extends": ["//"],
+                "tasks": {"build": {"outputs": ["b/**"]}}
+            })),
+        ),
+        (
+            PackageName::from("app"),
+            turbo_json(json!({
+                "extends": ["//", "preset-a", "preset-b"],
+                "tasks": {}
+            })),
+        ),
+    ]
+    .into_iter()
+    .collect();
+
+    let loader = TestTurboJsonLoader::new(turbo_jsons);
+    let engine = EngineBuilder::new(&repo_root, &package_graph, &loader, false)
+        .with_tasks(Some(Spanned::new(TaskName::from("build"))))
+        .with_workspaces(vec![PackageName::from("app")])
+        .build()
+        .unwrap();
+
+    let task = task_definition(&engine, "app#build");
+    assert_eq!(task.outputs.inclusions, vec!["b/**"]);
+}
+
 // Test that extends: false requires the task to exist in the chain (error case
 // verification)
 #[test]
