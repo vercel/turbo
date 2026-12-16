@@ -1709,6 +1709,27 @@ mod tests {
         let c = r.commands.last().unwrap();
         assert_eq!(c.redirects[0].target.text, "dist/out.js");
         assert!(!c.redirects[0].target.dynamic);
+
+        let mut src = format!("A={}", "x".repeat(4096));
+        for _ in 0..16 {
+            src.push_str("; echo $A");
+        }
+        src.push_str("; echo $A; O=dist/out.js; node gen.js < ../fixtures/data.json > $O");
+        let r = p(&src);
+        assert!(r.expansion_budget_exhausted);
+        let c = r.commands.last().unwrap();
+        let redirects: Vec<_> = c
+            .redirects
+            .iter()
+            .map(|r| (r.op.as_str(), r.target.text.as_str(), r.target.dynamic))
+            .collect();
+        assert_eq!(
+            redirects,
+            [
+                ("<", "../fixtures/data.json", false),
+                (">", "dist/out.js", false)
+            ]
+        );
     }
 
     /// Array elements run in nested lexers, but they spend the same per-parse
