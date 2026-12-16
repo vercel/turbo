@@ -776,7 +776,7 @@ fn walk(
                     alias,
                 } => {
                     if alias {
-                        truncated |= replay(&e.path, depth + 1, false, true, f);
+                        truncated |= replay(&e.path, depth + 1, false, &mut entered.replayed, f);
                     }
                     truncated |= short;
                 }
@@ -802,6 +802,9 @@ struct Walked {
 struct Entered {
     plain: HashMap<PathBuf, Walked>,
     links: HashMap<PathBuf, Walked>,
+    /// Nested link targets followed while replaying skipped aliases, keyed by
+    /// target and depth, with the number of replayed routes taken to them.
+    replayed: HashMap<(PathBuf, usize), u8>,
 }
 
 impl Entered {
@@ -943,16 +946,29 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
 ///
 /// A link below the directory is reported as a directory of the walk, so a
 /// consumer that matches its path (a workspace glob, a project's `testDir`)
-/// still sees it. When `follow_links` is set, replay also enters the target of
-/// one such link to spell its ordinary descendants: a lexical exclusion can
-/// reject the route the walk kept while still matching the skipped alias path.
-/// Links below that target are not entered, so an alias graph cannot multiply
-/// routes through replay.
+/// still sees it. Replay also follows nested links to spell their descendants:
+/// a lexical exclusion can reject the route the walk kept while still matching
+/// the skipped alias path. A nested link target is replayed at most
+/// [`MAX_REPLAYED_ROUTES_PER_TARGET`] times per depth across the walk, so alias
+/// graphs cannot multiply routes exponentially while an excluded route and the
+/// retained route can both keep their spelling.
+const MAX_REPLAYED_ROUTES_PER_TARGET: u8 = 2;
+
 fn replay(
     dir: &Path,
     depth: usize,
     dirs: bool,
-    follow_links: bool,
+    links: &mut HashMap<(PathBuf, usize), u8>,
+    f: &mut dyn FnMut(&Path),
+) -> bool {
+    replay_inner(dir, depth, dirs, links, f)
+}
+
+fn replay_inner(
+    dir: &Path,
+    depth: usize,
+    dirs: bool,
+    links: &mut HashMap<(PathBuf, usize), u8>,
     f: &mut dyn FnMut(&Path),
 ) -> bool {
     if depth > MAX_DEPTH {
@@ -974,11 +990,20 @@ fn replay(
             if dirs {
                 f(&e.path);
             }
-            if !e.link {
-                truncated |= replay(&e.path, depth + 1, dirs, follow_links, f);
-            } else if follow_links {
-                truncated |= replay(&e.path, depth + 1, dirs, false, f);
+            if e.link {
+                let real = match active_for(&e.path) {
+                    Ok(Some(fs)) => {
+                        turborepo_trace_core::record::pause(|| fs.canonicalize(&e.path).path)
+                    }
+                    _ => std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone()),
+                };
+                let count = links.entry((real, depth + 1)).or_insert(0);
+                if *count >= MAX_REPLAYED_ROUTES_PER_TARGET {
+                    continue;
+                }
+                *count += 1;
             }
+            truncated |= replay_inner(&e.path, depth + 1, dirs, links, f);
         } else if !dirs {
             f(&e.path);
         }
@@ -1040,7 +1065,7 @@ fn walk_dirs_inner(
                     // (`packages/ui` -> `packages/_shared/ui`).
                     if alias {
                         f(&e.path);
-                        truncated |= replay(&e.path, depth + 1, true, true, f);
+                        truncated |= replay(&e.path, depth + 1, true, &mut entered.replayed, f);
                     }
                     truncated |= short;
                 }
@@ -1804,6 +1829,36 @@ mod tests {
         });
         assert!(
             files.contains(&t.join("packages/y/ui/nested/foo.test.ts")),
+            "{files:?}"
+        );
+    }
+
+    /// Replay follows more than one nested link below a skipped alias, so a
+    /// lexical exclusion of the kept route does not drop files behind the
+    /// deeper link.
+    #[test]
+    fn a_replayed_alias_reports_files_behind_deep_nested_links() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "actual/deep/foo.test.ts");
+        std::fs::create_dir_all(t.join("actual/nested")).unwrap();
+        turborepo_trace_core::os::symlink("../deep", t.join("actual/nested/link")).unwrap();
+        touch(&t, "packages/_shared/ui/index.ts");
+        turborepo_trace_core::os::symlink("ui", t.join("packages/_shared/alt")).unwrap();
+        std::fs::create_dir_all(t.join("packages/y")).unwrap();
+        turborepo_trace_core::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
+        turborepo_trace_core::os::symlink(
+            "../../../actual/nested",
+            t.join("packages/_shared/ui/nested"),
+        )
+        .unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut files = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&t.join("packages"), &mut |p| files.push(p.to_path_buf()))
+        });
+        assert!(
+            files.contains(&t.join("packages/y/ui/nested/link/foo.test.ts")),
             "{files:?}"
         );
     }

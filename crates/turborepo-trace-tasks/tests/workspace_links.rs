@@ -112,3 +112,30 @@ fn discover_keeps_a_package_a_skipped_alias_reaches_through_a_link() {
     let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
     assert!(ws.package("inner").is_some(), "{found:?}");
 }
+
+#[test]
+fn discover_keeps_a_package_reached_through_deep_nested_links() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    write(
+        &root,
+        "package.json",
+        r#"{"workspaces":["packages/**","!packages/_shared/**"]}"#,
+    );
+    package(&root, "actual/deep", "deep");
+    std::fs::create_dir_all(root.join("actual/nested")).unwrap();
+    turborepo_trace_core::os::symlink("../deep", root.join("actual/nested/link")).unwrap();
+    std::fs::create_dir_all(root.join("packages/_shared/ui")).unwrap();
+    turborepo_trace_core::os::symlink("ui", root.join("packages/_shared/alt")).unwrap();
+    std::fs::create_dir_all(root.join("packages/y")).unwrap();
+    turborepo_trace_core::os::symlink("../_shared/ui", root.join("packages/y/ui")).unwrap();
+    turborepo_trace_core::os::symlink(
+        root.join("actual/nested"),
+        root.join("packages/_shared/ui/nested"),
+    )
+    .unwrap();
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(ws.package("deep").is_some(), "{found:?}");
+}
