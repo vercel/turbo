@@ -240,64 +240,73 @@ fn an_exhausted_recovery_budget_keeps_output_arguments() {
 
 #[test]
 fn an_inline_command_over_the_word_limit_keeps_its_output_redirect() {
-    let d = tempfile::tempdir().unwrap();
-    let r = d.path();
-    write(
-        r,
-        "package.json",
-        r#"{"name":"root","private":true,"workspaces":["packages/*","apps/*"]}"#,
-    );
-    write(r, "turbo.json", r#"{"tasks":{"generate":{},"test":{}}}"#);
-    write(
-        r,
-        "packages/fixtures/package.json",
-        r#"{"name":"@acme/fixtures","version":"1.0.0"}"#,
-    );
-    write(r, "packages/fixtures/data.json", "{\"value\":1}\n");
-    let plain = "x".repeat(4200);
-    let script = format!(
-        "A={plain}; bash -c \"node gen.js --pad=$A < ../fixtures/data.json > dist/out.js\""
-    );
-    let package = serde_json::json!({
-        "name": "@acme/app",
-        "version": "1.0.0",
-        "scripts": { "generate": script }
-    });
-    write(
-        r,
-        "packages/app/package.json",
-        &serde_json::to_string(&package).unwrap(),
-    );
-    write(
-        r,
-        "packages/app/gen.js",
-        "require('node:fs').writeFileSync('dist/out.js', 'module.exports = { value: 1 };\\n');\n",
-    );
-    write(
-        r,
-        "packages/app/dist/out.js",
-        "module.exports = { value: 1 };\n",
-    );
-    write(
-        r,
-        "apps/web/package.json",
-        r#"{"name":"web","private":true,"scripts":{"test":"jest"}}"#,
-    );
-    write(r, "apps/web/jest.config.js", "module.exports = {};\n");
-    write(
-        r,
-        "apps/web/lib/entry.test.js",
-        "const { value } = require('../../../packages/app/dist/out.js');\ntest('value', () => \
-         expect(value).toBe(1));\n",
-    );
-    write(
-        r,
-        ".github/workflows/ci.yml",
-        "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pnpm \
-         --filter @acme/app generate\n      - run: pnpm --filter web test\n",
-    );
-    assert_eq!(
-        selected(r, "packages/fixtures/data.json"),
-        ["apps/web/lib/entry.test.js"]
-    );
+    let plain = "x".repeat(70_000);
+    let scripts = [
+        format!(
+            "CMD=\"node gen.js --pad={plain} < ../fixtures/data.json > dist/out.js\"; bash -c \
+             \"$CMD\""
+        ),
+        format!(
+            "A={plain}; bash -c \"node gen.js --pad=$A < ../fixtures/data.json > dist/out.js\""
+        ),
+    ];
+    for script in scripts {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        write(
+            r,
+            "package.json",
+            r#"{"name":"root","private":true,"workspaces":["packages/*","apps/*"]}"#,
+        );
+        write(r, "turbo.json", r#"{"tasks":{"generate":{},"test":{}}}"#);
+        write(
+            r,
+            "packages/fixtures/package.json",
+            r#"{"name":"@acme/fixtures","version":"1.0.0"}"#,
+        );
+        write(r, "packages/fixtures/data.json", "{\"value\":1}\n");
+        let package = serde_json::json!({
+            "name": "@acme/app",
+            "version": "1.0.0",
+            "scripts": { "generate": script }
+        });
+        write(
+            r,
+            "packages/app/package.json",
+            &serde_json::to_string(&package).unwrap(),
+        );
+        write(
+            r,
+            "packages/app/gen.js",
+            "require('node:fs').writeFileSync('dist/out.js', 'module.exports = { value: 1 \
+             };\\n');\n",
+        );
+        write(
+            r,
+            "packages/app/dist/out.js",
+            "module.exports = { value: 1 };\n",
+        );
+        write(
+            r,
+            "apps/web/package.json",
+            r#"{"name":"web","private":true,"scripts":{"test":"jest"}}"#,
+        );
+        write(r, "apps/web/jest.config.js", "module.exports = {};\n");
+        write(
+            r,
+            "apps/web/lib/entry.test.js",
+            "const { value } = require('../../../packages/app/dist/out.js');\ntest('value', () => \
+             expect(value).toBe(1));\n",
+        );
+        write(
+            r,
+            ".github/workflows/ci.yml",
+            "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pnpm \
+             --filter @acme/app generate\n      - run: pnpm --filter web test\n",
+        );
+        assert_eq!(
+            selected(r, "packages/fixtures/data.json"),
+            ["apps/web/lib/entry.test.js"]
+        );
+    }
 }

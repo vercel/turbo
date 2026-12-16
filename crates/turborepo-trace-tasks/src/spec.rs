@@ -12,7 +12,7 @@
 //! deterministic.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path, PathBuf},
 };
@@ -1306,6 +1306,11 @@ pub struct Command {
     pub next: Connector,
     /// The source text of this command (for reports).
     pub text: String,
+    /// Shell variables visible when a dynamic word was expanded. Lets a
+    /// recognizer parse an inline shell command from its source or a known
+    /// variable value without copying a huge expansion into the word.
+    #[serde(skip)]
+    pub shell_env: Option<BTreeMap<String, String>>,
 }
 
 impl Command {

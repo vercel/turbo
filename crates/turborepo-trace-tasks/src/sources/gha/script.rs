@@ -395,6 +395,16 @@ pub fn lossy_same_len(src: &[u8]) -> String {
     blank_odd_whitespace(&s).into_owned()
 }
 
+/// The variable name of a word that is exactly `$NAME` or `${NAME}`.
+fn simple_var_ref(s: &str) -> Option<&str> {
+    let name = s
+        .strip_prefix("${")
+        .and_then(|s| s.strip_suffix('}'))
+        .or_else(|| s.strip_prefix('$'))?;
+    (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .then_some(name)
+}
+
 /// Replaces whitespace characters other than space, tab, CR and LF (vertical
 /// tab, form feed, NBSP, U+2028, ...) with spaces of the same UTF-8 length. The
 /// task shell parser treats them as word ends without skipping them, which
@@ -558,13 +568,6 @@ impl Recognizer for ShellScript {
                 inline_script(&p, &w.text, args, cmd, cx, out)
             }
             ShellInvocation::Inline(w) => {
-                if w.dynamic {
-                    out.uncertain(
-                        UncertaintyKind::ShellUnsupported,
-                        format!("`{shell_name} -c` with a computed command"),
-                    );
-                    return Recognition::Partial;
-                }
                 if STACK.with(|s| s.borrow().len()) >= MAX_DEPTH {
                     out.uncertain(
                         UncertaintyKind::UnknownCommand,
@@ -572,7 +575,19 @@ impl Recognizer for ShellScript {
                     );
                     return Recognition::Partial;
                 }
-                let parsed = shell::parse(&blank_odd_whitespace(&w.text), &cmd.cwd, cx.env);
+                let env = cmd.shell_env.as_ref().unwrap_or(cx.env);
+                let known = simple_var_ref(&w.text).and_then(|name| env.get(name));
+                if w.dynamic && known.is_none() {
+                    out.uncertain(
+                        UncertaintyKind::ShellUnsupported,
+                        format!("`{shell_name} -c` with a computed command"),
+                    );
+                }
+                let source = match known {
+                    Some(value) => std::borrow::Cow::Borrowed(value.as_str()),
+                    None => blank_odd_whitespace(&w.text),
+                };
+                let parsed = shell::parse(&source, &cmd.cwd, env);
                 if parsed.expansion_budget_exhausted {
                     out.membership(
                         cx.repo_root.to_path_buf(),

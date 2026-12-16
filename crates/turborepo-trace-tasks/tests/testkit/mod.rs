@@ -968,6 +968,7 @@ impl<'a> Gen<'a> {
                 cwd_computed: false,
                 next: Default::default(),
                 text,
+                shell_env: None,
             },
             package_root,
             mode,
