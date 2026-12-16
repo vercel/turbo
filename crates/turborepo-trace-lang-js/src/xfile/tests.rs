@@ -1725,6 +1725,46 @@ fn a_site_behind_a_test_for_a_string_takes_strings_only() {
     );
 }
 
+/// A chain of helpers that passes repeated copies of its parameter to
+/// `path.join`: the text doubles at every hop, and the budgets that bound a
+/// binding count operations, not bytes.
+#[test]
+fn a_path_join_chain_does_not_grow_a_string_without_bound() {
+    let hops = 12;
+    let mut files: Vec<(String, String)> = vec![(
+        "lib/sink.ts".to_owned(),
+        "export function load(p: string) {\n  return require(p);\n}\n".to_owned(),
+    )];
+    for i in 1..=hops {
+        let (from, name) = if i == 1 {
+            ("./sink".to_owned(), "load".to_owned())
+        } else {
+            (format!("./dup{}", i - 1), format!("dup{}", i - 1))
+        };
+        files.push((
+            format!("lib/dup{i}.ts"),
+            format!(
+                "import path from 'path';\nimport {{ {name} as next }} from '{from}';\nexport \
+                 function dup{i}(p: string) {{\n  return next(path.join(p, p));\n}}\n"
+            ),
+        ));
+    }
+    files.push((
+        "lib/t.test.ts".to_owned(),
+        format!("import {{ dup{hops} }} from './dup{hops}';\ndup{hops}('./mods/a');\n"),
+    ));
+    let refs: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    let out = Repo::new(&refs).bound(&["lib/sink.ts"], LOADS);
+    println!("{out}");
+    // Longer than a path: what the sink loads is unknown, not a spec that grows by
+    // a factor of two at every hop.
+    assert!(out.contains("dep lib/t.test.ts:2 require open"), "{out}");
+    assert!(out.len() < 4_096, "{}", out.len());
+}
+
 /// An array method hands the elements of its receiver, and what they hold, to
 /// its callback: a callback the caller supplies can change them before the
 /// helper reads them.
@@ -1809,44 +1849,4 @@ fn an_array_method_hands_its_elements_to_a_callback() {
             "{walk}"
         );
     }
-}
-
-/// A chain of helpers that passes repeated copies of its parameter to
-/// `path.join`: the text doubles at every hop, and the budgets that bound a
-/// binding count operations, not bytes.
-#[test]
-fn a_path_join_chain_does_not_grow_a_string_without_bound() {
-    let hops = 12;
-    let mut files: Vec<(String, String)> = vec![(
-        "lib/sink.ts".to_owned(),
-        "export function load(p: string) {\n  return require(p);\n}\n".to_owned(),
-    )];
-    for i in 1..=hops {
-        let (from, name) = if i == 1 {
-            ("./sink".to_owned(), "load".to_owned())
-        } else {
-            (format!("./dup{}", i - 1), format!("dup{}", i - 1))
-        };
-        files.push((
-            format!("lib/dup{i}.ts"),
-            format!(
-                "import path from 'path';\nimport {{ {name} as next }} from '{from}';\nexport \
-                 function dup{i}(p: string) {{\n  return next(path.join(p, p));\n}}\n"
-            ),
-        ));
-    }
-    files.push((
-        "lib/t.test.ts".to_owned(),
-        format!("import {{ dup{hops} }} from './dup{hops}';\ndup{hops}('./mods/a');\n"),
-    ));
-    let refs: Vec<(&str, &str)> = files
-        .iter()
-        .map(|(p, s)| (p.as_str(), s.as_str()))
-        .collect();
-    let out = Repo::new(&refs).bound(&["lib/sink.ts"], LOADS);
-    println!("{out}");
-    // Longer than a path: what the sink loads is unknown, not a spec that grows by
-    // a factor of two at every hop.
-    assert!(out.contains("dep lib/t.test.ts:2 require open"), "{out}");
-    assert!(out.len() < 4_096, "{}", out.len());
 }
