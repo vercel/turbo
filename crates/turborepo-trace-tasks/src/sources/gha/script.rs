@@ -608,11 +608,17 @@ impl Recognizer for ShellScript {
                         child_env.remove(k);
                     }
                 }
+                let outer_interpolation = w.dynamic && known.is_none();
                 let source = match known {
                     Some(value) => std::borrow::Cow::Borrowed(value.as_str()),
                     None => blank_odd_whitespace(&w.text),
                 };
-                let parsed = shell::parse(&source, &cmd.cwd, &child_env);
+                let parse_env = if outer_interpolation {
+                    outer_env
+                } else {
+                    &child_env
+                };
+                let parsed = shell::parse(&source, &cmd.cwd, parse_env);
                 if parsed.expansion_budget_exhausted {
                     out.membership(
                         cx.repo_root.to_path_buf(),
@@ -972,6 +978,15 @@ mod tests {
         for c in &parsed.commands {
             registry().recognize(c, &inherited_cx, &mut out);
         }
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out = run(r#"OUT=dist sh -c "node gen.js > $OUT/out.js""#);
         assert!(
             !out.outputs
                 .iter()
