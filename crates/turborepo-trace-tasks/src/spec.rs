@@ -1311,9 +1311,10 @@ pub struct Command {
     /// variable value without copying a huge expansion into the word.
     #[serde(skip)]
     pub shell_env: Option<BTreeMap<String, String>>,
-    /// Outer shell variables exported to a child shell process.
+    /// Outer shell variables exported to a child shell process, with `None`
+    /// for exported names whose current value is unknown.
     #[serde(skip)]
-    pub shell_exports: Option<BTreeMap<String, String>>,
+    pub shell_exports: Option<BTreeMap<String, Option<String>>>,
 }
 
 impl Command {

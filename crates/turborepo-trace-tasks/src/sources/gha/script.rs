@@ -589,7 +589,24 @@ impl Recognizer for ShellScript {
                 }
                 let mut child_env = cx.env.clone();
                 if let Some(exports) = &cmd.shell_exports {
-                    child_env.extend(exports.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    for (k, v) in exports {
+                        match v {
+                            Some(value) => {
+                                child_env.insert(k.clone(), value.clone());
+                            }
+                            None => {
+                                child_env.remove(k);
+                            }
+                        }
+                    }
+                }
+                for (k, w) in &cmd.assigns {
+                    if w.is_static() {
+                        let value = cx.env.get(k).cloned().unwrap_or_else(|| w.text.clone());
+                        child_env.insert(k.clone(), value);
+                    } else {
+                        child_env.remove(k);
+                    }
                 }
                 let source = match known {
                     Some(value) => std::borrow::Cow::Borrowed(value.as_str()),
@@ -920,6 +937,54 @@ mod tests {
             out.outputs
                 .iter()
                 .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out = run(r#"export OUT=old; OUT=new sh -c 'node gen.js > "$OUT/out.js"' _ "$@""#);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("new/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("old/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let mut inherited = std::collections::BTreeMap::new();
+        inherited.insert("OUT".to_string(), "dist".to_string());
+        let inherited_cx = RecognizeCx {
+            env: &inherited,
+            ..cx
+        };
+        let parsed = shell::parse(
+            r#"OUT=$(mktemp -d); sh -c "node gen.js > $OUT/out.js""#,
+            root,
+            &inherited,
+        );
+        let mut out = TaskSpec::default();
+        for c in &parsed.commands {
+            registry().recognize(c, &inherited_cx, &mut out);
+        }
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out = run(r#"export OUT=old; sh -c 'node gen.js > "$OUT/out.js"'"#);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("old/out.js")),
             "{:?}",
             out.outputs
         );

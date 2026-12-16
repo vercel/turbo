@@ -77,7 +77,8 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
             output_option_value: false,
         },
         env: env.clone(),
-        exported: BTreeSet::new(),
+        exported: env.keys().cloned().collect(),
+        changed_exports: BTreeSet::new(),
         out: Vec::new(),
         cwd_unknown: false,
     };
@@ -574,7 +575,8 @@ impl Lexer {
                 output_option_value: false,
             },
             env: env.clone(),
-            exported: BTreeSet::new(),
+            exported: env.keys().cloned().collect(),
+            changed_exports: BTreeSet::new(),
             out: Vec::new(),
             cwd_unknown: false,
         };
@@ -1042,15 +1044,16 @@ struct Parser {
     lx: Lexer,
     env: Env,
     exported: BTreeSet<String>,
+    changed_exports: BTreeSet<String>,
     out: Vec<Command>,
     /// The working directory is not known: a `cd` to a computed directory came
     /// before.
     cwd_unknown: bool,
 }
 
-/// Whether a word is an option whose next argument names an output path.
+/// Whether a word is an option whose next argument may name an output path.
 fn is_output_option(s: &str) -> bool {
-    s.starts_with('-') && (s.eq_ignore_ascii_case("-o") || s.to_ascii_lowercase().contains("out"))
+    s.starts_with("--") || s.eq_ignore_ascii_case("-o") || s.eq_ignore_ascii_case("-O")
 }
 
 const KEYWORDS_SKIP: &[&str] = &[
@@ -1292,6 +1295,9 @@ impl Parser {
         if c.argv.is_empty() && c.redirects.is_empty() {
             // Bare assignments update the environment.
             for (k, v) in c.assigns {
+                if self.exported.contains(&k) {
+                    self.changed_exports.insert(k.clone());
+                }
                 if v.dynamic {
                     self.env.remove(&k);
                 } else {
@@ -1303,22 +1309,24 @@ impl Parser {
         c.next = next;
         c.cwd_computed = self.cwd_unknown;
         c.text = start.map(|s| self.lx.text(s, end)).unwrap_or_default();
-        if c.argv.iter().any(|w| w.dynamic) {
-            c.shell_env = Some(self.env.clone());
+        let prog = c.program().unwrap_or("").to_string();
+        let shell_prog = matches!(
+            prog.rsplit('/').next().unwrap_or(""),
+            "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash"
+        );
+        if c.argv.iter().any(|w| w.dynamic) || shell_prog {
+            if c.argv.iter().any(|w| w.dynamic) {
+                c.shell_env = Some(self.env.clone());
+            }
             let exports: BTreeMap<_, _> = self
-                .exported
+                .changed_exports
                 .iter()
-                .filter_map(|name| {
-                    self.env
-                        .get(name)
-                        .map(|value| (name.clone(), value.clone()))
-                })
+                .map(|name| (name.clone(), self.env.get(name).cloned()))
                 .collect();
             if !exports.is_empty() {
                 c.shell_exports = Some(exports);
             }
         }
-        let prog = c.program().unwrap_or("").to_string();
         match prog.as_str() {
             "cd" | "pushd" => {
                 let arg = c.argv.iter().skip(1).find(|w| !w.text.starts_with('-'));
@@ -1357,8 +1365,12 @@ impl Parser {
                             self.env.insert(k.to_string(), v.to_string());
                         }
                         self.exported.insert(k.to_string());
+                        self.changed_exports.insert(k.to_string());
                     } else if w.is_static() && !w.text.starts_with('-') {
                         self.exported.insert(w.text.clone());
+                        if self.env.contains_key(&w.text) {
+                            self.changed_exports.insert(w.text.clone());
+                        }
                     }
                 }
             }
@@ -1865,6 +1877,17 @@ mod tests {
         assert!(r.expansion_budget_exhausted);
         let c = r.commands.last().unwrap();
         assert_eq!(c.argv[3].text, "dist/some dir/out.js");
+        assert!(!c.argv[3].dynamic);
+
+        let long_dest = format!("dist/some dir/{}.js", "a".repeat(4200));
+        let mut src = format!("A={}", "x".repeat(4096));
+        for _ in 0..17 {
+            src.push_str("; echo $A");
+        }
+        src.push_str(&format!("; O=\"{long_dest}\"; esbuild in.js --dest $O"));
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.argv[3].text, long_dest);
         assert!(!c.argv[3].dynamic);
     }
 
