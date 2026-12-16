@@ -1209,7 +1209,7 @@ impl Redirect {
 }
 
 /// One shell word after quote removal and known-variable expansion.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Word {
     /// The text.
     pub text: String,
@@ -1237,6 +1237,18 @@ pub struct Word {
     #[serde(skip)]
     pub assignment_env: Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
 }
+
+impl PartialEq for Word {
+    fn eq(&self, other: &Self) -> bool {
+        self.text == other.text
+            && self.glob == other.glob
+            && self.dynamic == other.dynamic
+            && self.explicit == other.explicit
+            && self.escaped_dollars == other.escaped_dollars
+    }
+}
+
+impl Eq for Word {}
 
 impl Word {
     /// A plain literal word.

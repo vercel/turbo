@@ -1211,6 +1211,21 @@ mod tests {
             "{:?}",
             out.outputs
         );
+        let mut script = String::new();
+        for i in 0..9 {
+            script.push_str(&format!(
+                "I={i}; cmd=(esbuild src/index.js --outfile=dist/out.js \"$EXTRA_ENTRY\"); "
+            ));
+        }
+        script.push_str("\"${cmd[@]}\"");
+        let out = run(&script);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
         let inline = format!("node gen.js --pad={} > dist/out.js", "x".repeat(4200));
         let out = run(&format!(
             "CMD='{inline}'; cmd=(bash -c \"$CMD\"); CMD=true; \"${{cmd[@]}}\""
