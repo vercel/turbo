@@ -353,7 +353,11 @@ fn validate_interactive(
     }
     let remaining = validation_errors.remaining_slots();
     if remaining == 0 {
-        if engine.task_definitions().values().any(|def| def.interactive) {
+        if engine
+            .task_definitions()
+            .values()
+            .any(|def| def.interactive)
+        {
             validation_errors.mark_truncated();
         }
         return;
