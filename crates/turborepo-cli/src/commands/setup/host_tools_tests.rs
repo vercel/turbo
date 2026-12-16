@@ -330,6 +330,15 @@ fn unavailable_host_node_provisions_and_authorizes_the_locked_runtime() {
             config.clone(),
         )
         .unwrap();
+        // A compatible Node appearing later must not change the installed selection.
+        write_stub(bin.path(), "node", "echo v24.0.0");
+        run_host_setup(
+            &f,
+            upstream.origin(),
+            &["--check", "--tools-only"],
+            config.clone(),
+        )
+        .unwrap();
         Authorization::inspect_with_host_env(
             f.owned.root(),
             Some(f.owned.home()),

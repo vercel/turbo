@@ -297,7 +297,7 @@ impl Authorization {
     }
 }
 
-fn check_host_request_matches_recorded(
+pub(super) fn check_host_request_matches_recorded(
     requested: &HostToolSet,
     recorded: &HostTools,
     lock: &Lock,
