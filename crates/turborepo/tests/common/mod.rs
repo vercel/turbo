@@ -8,6 +8,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Output,
+    sync::{Once, OnceLock},
 };
 
 /// A Windows arm64 host, read from the system environment, which x64
@@ -37,21 +38,50 @@ pub fn manifest_dir() -> PathBuf {
     }
 }
 
-/// Keep native toolchain caches outside fixture workspaces and their task
-/// inputs. cargo starts a separate process for each test binary, so a
-/// process-local TempDir would still force every binary to recompile. These
-/// caches live under Cargo's target directory and can be removed with the build
-/// artifacts. A relative `CARGO_TARGET_DIR` is relative to wherever cargo was
-/// started, which a test cannot know, so the caches then live under the
-/// workspace's `target`.
-pub fn integration_toolchain_cache_dir(name: &str) -> PathBuf {
-    let target = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| manifest_dir().join("../../target"));
-    let cache = target.join("integration-toolchain-caches").join(name);
-    fs::create_dir_all(&cache).expect("create integration toolchain cache directory");
-    cache
+/// A native toolchain cache for the integration tests, outside every fixture
+/// workspace and its task inputs. It belongs to the process that creates it, so
+/// a static keeps it alive and a process-exit hook removes it.
+static GO_TOOLCHAIN_CACHE: OnceLock<tempfile::TempDir> = OnceLock::new();
+static CARGO_TOOLCHAIN_CACHE: OnceLock<tempfile::TempDir> = OnceLock::new();
+static TOOLCHAIN_CACHE_CLEANUP: Once = Once::new();
+
+extern "C" fn cleanup_toolchain_caches() {
+    for cache in [&GO_TOOLCHAIN_CACHE, &CARGO_TOOLCHAIN_CACHE] {
+        if let Some(dir) = cache.get() {
+            let _ = fs::remove_dir_all(dir.path());
+        }
+    }
+}
+
+fn new_toolchain_cache(toolchain: &str) -> tempfile::TempDir {
+    TOOLCHAIN_CACHE_CLEANUP.call_once(|| {
+        // SAFETY: The callback only reads process-lifetime statics and ignores
+        // removal errors; registering it once is thread-safe.
+        let registered = unsafe { libc::atexit(cleanup_toolchain_caches) };
+        assert_eq!(registered, 0, "register toolchain cache cleanup");
+    });
+    tempfile::Builder::new()
+        .prefix(&format!("turbo-integration-{toolchain}-"))
+        .tempdir()
+        .expect("create integration toolchain cache directory")
+}
+
+/// Go's build and module caches. `crates/turborepo` compiles its integration
+/// tests into the single `cli` program, so one directory per process reaches
+/// every test and nothing needs a second process. A test that needs a cache to
+/// itself passes its own directory in, as the cold-cache cases do.
+pub fn go_toolchain_cache_dir() -> &'static Path {
+    GO_TOOLCHAIN_CACHE
+        .get_or_init(|| new_toolchain_cache("go"))
+        .path()
+}
+
+/// Cargo's build directory, shared on the same terms as
+/// [`go_toolchain_cache_dir`].
+pub fn cargo_toolchain_build_dir() -> &'static Path {
+    CARGO_TOOLCHAIN_CACHE
+        .get_or_init(|| new_toolchain_cache("cargo"))
+        .path()
 }
 
 /// Insta filters that normalize non-deterministic parts of turbo's stdout:
@@ -526,4 +556,53 @@ fn run_turbo_with_closed_pipe(
     let mut output = String::new();
     open.read_to_string(&mut output).unwrap();
     (child.wait().unwrap(), output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cargo_toolchain_build_dir, go_toolchain_cache_dir};
+
+    /// Every test of the program runs in one process, so each toolchain cache
+    /// has to answer the same directory from any thread, and a test that asks
+    /// for one first has to find it usable.
+    #[test]
+    fn toolchain_caches_are_shared_under_parallel_use() {
+        let expected = (
+            go_toolchain_cache_dir().to_path_buf(),
+            cargo_toolchain_build_dir().to_path_buf(),
+        );
+        let observed: Vec<_> = std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (
+                            go_toolchain_cache_dir().to_path_buf(),
+                            cargo_toolchain_build_dir().to_path_buf(),
+                        )
+                    })
+                })
+                .collect();
+            readers
+                .into_iter()
+                .map(|reader| reader.join().unwrap())
+                .collect()
+        });
+
+        for (go, cargo) in observed {
+            assert_eq!(go, expected.0, "every test shares one Go cache");
+            assert_eq!(
+                cargo, expected.1,
+                "every test shares one Cargo build directory"
+            );
+            assert!(go.is_dir(), "the shared Go cache exists: {go:?}");
+            assert!(
+                cargo.is_dir(),
+                "the shared Cargo build directory exists: {cargo:?}"
+            );
+        }
+        assert_ne!(
+            expected.0, expected.1,
+            "each toolchain keeps its cache in its own directory"
+        );
+    }
 }

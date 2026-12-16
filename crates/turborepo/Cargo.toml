@@ -28,6 +28,7 @@ assert_cmd = { workspace = true }
 flate2 = "1.1.9"
 httpmock = { workspace = true }
 insta = { version = "1.40.0", features = ["json", "filters", "redactions"] }
+libc = "0.2"
 nix = { workspace = true, features = ["signal"] }
 portable-pty = "0.9.0"
 serde_json = { workspace = true }
