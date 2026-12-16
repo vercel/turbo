@@ -260,7 +260,7 @@ pub fn scan_named<'s>(
     // No trigger word: only module strings (deep pass) can be references.
     if !prefilter::may_contain_refs(src) && (dialect.dts || !deep::may_have_module_strings(src)) {
         // No reference, but possibly assignments of environment variables.
-        let facts = if env_facts_wanted(src, opts) {
+        let facts = if env_facts_wanted(src, opts, dialect) {
             crate::flow::evaluate(src, dialect, file_name, &[], true)
                 .map(|o| o.env)
                 .unwrap_or_default()
@@ -294,11 +294,11 @@ pub fn scan_named<'s>(
 /// Whether the value-flow pass should collect environment facts for `src`.
 /// `TURBO_TRACE_DEBUG_ENV=0` turns them off (for A/B measurements; graphs built
 /// either way are not interchangeable).
-fn env_facts_wanted(src: &[u8], opts: ScanOptions) -> bool {
+fn env_facts_wanted(src: &[u8], opts: ScanOptions, dialect: Dialect) -> bool {
     static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         turborepo_trace_core::debug::var_os("ENV").is_none_or(|v| v != "0")
     });
-    opts.env_facts && *ENABLED && crate::flow::env::may_have_facts(src)
+    opts.env_facts && *ENABLED && crate::flow::env::may_have_facts(src, dialect)
 }
 
 /// One pass. Returns false if heuristic JSX failed (and `ex` must be
@@ -321,7 +321,7 @@ fn run<'s>(
             cur: 0,
         },
         bindings_on: opts.bindings,
-        env_facts: env_facts_wanted(src, opts),
+        env_facts: env_facts_wanted(src, opts, dialect),
         ex,
         file_name,
         consts: HashMap::new(),

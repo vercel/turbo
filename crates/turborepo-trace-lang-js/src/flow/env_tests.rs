@@ -311,7 +311,9 @@ fn files_without_references() {
         b"import { AAA, BBB } from './c';\nconst MAX_SIZE = 3;\nconst X_Y: number = 1;\n\
           export const a = MAX_SIZE + 1;\nfoo(a == B_C, MAX_SIZE);\n\
           switch (a) { case FOO_BAR: break; }\nconst m = { method: 'POST', other: [AAA] };\n\
-          // NOTE: see DATA_FILE: docs\nconst t = a ? AAA : BBB;\n"
+          // NOTE: see DATA_FILE: docs\nconst t = a ? AAA : BBB;\n\
+          const s = 'AAA: BBB // CCC';\n",
+        Dialect::JS,
     ));
     for src in [
         "x = { DATA_FILE: 1 }",
@@ -326,9 +328,103 @@ fn files_without_references() {
         "spawn(c, { env: { ...process.env, DATA_FILE } })",
         "set(v,\n  'DATA_FILE',\n)",
         "cfg.DATA_FILE ||= v",
+        "x = {\n  // why\n  'DATA_FILE': v,\n}",
+        "const o = { /* c */ DATA_FILE: `v // w` }",
+        "const u = 'http://x'; set('DATA_FILE', v)",
+        "const s = `${ { DATA_FILE: 1 } }`",
+        "const re = a / b; set('DATA_FILE', v)",
+        "const re = /'/; const cfg = { DATA_FILE: '/srv/data.json' };",
     ] {
-        assert!(super::env::may_have_facts(src.as_bytes()), "{src}");
+        assert!(
+            super::env::may_have_facts(src.as_bytes(), Dialect::JS),
+            "{src}"
+        );
     }
+}
+
+/// A quote inside a regex literal is not a string delimiter: the prefilter has
+/// to find an object key, or a string argument, later on the same line.
+#[test]
+fn regex_literal_quotes_do_not_hide_environment_facts() {
+    let src = "const re = /'/; const cfg = { DATA_FILE: '/srv/data.json' };\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+    let fs = facts("regex.js", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("/srv/data.json")])]
+    );
+
+    let src = "const re = /\"/; vi.stubEnv('DATA_FILE', '/srv/data.json');\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+    let fs = facts("regex.js", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("/srv/data.json")])]
+    );
+}
+
+/// A contextual keyword (`of`) followed by division can be lexed as a regex
+/// through the next `/`; the prefilter must not hide an object key between.
+#[test]
+fn division_after_contextual_keyword_does_not_hide_environment_facts() {
+    let src = "const of = 8, cfg = { half: of / 2, DATA_FILE: 'data.json', quarter: of / 4 };\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+    let fs = facts("division.js", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("data.json")])]
+    );
+
+    // The apparent regex can end at a slash inside a string, leaving the key
+    // inside a mis-lexed string token after the regex.
+    let src = "const of = 8, cfg = { half: of / 2, y: 'a/b', DATA_FILE: 'data.json', quarter: of \
+               / 4 };\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+    let fs = facts("division.js", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("data.json")])]
+    );
+
+    // Division after a function-expression body can also be mis-lexed as a
+    // regex, with the closing quote of `a/b` starting a string that swallows
+    // the key.
+    let src = "const n = function() {} / 2, y = 'a/b', cfg = { DATA_FILE: 'data.json' };\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+    let fs = facts("function-division.js", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("data.json")])]
+    );
+
+    // TypeScript generic type arguments end in `>`, which the lexer also
+    // treats as a regex-allowing predecessor.
+    let src = "type box<T> = number; const n = 8 as box<number> / 2, y = \"a/b\", cfg = { \
+               DATA_FILE: \"data.json\" };\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::TS));
+    let fs = facts("generic-division.ts", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("data.json")])]
+    );
 }
 
 /// Facts are off without the scan option, and for declaration files.
@@ -600,5 +696,47 @@ fn collector_budget_emits_conservative_unknown() {
     assert!(
         matches!(got[1].2.alts.as_slice(), [EnvAlt::Unknown(_)]),
         "{got:?}"
+    );
+}
+
+/// Upper-case expression statements on one line: every candidate asks which
+/// byte precedes it, and the prefilter answers every query in one forward pass
+/// instead of rescanning the text before each one.
+#[test]
+fn single_line_of_candidates_is_prefiltered_once() {
+    let mut src = String::new();
+    for _ in 0..40_000 {
+        src.push_str("AAAA;");
+    }
+    let start = std::time::Instant::now();
+    assert!(!super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    src.push_str("x = { DATA_FILE: v };");
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+}
+
+/// A file past the flow pass's size bound is not scanned: the prefilter reports
+/// a possible fact and the bounded pass decides.
+#[test]
+fn file_past_the_flow_size_bound_is_not_scanned() {
+    let src = vec![b' '; super::MAX_BYTES + 1];
+    assert!(super::env::may_have_facts(&src, Dialect::JS));
+}
+
+/// A file of candidates on one line still gives the assignment at its end.
+#[test]
+fn assignment_after_a_line_of_candidates() {
+    let mut src = String::new();
+    for _ in 0..2_000 {
+        src.push_str("AAAA;");
+    }
+    src.push_str("process.env.DATA_FILE = '/srv/data.json';\n");
+    let fs = facts("line.js", &src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("/srv/data.json")])]
     );
 }

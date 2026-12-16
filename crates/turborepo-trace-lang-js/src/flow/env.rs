@@ -62,9 +62,12 @@ use super::{
     engine::{Args, Engine},
     value::{FnRef, V},
 };
-use crate::extract::{
-    evaluator::{self, Anchor, JsVal},
-    origin::{self, Tag},
+use crate::{
+    extract::{
+        evaluator::{self, Anchor, JsVal},
+        origin::{self, Tag},
+    },
+    lexer::{Dialect, Kw, Lexer, TokKind, Token},
 };
 
 /// Maximum imported calls recorded per file.
@@ -1215,37 +1218,88 @@ pub(super) fn collect<'a>(engine: &mut Engine<'a, '_>, nodes: &AstNodes<'a>) -> 
     facts
 }
 
-/// The index of the last significant byte before `k` (inclusive): whitespace,
-/// `//` lines, trailing `//` comments and `/* */` comments are skipped.
-fn prev_significant(src: &[u8], mut k: usize) -> Option<usize> {
-    loop {
-        while matches!(src.get(k), Some(b' ' | b'\t' | b'\r' | b'\n')) {
-            k = k.checked_sub(1)?;
+/// The last significant byte before a position, tracked in one forward pass
+/// over the source. Whitespace and comments are skipped, and literals are
+/// consumed as single tokens by the same lexer the extraction pass uses, so
+/// quotes inside regex literals cannot open an apparent string.
+struct Significant<'s> {
+    src: &'s [u8],
+    lexer: Lexer<'s>,
+    /// The token the lexer returned but has not been consumed yet.
+    current: Option<Token>,
+    /// The last byte that is syntax: not whitespace, a comment or literal text.
+    last: Option<u8>,
+    /// A query fell inside a regex token, or inside a token mis-lexed after
+    /// one, which may be a division after a contextual keyword used as an
+    /// identifier. Ask for the full pass.
+    ambiguous_regex: bool,
+    /// An ambiguous regex token was consumed while advancing to a later query;
+    /// a later literal token may be mis-lexed because of it.
+    after_ambiguous_regex: bool,
+}
+
+impl<'s> Significant<'s> {
+    fn new(src: &'s [u8], dialect: Dialect) -> Self {
+        Self {
+            src,
+            lexer: Lexer::new(src, dialect),
+            current: None,
+            last: None,
+            ambiguous_regex: false,
+            after_ambiguous_regex: false,
         }
-        let line_start = memchr::memrchr(b'\n', &src[..=k]).map_or(0, |i| i + 1);
-        let line = &src[line_start..=k];
-        let indent = line
-            .iter()
-            .position(|b| !matches!(b, b' ' | b'\t'))
-            .unwrap_or(0);
-        let text = &line[indent..];
-        if text.starts_with(b"//") || text.starts_with(b"*") || text.starts_with(b"/*") {
-            // A comment line.
-            k = line_start.checked_sub(1)?;
-            continue;
+    }
+
+    /// The last significant byte before `up_to`.
+    fn before(&mut self, up_to: usize) -> Option<u8> {
+        let up_to = up_to.min(self.src.len());
+        loop {
+            let token = match self.current {
+                Some(token) => token,
+                None => {
+                    let token = self.lexer.next_token();
+                    self.current = Some(token);
+                    token
+                }
+            };
+            if token.kind == TokKind::Eof || token.start as usize >= up_to {
+                break;
+            }
+            if token.end as usize > up_to {
+                // A query inside a token is inside a literal or comment: its
+                // contents are not syntax. A regex token can be a contextual
+                // keyword (`of`) used as an identifier followed by division,
+                // with the next `/` closing the apparent regex; the query can
+                // still be an object key or assignment, so let the full pass
+                // decide. A later token can be mis-lexed as a string after such
+                // an apparent regex for the same reason.
+                if token.kind == TokKind::Regex || self.after_ambiguous_regex {
+                    self.ambiguous_regex = true;
+                }
+                break;
+            }
+            if token.kind == TokKind::Regex
+                && (matches!(self.last, Some(b'}' | b'>'))
+                    || matches!(token.prev_kw, Kw::Of | Kw::Await | Kw::Yield))
+            {
+                self.after_ambiguous_regex = true;
+            }
+            self.current = None;
+            if token.kind == TokKind::TripleSlash {
+                continue;
+            }
+            self.last = token
+                .end
+                .checked_sub(1)
+                .and_then(|end| self.src.get(end as usize).copied());
         }
-        if let Some(c) = memchr::memmem::rfind(text, b" //") {
-            // Code followed by a comment.
-            k = (line_start + indent + c).checked_sub(1)?;
-            continue;
-        }
-        if text.ends_with(b"*/")
-            && let Some(open) = memchr::memmem::rfind(&src[..k], b"/*")
-        {
-            k = open.checked_sub(1)?;
-            continue;
-        }
-        return Some(k);
+        self.last
+    }
+
+    /// Whether the lexer could not classify the source exactly. The prefilter
+    /// then conservatively asks for the full pass.
+    fn uncertain(&mut self) -> bool {
+        self.ambiguous_regex || self.lexer.jsx_failed() || self.lexer.take_error().is_some()
     }
 }
 
@@ -1260,7 +1314,15 @@ fn prev_significant(src: &[u8], mut k: usize) -> Option<usize> {
 /// - followed by `=` in command-line text (`X=v`);
 ///
 /// and for `process.env[...]`, `process.env = ...` and `process.env.x = ...`.
-pub(crate) fn may_have_facts(src: &[u8]) -> bool {
+///
+/// One forward pass: every byte is read a bounded number of times whatever its
+/// shape, including a single line with a candidate at every token.
+pub(crate) fn may_have_facts(src: &[u8], dialect: Dialect) -> bool {
+    if src.len() > super::MAX_BYTES {
+        // A file the flow pass refuses to parse has no facts to collect: say
+        // maybe rather than scan it.
+        return true;
+    }
     let n = src.len();
     let skip_ws = |mut j: usize| {
         while j < n && matches!(src[j], b' ' | b'\t' | b'\r' | b'\n') {
@@ -1299,6 +1361,8 @@ pub(crate) fn may_have_facts(src: &[u8]) -> bool {
             }
         }
     }
+    let mut sig = Significant::new(src, dialect);
+    let mut spread = None;
     let mut i = 0;
     while i < n {
         let c = src[i];
@@ -1309,6 +1373,9 @@ pub(crate) fn may_have_facts(src: &[u8]) -> bool {
                     i += 1;
                 }
             } else {
+                if c == b'.' && src.get(i + 1) == Some(&b'.') && src.get(i + 2) == Some(&b'.') {
+                    spread = Some(i);
+                }
                 i += 1;
             }
             continue;
@@ -1338,20 +1405,13 @@ pub(crate) fn may_have_facts(src: &[u8]) -> bool {
             return true;
         }
         // The significant byte before the name (and its opening quote).
-        let before = (if quoted {
-            s.checked_sub(2)
-        } else {
-            s.checked_sub(1)
-        })
-        .and_then(|k| prev_significant(src, k))
-        .map(|k| src[k]);
+        let before = sig.before(if quoted { s - 1 } else { s });
         match (before, next) {
             // An object key.
             (Some(b'{' | b','), b':') if src.get(j + 1) != Some(&b':') => return true,
             // A shorthand key in an object with a spread.
             (Some(b'{' | b','), b'}' | b',') if !quoted => {
-                let from = s.saturating_sub(2048);
-                if memchr::memmem::find(&src[from..s], b"...").is_some() {
+                if spread.is_some_and(|p| p >= s.saturating_sub(2048)) {
                     return true;
                 }
             }
@@ -1362,7 +1422,7 @@ pub(crate) fn may_have_facts(src: &[u8]) -> bool {
             _ => {}
         }
     }
-    false
+    sig.uncertain()
 }
 
 /// Turns the byte offsets in the `line` fields of `facts` into 1-based lines.
