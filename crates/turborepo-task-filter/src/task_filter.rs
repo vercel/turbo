@@ -282,11 +282,17 @@ fn resolve_selector_to_tasks(
 
     if selector.include_dependents {
         let mut dependents = engine.collect_task_dependents(&base_tasks);
-        // The traversal includes its seeds. A matched task that is not a
-        // requested entrypoint may seed the search, but it is not selected as
-        // itself; the requested tasks that depend on it are.
-        for task in base_tasks.difference(&selected_base) {
-            dependents.remove(task);
+        // The traversal includes its seeds and intermediate tasks. Matched
+        // tasks outside the requested entrypoints may seed the search, but
+        // neither they nor unrequested tasks on the path to a requested task
+        // are selected as command entrypoints; only the requested tasks that
+        // depend on them are.
+        if let Some(entrypoints) = entrypoints {
+            dependents.retain(|task| entrypoints.contains(task));
+        } else {
+            for task in base_tasks.difference(&selected_base) {
+                dependents.remove(task);
+            }
         }
         result.extend(dependents);
     }
@@ -2334,6 +2340,100 @@ version = "0.1.0""#
         .unwrap();
 
         assert_eq!(selected, HashSet::from([app_test]));
+    }
+
+    /// Regression: unrequested dependent tasks on the path from a changed seed
+    /// to a requested entrypoint must not be selected as command entrypoints.
+    #[tokio::test]
+    async fn git_range_dependents_keep_unrequested_intermediate_tasks_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let app_prepare = TaskId::new("app", "prepare");
+        let app_build = TaskId::new("app", "build");
+        let app_test = TaskId::new("app", "test");
+        let engine = make_engine(
+            &[
+                (app_prepare.clone(), def_with_inputs(&["src/**"], false)),
+                (app_build.clone(), TaskDefinition::default()),
+                (app_test.clone(), def_with_inputs(&["tests/**"], false)),
+            ],
+            &[
+                (app_build.clone(), app_prepare.clone()),
+                (app_test.clone(), app_build.clone()),
+            ],
+        );
+        let changed_files = fixed_changed_files(&["packages/app/src/index.ts"]);
+        let selector: TargetSelector = "...[main]".parse().unwrap();
+        let entrypoints = HashSet::from([app_test.clone()]);
+        let context = super::TaskSelectorContext {
+            managed_setup: false,
+            global_deps: &[],
+            package_has_tag: &|_, _| false,
+            package_selections: &HashMap::new(),
+        };
+
+        let selected = super::resolve_selector_to_tasks(
+            &engine,
+            &selector,
+            &pkg_graph,
+            &changed_files,
+            root,
+            Some(&entrypoints),
+            &context,
+        )
+        .unwrap();
+
+        assert_eq!(
+            selected,
+            HashSet::from([app_test]),
+            "unrequested intermediate dependents must not be selected: {selected:?}"
+        );
+    }
+
+    /// Regression: an unrequested intermediate dependent is not selected when
+    /// no requested entrypoint depends on the changed seed.
+    #[tokio::test]
+    async fn git_range_dependents_select_no_unrequested_build_for_absent_test() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph(root, &["docs", "web"]).await;
+        let docs_build = TaskId::new("docs", "build");
+        let docs_prepare = TaskId::new("docs", "prepare");
+        let web_test = TaskId::new("web", "test");
+        let engine = make_engine(
+            &[
+                (docs_prepare.clone(), def_with_inputs(&["src/**"], false)),
+                (docs_build.clone(), TaskDefinition::default()),
+                (web_test.clone(), def_with_inputs(&["tests/**"], false)),
+            ],
+            &[(docs_build.clone(), docs_prepare.clone())],
+        );
+        let changed_files = fixed_changed_files(&["packages/docs/src/index.ts"]);
+        let selector: TargetSelector = "...[main]".parse().unwrap();
+        let entrypoints = HashSet::from([web_test]);
+        let context = super::TaskSelectorContext {
+            managed_setup: false,
+            global_deps: &[],
+            package_has_tag: &|_, _| false,
+            package_selections: &HashMap::new(),
+        };
+
+        let selected = super::resolve_selector_to_tasks(
+            &engine,
+            &selector,
+            &pkg_graph,
+            &changed_files,
+            root,
+            Some(&entrypoints),
+            &context,
+        )
+        .unwrap();
+
+        assert!(
+            selected.is_empty(),
+            "an unrequested intermediate build must not become a command entrypoint: {selected:?}"
+        );
     }
 
     #[tokio::test]
