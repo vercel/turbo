@@ -3419,3 +3419,69 @@ fn test_exact_dependency_version_is_not_a_caret_range() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn test_many_bundled_dependencies_resolve_in_closure() {
+    let n = 2_000usize;
+    let mut parent_deps = serde_json::Map::with_capacity(n);
+    let mut packages = serde_json::Map::with_capacity(n + 1);
+    for i in 0..n {
+        let dep = format!("dep-{i:05}");
+        parent_deps.insert(dep.clone(), serde_json::json!("1.0.0"));
+        packages.insert(
+            format!("parent/{dep}"),
+            serde_json::json!([
+                format!("{dep}@1.0.0"),
+                "",
+                { "bundled": true },
+                format!("sha512-{i}")
+            ]),
+        );
+    }
+    packages.insert(
+        "parent".to_string(),
+        serde_json::json!([
+            "parent@1.0.0",
+            "",
+            { "dependencies": parent_deps },
+            "sha512-parent"
+        ]),
+    );
+
+    let contents = serde_json::to_string(&serde_json::json!({
+        "lockfileVersion": 1,
+        "workspaces": {
+            "": { "name": "monorepo" },
+            "apps/web": {
+                "name": "web",
+                "version": "0.0.0",
+                "dependencies": { "parent": "1.0.0" }
+            }
+        },
+        "packages": packages
+    }))
+    .unwrap();
+
+    let lockfile = BunLockfile::from_str(&contents).unwrap();
+    let workspaces: std::collections::HashMap<String, std::collections::BTreeMap<String, String>> =
+        [(
+            "apps/web".to_string(),
+            [("parent".to_string(), "1.0.0".to_string())]
+                .into_iter()
+                .collect(),
+        )]
+        .into_iter()
+        .collect();
+
+    let closures = crate::all_transitive_closures_indexed(&lockfile, workspaces, false).unwrap();
+    let web_ids = &closures.closures["apps/web"];
+    assert_eq!(web_ids.len(), n + 1);
+
+    let resolved_keys: std::collections::HashSet<&str> = web_ids
+        .iter()
+        .map(|&id| closures.packages[id as usize].key.as_str())
+        .collect();
+    assert!(resolved_keys.contains("parent@1.0.0"));
+    assert!(resolved_keys.contains("dep-00000@1.0.0"));
+    assert!(resolved_keys.contains("dep-01999@1.0.0"));
+}
