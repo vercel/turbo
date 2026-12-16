@@ -934,41 +934,22 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
     Enter::Walk(WalkKey::Link(real.path))
 }
 
-struct ReplayBudget {
-    counted: std::collections::HashMap<PathBuf, u8>,
-    budget: usize,
-}
+/// How many directories along one replay route may have more than one link to
+/// follow. A sibling fanout at one directory is bounded by its input entries,
+/// while branching at repeated levels cannot multiply routes exponentially.
+const MAX_REPLAY_BRANCHES: usize = 1;
 
-/// Reports the entries a route the walk skipped ([`Enter::Skip`]) leads to,
-/// spelled the way that route spells them: the files of the directory it names
-/// and of the directories below them, and, with `dirs` (a walk of directories),
-/// those directories themselves. They are what an include or exclude filter of
-/// a consumer can tell from the route the walk kept (`src/a/shared` and
-/// `src/b/shared` are one directory and two spellings).
-///
-/// A link below the directory is reported as a directory of the walk, so a
-/// consumer that matches its path (a workspace glob, a project's `testDir`)
-/// still sees it. Replay also follows nested links to spell their descendants:
-/// a lexical exclusion can reject the route the walk kept while still matching
-/// the skipped alias path. Each distinct real directory contributes its entries
-/// to the replay's budget and every followed link spends one, so sibling fanout
-/// costs no more than the input it spells while repeated routes cannot build up
-/// an exponential traversal.
 fn replay(dir: &Path, depth: usize, dirs: bool, f: &mut dyn FnMut(&Path)) -> bool {
     let mut ancestors = HashSet::new();
-    let mut budget = ReplayBudget {
-        counted: std::collections::HashMap::new(),
-        budget: 0,
-    };
-    replay_inner(dir, depth, dirs, dir, &mut budget, &mut ancestors, f)
+    replay_inner(dir, depth, dirs, 0, 0, &mut ancestors, f)
 }
 
 fn replay_inner(
     dir: &Path,
     depth: usize,
     dirs: bool,
-    key: &Path,
-    budget: &mut ReplayBudget,
+    budget: usize,
+    branches: usize,
     ancestors: &mut HashSet<PathBuf>,
     f: &mut dyn FnMut(&Path),
 ) -> bool {
@@ -979,11 +960,14 @@ fn replay_inner(
     let Some(entries) = entries(dir) else {
         return false;
     };
-    let visits = budget.counted.entry(key.to_path_buf()).or_insert(0);
-    if *visits < 2 {
-        *visits += 1;
-        budget.budget += entries.len();
-    }
+    let budget = budget.saturating_add(entries.len());
+    let links = entries
+        .iter()
+        .filter(|e| e.dir && e.link && !skip_dir(&name_of(&e.path)))
+        .count();
+    let branch = links > 1;
+    let branch_limit = branch && branches >= MAX_REPLAY_BRANCHES;
+    let mut followed = 0usize;
     let mut truncated = false;
     for e in entries {
         if e.link {
@@ -997,7 +981,7 @@ fn replay_inner(
                 f(&e.path);
             }
             if e.link {
-                if budget.budget == 0 {
+                if budget == 0 || (branch_limit && followed > 0) {
                     continue;
                 }
                 let real = match active_for(&e.path) {
@@ -1006,16 +990,24 @@ fn replay_inner(
                     }
                     _ => std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone()),
                 };
-                let mut branch = ancestors.clone();
-                if !branch.insert(real.clone()) {
+                let mut branch_ancestors = ancestors.clone();
+                if !branch_ancestors.insert(real.clone()) {
                     continue;
                 }
-                budget.budget -= 1;
-                truncated |= replay_inner(&e.path, depth + 1, dirs, &real, budget, &mut branch, f);
+                followed += 1;
+                let next_branches = branches + usize::from(branch);
+                truncated |= replay_inner(
+                    &e.path,
+                    depth + 1,
+                    dirs,
+                    budget - 1,
+                    next_branches,
+                    &mut branch_ancestors,
+                    f,
+                );
                 continue;
             }
-            let child_key = key.join(name_of(&e.path).as_ref());
-            truncated |= replay_inner(&e.path, depth + 1, dirs, &child_key, budget, ancestors, f);
+            truncated |= replay_inner(&e.path, depth + 1, dirs, budget, branches, ancestors, f);
         } else if !dirs {
             f(&e.path);
         }

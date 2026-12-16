@@ -385,7 +385,7 @@ fn discover_keeps_a_package_on_a_second_sibling_chain() {
     write(
         &root,
         "package.json",
-        r#"{"workspaces":["packages/**","!packages/a/**","!packages/b/first/**"]}"#,
+        r#"{"workspaces":["packages/**","!packages/a/**","!packages/b/first/**","!packages/b/second/**"]}"#,
     );
     package(&root, "d5/pkg", "second-sibling-chain");
     for i in 0..=5 {
@@ -399,7 +399,7 @@ fn discover_keeps_a_package_on_a_second_sibling_chain() {
         .unwrap();
     }
     std::fs::create_dir_all(root.join("shared")).unwrap();
-    for sibling in ["first", "second"] {
+    for sibling in ["first", "second", "third"] {
         turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
     }
     std::fs::create_dir_all(root.join("packages")).unwrap();
