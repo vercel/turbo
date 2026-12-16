@@ -402,6 +402,7 @@ pub fn analyze(
             }
             let e = cx.base_image(&image_raw, &global, args);
             let computed = !e.known();
+            let from_why = unknown_reason(&e);
             let image = e.text;
             let mut state = State {
                 workdir: "/".into(),
@@ -423,9 +424,15 @@ pub fn analyze(
                 stage.deps.insert(j);
                 state = cx.copy_state(&states[j]);
             } else if computed {
-                // A computed base: maybe an earlier stage.
+                // A computed base: maybe an earlier stage, and inherited inputs
+                // cannot be narrowed to one stage's state.
+                stage.spec.uncertain(
+                    UncertaintyKind::ComputedSpecifier,
+                    format!("FROM `{image_raw}` uses {} (line {})", from_why, ins.line),
+                );
                 stage.deps.extend(0..index);
                 stage.spec.tool("docker", image.clone());
+                cx.whole_context(&mut stage.spec, "computed FROM");
             } else if lower != "scratch" && !image.is_empty() {
                 stage.spec.tool("docker", image.clone());
             }
@@ -449,10 +456,16 @@ pub fn analyze(
                     let v = match args.get(&k) {
                         Some(x) => x.clone(),
                         None => match default {
-                            Some(d) => match substitute(&d, &global, df.escape).arg_default() {
-                                Some(text) => dockerfile::VarValue::Known(text),
-                                None => dockerfile::VarValue::Unknown,
-                            },
+                            Some(d) => {
+                                let e = substitute(&d, &global, df.escape);
+                                if e.known() {
+                                    dockerfile::VarValue::Known(e.text)
+                                } else if e.nonempty {
+                                    dockerfile::VarValue::UnknownNonEmpty
+                                } else {
+                                    dockerfile::VarValue::Unknown
+                                }
+                            }
                             None => dockerfile::VarValue::Unset,
                         },
                     };
@@ -593,11 +606,16 @@ impl Cx<'_> {
                     let v = match args.get(&k) {
                         Some(x) => x.clone(),
                         None => match default {
-                            Some(d) => match substitute(&d, &state.vars, self.escape).arg_default()
-                            {
-                                Some(text) => dockerfile::VarValue::Known(text),
-                                None => dockerfile::VarValue::Unknown,
-                            },
+                            Some(d) => {
+                                let e = substitute(&d, &state.vars, self.escape);
+                                if e.known() {
+                                    dockerfile::VarValue::Known(e.text)
+                                } else if e.nonempty {
+                                    dockerfile::VarValue::UnknownNonEmpty
+                                } else {
+                                    dockerfile::VarValue::Unknown
+                                }
+                            }
                             None => global
                                 .get(&k)
                                 .cloned()
@@ -914,9 +932,11 @@ impl Cx<'_> {
                 format!("RUN in an unknown WORKDIR (line {})", ins.line),
             );
             self.whole_context(&mut stage.spec, "RUN in an unknown WORKDIR");
-            return;
         }
-        let repo_cwd = map_image_path(&mounts, &state.workdir);
+        let repo_cwd = state
+            .workdir_known
+            .then(|| map_image_path(&mounts, &state.workdir))
+            .flatten();
         let cwd = repo_cwd.clone().unwrap_or_else(|| self.ctx.to_path_buf());
         let env: BTreeMap<String, String> = state
             .vars
@@ -2126,6 +2146,118 @@ mod tests {
                 .any(|m| m.pattern == "**"),
             "{:?}",
             a.stages[0].spec.memberships
+        );
+    }
+
+    /// An overflowing ARG default keeps its non-empty fact too.
+    #[test]
+    fn an_overflowing_arg_default_keeps_nonempty_modifier_result() {
+        let root =
+            std::env::temp_dir().join(format!("turbo-docker-arg-nonempty-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let mut src = String::from("FROM alpine\nCOPY . /repo\nWORKDIR /repo\nENV A=x\n");
+        for _ in 0..16 {
+            src.push_str("ENV A=$A$A\n");
+        }
+        src.push_str("ENV A=${A}x\nARG B=$A\nENV TASK=${B:+build}\nRUN pnpm run $TASK\n");
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[0].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A pattern-removal modifier can empty a non-empty value, so the result
+    /// is not marked non-empty.
+    #[test]
+    fn a_removal_modifier_does_not_keep_nonempty() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let src = "FROM alpine\nENV A=x$MISSING\nENV B=${A##*}\nCOPY ${B:+src/}file /out\n";
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let details: Vec<&str> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.as_str())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("COPY source `${B:+src/}file` uses unknown B")),
+            "{details:?}"
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "**"),
+            "{:?}",
+            a.stages[0].spec.memberships
+        );
+    }
+
+    /// A RUN with an unknown WORKDIR still keeps cwd-independent task deps.
+    #[test]
+    fn a_run_in_unknown_workdir_keeps_cwd_independent_deps() {
+        let ws = Workspace::from_roots(
+            Path::new("/repo"),
+            vec!["apps/web".to_string(), "apps/api".to_string()],
+        );
+        let mut src = String::from("FROM alpine\nENV P=./\n");
+        for _ in 0..15 {
+            src.push_str("ENV P=$P$P\n");
+        }
+        src.push_str("WORKDIR /app/${P}../other\nRUN pnpm --filter @acme/api run build\n");
+        let a = analyze(
+            &ws,
+            Path::new("/repo/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/repo")),
+            &BuildVars::new(),
+        );
+        let spec = &a.stages[0].spec;
+        assert!(
+            spec.task_deps.iter().any(|d| matches!(
+                &d.target,
+                crate::spec::TaskRef::Package { package, name }
+                    if package == "@acme/api" && name == "build"
+            )),
+            "{:?}",
+            spec.task_deps
+        );
+        assert!(
+            spec.uncertainties
+                .iter()
+                .any(|u| u.detail.starts_with("RUN in an unknown WORKDIR")),
+            "{:?}",
+            spec.uncertainties
         );
     }
 

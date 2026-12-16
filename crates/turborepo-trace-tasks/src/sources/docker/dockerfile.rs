@@ -511,7 +511,11 @@ fn subst_into(
                     } else if let Some(w) = modifier.strip_prefix('+') {
                         subst_into(w, vars, escape, unknown, nonempty, depth + 1, out)
                     } else {
-                        *nonempty = true;
+                        // Pattern removal (`#`, `%`, `/`) can empty a
+                        // non-empty value; other unknown reads stay non-empty.
+                        if !modifier.starts_with(['#', '%', '/']) {
+                            *nonempty = true;
+                        }
                         unknown.push(name.to_string());
                         out.push(&format!("${{{inner}}}"))
                     }
