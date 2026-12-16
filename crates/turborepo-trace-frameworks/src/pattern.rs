@@ -585,12 +585,64 @@ pub fn glob_matches(glob: &str, path: &str) -> bool {
 /// of some descendant path (higher is more specific). `None` when `rel` is
 /// incompatible with the pattern's anchored prefix.
 pub fn prefix_rank(pattern: &str, rel: &str) -> Option<usize> {
-    let pat: Vec<&str> = pattern
-        .strip_prefix("./")
-        .unwrap_or(pattern)
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .collect();
+    expand_braces(pattern)
+        .iter()
+        .filter_map(|pat| prefix_rank_one(pat.strip_prefix("./").unwrap_or(pat), rel))
+        .max()
+}
+
+fn expand_braces(pattern: &str) -> Vec<String> {
+    let b = pattern.as_bytes();
+    let Some(open) = b.iter().position(|&c| c == b'{') else {
+        return vec![pattern.to_string()];
+    };
+    let mut depth = 0;
+    let mut close = None;
+    let mut commas = Vec::new();
+    for (i, &c) in b.iter().enumerate().skip(open) {
+        match c {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            b',' if depth == 1 => commas.push(i),
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return vec![pattern.to_string()];
+    };
+    if commas.is_empty() {
+        return vec![pattern.to_string()];
+    }
+    let mut bounds = Vec::with_capacity(commas.len() + 2);
+    bounds.push(open + 1);
+    bounds.extend(commas);
+    bounds.push(close);
+    let prefix = &pattern[..open];
+    let suffix = &pattern[close + 1..];
+    let mut out = Vec::new();
+    for w in bounds.windows(2) {
+        if out.len() >= 256 {
+            break;
+        }
+        let alt = &pattern[w[0]..w[1]];
+        for expanded in expand_braces(&format!("{prefix}{alt}{suffix}")) {
+            if out.len() >= 256 {
+                break;
+            }
+            out.push(expanded);
+        }
+    }
+    out
+}
+
+fn prefix_rank_one(pattern: &str, rel: &str) -> Option<usize> {
+    let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
     let rel: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
     let n = pat.len();
     let mut states = vec![false; n + 1];
