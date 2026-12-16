@@ -801,9 +801,94 @@ fn check(bytes: &[u8], name: &str) -> Result<std::ops::Range<usize>, ShardError>
 /// for it: it only detects damage, and anyone who can write a store file (a
 /// commit that adds `.turbo/trace`, a cache entry) can recompute it.
 fn validate(s: LoadedShard, name: &str) -> Result<LoadedShard, ShardError> {
-    rkyv::access::<ArchivedShard, rkyv::rancor::Error>(&s.buf[s.start..s.end])
+    let shard = rkyv::access::<ArchivedShard, rkyv::rancor::Error>(&s.buf[s.start..s.end])
         .map_err(|e| ShardError::Archive(name.into(), e.to_string()))?;
+    check_refs(shard).map_err(|e| ShardError::Archive(name.into(), e))?;
     Ok(s)
+}
+
+/// Checks every cross-table reference of a structurally valid archive: that a
+/// `u32` addresses an entry is no part of what `rkyv::access` proves, and the
+/// readers of a shard ([`crate::filereuse`] planning reuse, [`crate::compose`]
+/// and [`crate::build`]) index these tables directly. A shard that fails is
+/// read as a cache miss, so a crafted index retraces its package instead of
+/// panicking the build.
+fn check_refs(s: &ArchivedShard) -> Result<(), String> {
+    let out_of_range =
+        |table: &str, i: u32, len: usize| format!("{table} index {i} out of range ({len} entries)");
+    let all = |table: &str, ix: &rkyv::vec::ArchivedVec<rkyv::Archived<u32>>, len: usize| {
+        for i in ix.iter() {
+            if i.to_native() as usize >= len {
+                return Err(out_of_range(table, i.to_native(), len));
+            }
+        }
+        Ok(())
+    };
+    let one = |table: &str, i: u32, len: usize| {
+        if (i as usize) < len {
+            Ok(())
+        } else {
+            Err(out_of_range(table, i, len))
+        }
+    };
+    let files = s.files.len();
+    let probes = s.probes.len();
+    let memberships = s.memberships.len();
+    let configs = s.configs.len();
+    let found = s.obs.found.len();
+    let links = s.obs.links.len();
+    let details = s.details.len();
+    let groups = s.key_groups.len();
+
+    all("path_configs", &s.path_configs, configs)?;
+    all("hub_members", &s.hub_members, memberships)?;
+    all("key_only", &s.key_only, memberships)?;
+    for f in s.tests.iter() {
+        one("tests[].file", f.file.to_native(), files)?;
+    }
+    for t in s.tasks.iter() {
+        one("tasks[].file", t.file.to_native(), files)?;
+    }
+    for h in s.hubs.iter() {
+        one("hubs[].file", h.file.to_native(), files)?;
+    }
+    for p in s.parts.iter() {
+        one("parts[].file", p.file.to_native(), files)?;
+    }
+    for g in s.key_groups.iter() {
+        all("key_groups[].probes", &g.probes, probes)?;
+        all("key_groups[].memberships", &g.memberships, memberships)?;
+        all("key_groups[].configs", &g.configs, configs)?;
+        all("key_groups[].links", &g.links, links)?;
+    }
+    for f in s.files.iter() {
+        all("files[].key_configs", &f.key_configs, configs)?;
+        all("files[].key_groups", &f.key_groups, groups)?;
+        all("files[].found", &f.found, found)?;
+        all("files[].links", &f.links, links)?;
+        for u in f.uncertainties.iter() {
+            one(
+                "files[].uncertainties[].detail",
+                u.detail.to_native(),
+                details,
+            )?;
+        }
+        for r in f.refs.iter() {
+            all("refs[].probes", &r.probes, probes)?;
+            all("refs[].memberships", &r.memberships, memberships)?;
+            all("refs[].configs", &r.configs, configs)?;
+            for e in r.edges.iter() {
+                if let ArchivedTargetRec::File(t) = &e.target {
+                    one("edges[].target", t.to_native(), files)?;
+                }
+            }
+        }
+    }
+    let states = &s.obs.states;
+    for p in states.probes.iter() {
+        one("states.probes[].probe", p.probe.to_native(), probes)?;
+    }
+    Ok(())
 }
 
 /// Parses shard file bytes.
