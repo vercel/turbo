@@ -2869,10 +2869,13 @@ mod random {
 
     /// `cases` random cases. Failing cases are written where proptest derives
     /// them for this module (`tests/proptest-regressions/cutoff.txt`), which
-    /// is checked in: every later run replays them first.
+    /// is checked in: every later run replays them first. `proptest!` fills
+    /// `source_file` in at the macro's site, and the gate run below builds its
+    /// runner by hand, so the config carries the file for both.
     fn config(cases: u32) -> Config {
         Config {
             cases,
+            source_file: Some(file!()),
             ..Config::default()
         }
     }
