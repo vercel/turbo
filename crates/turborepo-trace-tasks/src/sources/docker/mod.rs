@@ -613,7 +613,10 @@ impl Cx<'_> {
                         let e = substitute(&v, &state.vars, self.escape);
                         let v = if e.known() {
                             dockerfile::VarValue::Known(e.text)
-                        } else if e.overflow {
+                        } else if e.overflow && e.unknown.is_empty() {
+                            // Only overflowing real text proves non-emptiness;
+                            // overflowing placeholders for an unknown variable
+                            // can still expand to the empty string.
                             dockerfile::VarValue::UnknownNonEmpty
                         } else {
                             dockerfile::VarValue::Unknown
@@ -2087,6 +2090,44 @@ mod tests {
             "{deps:?}"
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Overflow caused by unknown-variable placeholders does not prove the
+    /// value non-empty: `${B:+src/}file` must stay unknown.
+    #[test]
+    fn placeholder_overflow_does_not_resolve_a_nonempty_modifier() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let mut src = String::from("FROM alpine\nARG A\nENV B=");
+        src.push_str(&"$A".repeat(16_385));
+        src.push_str("\nCOPY ${B:+src/}file /out\n");
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let details: Vec<String> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.chars().take(64).collect())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("COPY source `${B:+src/}file` uses unknown B")),
+            "{details:?}"
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "**"),
+            "{:?}",
+            a.stages[0].spec.memberships
+        );
     }
 
     /// A budget-dropped variable feeding an `ARG` default leaves the `ARG`
