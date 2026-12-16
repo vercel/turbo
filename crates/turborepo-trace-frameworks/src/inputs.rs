@@ -767,11 +767,14 @@ impl TestDiscovery {
         let m = self.matcher();
         let mut out = Vec::new();
         for r in &self.roots {
-            crate::fsx::walk_files(r, &mut |p| {
+            let mut visit = |p: &Path| {
                 if m.is_test(p) {
                     out.push(p.to_path_buf());
                 }
-            });
+            };
+            if !crate::fsx::walk_files(r, &mut visit) {
+                crate::fsx::walk_real_files(r, &mut visit);
+            }
         }
         out.sort();
         out.dedup();

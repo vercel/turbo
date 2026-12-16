@@ -287,7 +287,7 @@ impl Framework for GoTest {
         if td.fx_is_dir() {
             let mut n = 0usize;
             let mut truncated = false;
-            fsx::walk_files(&td, &mut |p| {
+            let mut visit = |p: &Path| {
                 if n < MAX_TESTDATA {
                     out.entries.push(InputRef {
                         role: InputRole::TestData,
@@ -297,7 +297,11 @@ impl Framework for GoTest {
                     truncated = true;
                 }
                 n += 1;
-            });
+            };
+            if !fsx::walk_files(&td, &mut visit) {
+                fsx::walk_real_files(&td, &mut visit);
+                truncated = true;
+            }
             if truncated {
                 out.uncertainties.push(FrameworkUncertainty {
                     kind: UncertaintyKind::PatternTooBroad,

@@ -731,12 +731,15 @@ fn name_of(p: &Path) -> std::borrow::Cow<'_, str> {
 /// directory is followed, as before; a listing does not go through one, so the
 /// link is asked about and every directory behind it is logged by its own
 /// entries ([`listed_behind`]).
-pub fn walk_files(root: &Path, f: &mut dyn FnMut(&Path)) {
+/// Calls `f` for every file under `root`, skipping [`skip_dir`]s. Returns
+/// whether the walk was complete (`false` when the replay budget or depth
+/// stopped it early).
+pub fn walk_files(root: &Path, f: &mut dyn FnMut(&Path)) -> bool {
     if active_for(root).is_err() {
-        return;
+        return true;
     }
     listed(root, "**");
-    walk(root, 0, false, &mut Entered::new(), f);
+    !walk(root, 0, false, &mut Entered::new(), f)
 }
 
 fn walk(
@@ -934,25 +937,54 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
     Enter::Walk(WalkKey::Link(real.path))
 }
 
-/// How many directories along one replay route may have more than one link to
-/// follow. A sibling fanout at one directory is bounded by its input entries,
-/// while branching at repeated levels cannot multiply routes exponentially. Two
-/// levels are what a workspace tree with two chained alias fanouts needs: an
-/// exclusion can reject the route the walk kept, and a dead-end link can sort
-/// ahead of the one that leads to the package.
-const MAX_REPLAY_BRANCHES: usize = 2;
+struct ReplayBudget {
+    /// Canonical directories whose entries were credited to this replay, and
+    /// how many times (up to two routes may credit a shared directory).
+    counted: std::collections::HashMap<PathBuf, u8>,
+    budget: usize,
+}
 
+/// The real directory behind `path`, for the replay budget.
+fn real_dir(path: &Path) -> PathBuf {
+    match active_for(path) {
+        Ok(Some(fs)) => turborepo_trace_core::record::pause(|| fs.canonicalize(path).path),
+        _ => std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+    }
+}
+
+/// Reports the entries a route the walk skipped ([`Enter::Skip`]) leads to,
+/// spelled the way that route spells them: the files of the directory it names
+/// and of the directories below them, and, with `dirs` (a walk of directories),
+/// those directories themselves. They are what an include or exclude filter of
+/// a consumer can tell from the route the walk kept (`src/a/shared` and
+/// `src/b/shared` are one directory and two spellings).
+///
+/// A link below the directory is reported as a directory of the walk, so a
+/// consumer that matches its path (a workspace glob, a project's `testDir`)
+/// still sees it. Replay also follows nested links to spell their descendants:
+/// a lexical exclusion can reject the route the walk kept while still matching
+/// the skipped alias path. The replay has one work budget keyed by canonical
+/// directories (ordinary children included): each distinct real directory
+/// contributes its entries, and every followed link spends one. Sibling fanout
+/// at one directory therefore costs no more than its input entries, while
+/// repeated fanout through links or ordinary children cannot multiply routes
+/// exponentially. A link the budget cannot follow marks the replay truncated.
 fn replay(dir: &Path, depth: usize, dirs: bool, f: &mut dyn FnMut(&Path)) -> bool {
     let mut ancestors = HashSet::new();
-    replay_inner(dir, depth, dirs, 0, 0, &mut ancestors, f)
+    let mut budget = ReplayBudget {
+        counted: std::collections::HashMap::new(),
+        budget: 0,
+    };
+    let key = real_dir(dir);
+    replay_inner(dir, depth, dirs, &key, &mut budget, &mut ancestors, f)
 }
 
 fn replay_inner(
     dir: &Path,
     depth: usize,
     dirs: bool,
-    budget: usize,
-    branches: usize,
+    key: &Path,
+    budget: &mut ReplayBudget,
     ancestors: &mut HashSet<PathBuf>,
     f: &mut dyn FnMut(&Path),
 ) -> bool {
@@ -963,14 +995,11 @@ fn replay_inner(
     let Some(entries) = entries(dir) else {
         return false;
     };
-    let budget = budget.saturating_add(entries.len());
-    let links = entries
-        .iter()
-        .filter(|e| e.dir && e.link && !skip_dir(&name_of(&e.path)))
-        .count();
-    let branch = links > 1;
-    let branch_limit = branch && branches >= MAX_REPLAY_BRANCHES;
-    let mut followed = 0usize;
+    let visits = budget.counted.entry(key.to_path_buf()).or_insert(0);
+    if *visits < 2 {
+        *visits += 1;
+        budget.budget = budget.budget.saturating_add(entries.len());
+    }
     let mut truncated = false;
     for e in entries {
         if e.link {
@@ -984,33 +1013,21 @@ fn replay_inner(
                 f(&e.path);
             }
             if e.link {
-                if budget == 0 || (branch_limit && followed > 0) {
+                if budget.budget == 0 {
+                    truncated = true;
                     continue;
                 }
-                let real = match active_for(&e.path) {
-                    Ok(Some(fs)) => {
-                        turborepo_trace_core::record::pause(|| fs.canonicalize(&e.path).path)
-                    }
-                    _ => std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone()),
-                };
-                let mut branch_ancestors = ancestors.clone();
-                if !branch_ancestors.insert(real.clone()) {
+                let real = real_dir(&e.path);
+                let mut branch = ancestors.clone();
+                if !branch.insert(real.clone()) {
                     continue;
                 }
-                followed += 1;
-                let next_branches = branches + usize::from(branch);
-                truncated |= replay_inner(
-                    &e.path,
-                    depth + 1,
-                    dirs,
-                    budget - 1,
-                    next_branches,
-                    &mut branch_ancestors,
-                    f,
-                );
+                budget.budget -= 1;
+                truncated |= replay_inner(&e.path, depth + 1, dirs, &real, budget, &mut branch, f);
                 continue;
             }
-            truncated |= replay_inner(&e.path, depth + 1, dirs, budget, branches, ancestors, f);
+            let child_key = key.join(name_of(&e.path).as_ref());
+            truncated |= replay_inner(&e.path, depth + 1, dirs, &child_key, budget, ancestors, f);
         } else if !dirs {
             f(&e.path);
         }
@@ -1019,13 +1036,14 @@ fn replay_inner(
 }
 
 /// Calls `f` for every directory under `root` (including `root`), skipping
-/// [`skip_dir`]s. Logged like [`walk_files`].
-pub fn walk_dirs(root: &Path, f: &mut dyn FnMut(&Path)) {
+/// [`skip_dir`]s. Logged like [`walk_files`]. Returns whether the walk was
+/// complete (`false` when the replay budget or depth stopped it early).
+pub fn walk_dirs(root: &Path, f: &mut dyn FnMut(&Path)) -> bool {
     if !is_dir(root) {
-        return;
+        return true;
     }
     listed(root, "**");
-    walk_dirs_inner(root, 0, false, &mut Entered::new(), f);
+    !walk_dirs_inner(root, 0, false, &mut Entered::new(), f)
 }
 
 fn walk_dirs_inner(
@@ -1080,6 +1098,59 @@ fn walk_dirs_inner(
         }
     }
     truncated
+}
+
+/// Calls `f` for every real directory under `root` without following symbolic
+/// links, skipping [`skip_dir`]s. Bounded by the real tree; a conservative
+/// fallback when a bounded walk is incomplete.
+pub fn walk_real_dirs(root: &Path, f: &mut dyn FnMut(&Path)) {
+    fn go(dir: &Path, depth: usize, f: &mut dyn FnMut(&Path)) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        f(dir);
+        let Some(entries) = entries(dir) else {
+            return;
+        };
+        for e in entries {
+            if e.dir && !e.link && !skip_dir(&name_of(&e.path)) {
+                go(&e.path, depth + 1, f);
+            }
+        }
+    }
+    if !is_dir(root) {
+        return;
+    }
+    listed(root, "**");
+    go(root, 0, f);
+}
+
+/// Calls `f` for every real file under `root` without following symbolic links
+/// to directories, skipping [`skip_dir`]s. Bounded by the real tree; a
+/// conservative fallback when a bounded walk is incomplete.
+pub fn walk_real_files(root: &Path, f: &mut dyn FnMut(&Path)) {
+    fn go(dir: &Path, depth: usize, f: &mut dyn FnMut(&Path)) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let Some(entries) = entries(dir) else {
+            return;
+        };
+        for e in entries {
+            if e.dir {
+                if !e.link && !skip_dir(&name_of(&e.path)) {
+                    go(&e.path, depth + 1, f);
+                }
+            } else {
+                f(&e.path);
+            }
+        }
+    }
+    if !is_dir(root) {
+        return;
+    }
+    listed(root, "**");
+    go(root, 0, f);
 }
 
 /// How the glob library of a runner treats a symbolic link to a directory on
@@ -1316,7 +1387,8 @@ pub fn walk_files_matching(root: &Path, pattern: &str, f: &mut dyn FnMut(&Path))
     }
     let Some(want) = Wanted::new(pattern, Links::Skip) else {
         // No pattern of a listing: every file, logged as such.
-        return walk_files(root, f);
+        walk_files(root, f);
+        return;
     };
     listed(root, pattern);
     matching(want.at(root), &want, &mut |e| {
@@ -1762,6 +1834,44 @@ mod tests {
             "{}",
             dirs.len()
         );
+    }
+
+    /// Two ordinary child directories per real level, each with one link to the
+    /// next level, must not multiply replay work through ordinary children.
+    #[test]
+    fn a_walk_bounds_ordinary_child_fanout() {
+        const DEPTH: usize = 18;
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        let level = |i: usize| t.join(format!("src/l{i}"));
+        for i in 0..=DEPTH {
+            std::fs::create_dir_all(level(i)).unwrap();
+        }
+        touch(&t, &format!("src/l{DEPTH}/a.css"));
+        for i in 0..DEPTH {
+            for branch in ["x", "y"] {
+                let d = level(i).join(branch);
+                std::fs::create_dir_all(&d).unwrap();
+                turborepo_trace_core::os::symlink(format!("../../l{}", i + 1), d.join("next"))
+                    .unwrap();
+            }
+        }
+        let fs = Arc::new(DirCache::new());
+        let mut css = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&t.join("src"), &mut |p| {
+                if p.extension().is_some_and(|e| e == "css") {
+                    css.push(p.to_path_buf());
+                }
+            });
+        });
+        assert!(
+            css.contains(&level(DEPTH).join("a.css")),
+            "{} files",
+            css.len()
+        );
+        let bound = 2 * (MAX_DEPTH + 1) * (DEPTH + 1);
+        assert!(css.len() <= bound, "{} > {bound}", css.len());
     }
 
     /// A consumer of a walk filters the paths it is handed by their spelling,

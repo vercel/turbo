@@ -357,6 +357,7 @@ impl Workspace {
             patterns.iter().partition(|p| p.starts_with('!'));
         let exclude: Vec<String> = exclude.iter().map(|p| norm_rel(&p[1..])).collect();
         let mut rels = Vec::new();
+        let mut truncated = false;
         for pat in include {
             let pat = norm_rel(pat);
             let (prefix, _) = crate::glob::split_static_prefix(&pat);
@@ -365,7 +366,7 @@ impl Workspace {
             } else {
                 root.join(prefix)
             };
-            fsx::walk_dirs(&base, &mut |d| {
+            truncated |= !fsx::walk_dirs(&base, &mut |d| {
                 let Ok(rel) = d.strip_prefix(root) else {
                     return;
                 };
@@ -374,6 +375,23 @@ impl Workspace {
                     return;
                 }
                 if exclude.iter().any(|e| crate::glob::matches(e, &rel)) {
+                    return;
+                }
+                if fsx::is_file(&d.join("package.json")) {
+                    rels.push(rel);
+                }
+            });
+        }
+        if truncated {
+            // A bounded walk could not finish replaying alias paths. Keep every
+            // real package directory as a conservative fallback: extra packages
+            // are safe, a missing package would lose its tests and tasks.
+            fsx::walk_real_dirs(root, &mut |d| {
+                let Ok(rel) = d.strip_prefix(root) else {
+                    return;
+                };
+                let rel = rel.to_string_lossy().replace('\\', "/");
+                if rel.is_empty() {
                     return;
                 }
                 if fsx::is_file(&d.join("package.json")) {

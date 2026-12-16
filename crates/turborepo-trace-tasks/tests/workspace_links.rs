@@ -440,3 +440,56 @@ fn discover_keeps_a_package_a_replay_branches_twice_to_reach() {
     let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
     assert!(ws.package("two-branches").is_some(), "{found:?}");
 }
+
+#[test]
+fn discover_keeps_a_package_a_replay_branches_three_times_to_reach() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    write(
+        &root,
+        "package.json",
+        r#"{"workspaces":["packages/**","!packages/a/**"]}"#,
+    );
+    package(&root, "actual/pkg", "three-branches");
+    for d in ["empty", "shared", "mid", "deeper"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    turborepo_trace_core::os::symlink("../empty", root.join("shared/first")).unwrap();
+    turborepo_trace_core::os::symlink("../mid", root.join("shared/second")).unwrap();
+    turborepo_trace_core::os::symlink("../empty", root.join("mid/first")).unwrap();
+    turborepo_trace_core::os::symlink("../deeper", root.join("mid/second")).unwrap();
+    turborepo_trace_core::os::symlink("../empty", root.join("deeper/first")).unwrap();
+    turborepo_trace_core::os::symlink("../actual", root.join("deeper/second")).unwrap();
+    std::fs::create_dir_all(root.join("packages")).unwrap();
+    for alias in ["a", "b"] {
+        turborepo_trace_core::os::symlink("../shared", root.join(format!("packages/{alias}")))
+            .unwrap();
+    }
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(ws.package("three-branches").is_some(), "{found:?}");
+}
+
+#[test]
+fn discover_falls_back_to_real_package_when_alias_walk_is_incomplete() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    write(
+        &root,
+        "package.json",
+        r#"{"workspaces":["packages/**","!packages/a/**"]}"#,
+    );
+    package(&root, "actual/pkg", "fallback-package");
+    // A directory tree deeper than the walk depth makes the bounded walk
+    // incomplete; the real package directory is kept conservatively.
+    let mut deep = root.join("packages");
+    for _ in 0..70 {
+        deep = deep.join("d");
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(ws.package("fallback-package").is_some(), "{found:?}");
+}

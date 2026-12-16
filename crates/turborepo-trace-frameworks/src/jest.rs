@@ -175,11 +175,16 @@ impl Framework for Jest {
 
     fn discover(&self, root: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        fsx::walk_dirs(root, &mut |d| {
+        let mut visit = |d: &Path| {
             if let Some(c) = config_in_dir(d) {
                 out.push(c);
             }
-        });
+        };
+        if !fsx::walk_dirs(root, &mut visit) {
+            fsx::walk_real_dirs(root, &mut visit);
+            out.sort();
+            out.dedup();
+        }
         out
     }
 
@@ -547,7 +552,10 @@ fn finds_a_test(d: &TestDiscovery) -> bool {
         if found {
             break;
         }
-        fsx::walk_files(r, &mut |p| found = found || m.is_test(p));
+        let mut visit = |p: &Path| found = found || m.is_test(p);
+        if !fsx::walk_files(r, &mut visit) {
+            fsx::walk_real_files(r, &mut visit);
+        }
     }
     found
 }

@@ -819,7 +819,7 @@ fn app_dir(build: &NextBuild) -> Option<String> {
 fn public_files(build: &NextBuild) -> BTreeMap<String, String> {
     let dir = build.project.join("public");
     let mut out = BTreeMap::new();
-    crate::fsx::walk_files(&dir, &mut |p| {
+    let mut visit = |p: &std::path::Path| {
         let Ok(rel) = p.strip_prefix(&dir) else {
             return;
         };
@@ -827,7 +827,10 @@ fn public_files(build: &NextBuild) -> BTreeMap<String, String> {
         if let Ok(bytes) = crate::fsx::read(p) {
             out.insert(rel, hash_hex(&bytes));
         }
-    });
+    };
+    if !crate::fsx::walk_files(&dir, &mut visit) {
+        crate::fsx::walk_real_files(&dir, &mut visit);
+    }
     out
 }
 

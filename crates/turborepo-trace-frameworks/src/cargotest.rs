@@ -291,7 +291,7 @@ impl Framework for CargoTest {
 
     fn discover(&self, root: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        fsx::walk_dirs(root, &mut |d| {
+        let mut visit = |d: &Path| {
             if d.components()
                 .any(|c| matches!(c.as_os_str().to_str(), Some("target" | "vendor")))
             {
@@ -301,8 +301,12 @@ impl Framework for CargoTest {
             if m.fx_is_file() && is_package_manifest(&m) {
                 out.push(m);
             }
-        });
+        };
+        if !fsx::walk_dirs(root, &mut visit) {
+            fsx::walk_real_dirs(root, &mut visit);
+        }
         out.sort();
+        out.dedup();
         out
     }
 
