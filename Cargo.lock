@@ -9539,6 +9539,7 @@ dependencies = [
  "oxc_resolver 11.24.3",
  "oxc_semantic",
  "oxc_span",
+ "oxc_syntax",
  "serde_json",
  "smallvec",
  "tempfile",

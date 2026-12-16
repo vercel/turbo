@@ -343,6 +343,140 @@ fn facts_are_opt_in() {
     assert!(ex.facts.is_empty());
 }
 
+/// A chain of top-level functions that ends in a computed environment read.
+/// Discovery follows the calls up the chain; following one link per round over
+/// every body is cubic in the number of functions.
+#[test]
+fn a_delegation_chain_is_not_rescanned() {
+    let n = 1500;
+    let mut src = String::new();
+    for i in 0..n {
+        src.push_str(&format!(
+            "function f{i}(k: string): string {{ return f{}(k); }}\n",
+            i + 1
+        ));
+    }
+    src.push_str(&format!(
+        "function f{n}(k: string): string {{ return process.env[k] ?? 'none'; }}\nexport function \
+         read(k: string): string {{ return f0(k); }}\n"
+    ));
+    let start = std::time::Instant::now();
+    let _ = facts("chain.ts", &src);
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_secs() < 20, "{elapsed:?}");
+}
+
+/// The call chain is followed across more than one function, and a function
+/// past the file's discovery budget is still a candidate, so the helper at the
+/// head of the chain is found.
+#[test]
+fn helper_discovery_follows_calls_through_the_budget() {
+    let short = "function inner(k: string): string { return process.env[k]; }\nfunction mid(k: \
+                 string): string { return inner(k); }\nexport function read(k: string): string { \
+                 return mid(k); }\n";
+    assert_eq!(
+        helper(&facts("chain.ts", short), "read").map(|v| v.alts.clone()),
+        Some(vec![term(
+            EnvBase::Str,
+            vec![EnvPart::Var(EnvName::Arg(0))]
+        )])
+    );
+    let mut deep = String::from("export function read(k: string): string { return f4200(k); }\n");
+    for i in 0..4200 {
+        deep.push_str(&format!(
+            "function f{i}(k: string): string {{ return f{}(k); }}\n",
+            i + 1
+        ));
+    }
+    deep.push_str("function f4200(k: string): string { return process.env[k]; }\n");
+    let start = std::time::Instant::now();
+    let fs = facts("deep.ts", &deep);
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_secs() < 20, "{elapsed:?}");
+    assert_eq!(
+        helper(&fs, "read").map(|v| v.alts.clone()),
+        Some(vec![term(
+            EnvBase::Str,
+            vec![EnvPart::Var(EnvName::Arg(0))]
+        )])
+    );
+}
+
+/// Thousands of declarations of one name cost discovery no more than the same
+/// file with every declaration named apart: each is one caller of the name,
+/// not an edge to every declaration that has it.
+#[test]
+fn same_named_functions_do_not_multiply_edges() {
+    let file = |same: bool| {
+        let mut src = String::new();
+        for i in 0..20_000 {
+            let name = if same {
+                String::from("samefn")
+            } else {
+                format!("f{i:05}")
+            };
+            src.push_str(&format!("function {name}(): string;\n"));
+        }
+        src.push_str(if same {
+            "function samefn(): string { return process.env[x] ?? 'none'; }\nexport function \
+             read(x: string): string { return samefn(x); }\n"
+        } else {
+            "function impl(): string { return process.env[x] ?? 'none'; }\nexport function read(x: \
+             string): string { return impl(x); }\n"
+        });
+        src
+    };
+    let timed = |src: &str| {
+        let start = std::time::Instant::now();
+        let _ = facts("overloads.ts", src);
+        start.elapsed()
+    };
+    let same = timed(&file(true));
+    let apart = timed(&file(false));
+    assert!(
+        same < apart * 3 + std::time::Duration::from_secs(1),
+        "same-named {same:?}, named apart {apart:?}"
+    );
+}
+
+/// A delegating function with a non-ASCII name is followed like any other.
+#[test]
+fn helper_discovery_follows_a_unicode_name() {
+    let fs = facts(
+        "uni.ts",
+        "function 読む(k: string): string { return process.env[k] ?? 'none'; }\nexport function \
+         read(k: string): string { return 読む(k); }\n",
+    );
+    assert_eq!(
+        helper(&fs, "read").map(|v| v.alts.clone()),
+        Some(vec![
+            term(EnvBase::Str, vec![EnvPart::Var(EnvName::Arg(0))]),
+            lit("none"),
+        ])
+    );
+}
+
+/// JavaScript identifiers may continue with combining marks and joiners; the
+/// backward callee scan has to keep all of them.
+#[test]
+fn helper_discovery_follows_unicode_marks_and_joiners() {
+    for callee in ["read\u{0301}", "read\u{200c}", "read\u{200d}"] {
+        let src = format!(
+            "function {callee}(k: string): string {{ return process.env[k] ?? 'none'; }}\nexport \
+             function read(k: string): string {{ return {callee}(k); }}\n"
+        );
+        let fs = facts("uni.ts", &src);
+        assert_eq!(
+            helper(&fs, "read").map(|v| v.alts.clone()),
+            Some(vec![
+                term(EnvBase::Str, vec![EnvPart::Var(EnvName::Arg(0))]),
+                lit("none"),
+            ]),
+            "callee {callee:?}"
+        );
+    }
+}
+
 /// Repeated candidate variable names in one call are evaluated once rather than
 /// per argument pair.
 #[test]
