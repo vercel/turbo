@@ -501,10 +501,17 @@ impl Lexer {
             output_option_value: false,
         };
         let mut words = Vec::new();
+        let mut previous_is_option = false;
         let result = loop {
+            lx.output_option_value = previous_is_option;
             match lx.next(env) {
-                Tok::Word { word, .. } => words.push(word),
-                Tok::Sep(_) => {}
+                Tok::Word { word, .. } => {
+                    previous_is_option = is_output_option(&word.text);
+                    words.push(word);
+                }
+                Tok::Sep(_) => {
+                    previous_is_option = false;
+                }
                 Tok::Eof => break Some(words),
                 _ => break None,
             }
@@ -1888,6 +1895,19 @@ mod tests {
         let r = p(&src);
         let c = r.commands.last().unwrap();
         assert_eq!(c.argv[3].text, long_dest);
+        assert!(!c.argv[3].dynamic);
+
+        let nested = format!("dist/{}", "build output/".repeat(24));
+        let mut src = format!("A={}", "x".repeat(4096));
+        for _ in 0..17 {
+            src.push_str("; echo $A");
+        }
+        src.push_str(&format!(
+            "; O=\"{nested}\"; cmd=(tsc src/index.ts --outDir \"$O\"); \"${{cmd[@]}}\""
+        ));
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.argv[3].text, nested);
         assert!(!c.argv[3].dynamic);
     }
 
