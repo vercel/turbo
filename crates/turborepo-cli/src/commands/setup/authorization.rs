@@ -306,7 +306,9 @@ fn check_host_request_matches_recorded(
         .iter()
         .filter(|tool| lock.tools().contains_key(tool.id()))
         .collect();
-    if recorded.ids() != expected {
+    // Setup may have provisioned some of the requested tools. Never switch
+    // to a newly available host binary during run or exec.
+    if !recorded.ids().is_subset(&expected) {
         return Err(Error::HostToolsMismatch);
     }
     Ok(())

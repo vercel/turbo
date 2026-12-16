@@ -303,17 +303,11 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
     // Re-verification succeeds while binaries match.
     probed.verify_all().unwrap();
 
-    // A host Node carrying a different npm than the locked bundled npm fails
-    // fast instead of running an npm other than the pinned one.
+    // A bundled npm mismatch only disqualifies Node, not the other host tools.
     write_stub(bin.path(), "npm", "echo 10.9.3");
-    assert!(matches!(
-        probe_active_for_lock(&sources, &lock, &config, &[]),
-        Err(Error::BundledNpmMismatch {
-            ref actual,
-            ref expected,
-            ..
-        }) if actual == "10.9.3" && expected == "10.9.2"
-    ));
+    let mixed = probe_active_for_lock(&sources, &lock, &config, &[]).unwrap();
+    assert!(!mixed.contains("node"));
+    assert!(mixed.contains("go") && mixed.contains("python") && mixed.contains("rust"));
     // Re-verification notices npm upgraded in place, too.
     assert!(matches!(
         probed.verify_all(),
@@ -349,7 +343,7 @@ fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
 
 #[cfg(unix)]
 #[test]
-fn incompatible_host_versions_and_missing_binaries_fail_fast() {
+fn incompatible_missing_and_unusable_hosts_leave_tools_managed() {
     let bin = tempfile::tempdir().unwrap();
     write_stub(bin.path(), "node", "echo v20.18.0");
     write_stub(bin.path(), "python3", "echo 'Python 3.12.6'");
@@ -449,34 +443,20 @@ fn incompatible_host_versions_and_missing_binaries_fail_fast() {
     )
     .unwrap();
 
-    for (id, expected_tool) in [
-        ("node", HostTool::Node),
-        ("python", HostTool::Python),
-        ("go", HostTool::Go),
-        ("rust", HostTool::Rust),
-    ] {
-        let config = HostToolConfig::with_path(
-            HostToolSet::parse(id).unwrap(),
-            Some(bin.path().as_os_str().to_owned()),
-        );
-        let err = probe_active_for_lock(&sources, &lock, &config, &[]).unwrap_err();
-        assert!(
-            matches!(err, Error::Incompatible { tool, .. } if tool == expected_tool),
-            "{id}: {err:?}"
-        );
-    }
-
-    // Missing binary on empty PATH fails fast with Error::Missing.
-    let empty_dir = tempfile::tempdir().unwrap();
     let config = HostToolConfig::with_path(
-        HostToolSet::parse("node").unwrap(),
-        Some(empty_dir.path().as_os_str().to_owned()),
+        HostToolSet::parse("node,python,go,rust").unwrap(),
+        Some(bin.path().as_os_str().to_owned()),
     );
-    assert!(matches!(
-        probe_active_for_lock(&sources, &lock, &config, &[]),
-        Err(Error::Missing {
-            tool: HostTool::Node,
-            binary: "node"
-        })
-    ));
+    assert!(
+        probe_active_for_lock(&sources, &lock, &config, &[])
+            .unwrap()
+            .is_empty()
+    );
+
+    // A rustup proxy can be present without the requested nightly installed.
+    write_stub(bin.path(), "rustc", "exit 1");
+    fs::remove_file(bin.path().join("python3")).unwrap();
+    write_stub(bin.path(), "node", "echo v22.12.0");
+    let mixed = probe_active_for_lock(&sources, &lock, &config, &[]).unwrap();
+    assert_eq!(mixed.ids(), [HostTool::Node].into());
 }

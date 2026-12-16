@@ -852,8 +852,7 @@ pub(super) fn run(
         } else {
             "frozen mode requires turbo.lock"
         }))?;
-    // Probe active host tools before provisioning or downloading anything so
-    // missing or incompatible host binaries fail fast.
+    // Only skip provisioning for tools the host can supply.
     let mut exclude_dirs = vec![root.join(".turbo/bin")];
     if let Some(store) = &tool_store {
         exclude_dirs.push(store.clone());
