@@ -307,6 +307,12 @@ pub fn analyze_package(ws: &Workspace, pkg: &Package, opts: &Options) -> Vec<Tas
                 for line in &d.lines {
                     lines.push(line.clone());
                     let parsed = shell::parse(line, &d.cwd, &env);
+                    if parsed.expansion_budget_exhausted {
+                        // Expansions past the budget stay dynamic, so a later path
+                        // can disappear even outside this package. Cover the
+                        // repository rather than only the package.
+                        spec.membership(ws.root.clone(), "**", "shell expansion budget exhausted");
+                    }
                     if !parsed.uncertainties.is_empty() {
                         // Skipped constructs (`case`, `eval`, functions) may run anything.
                         spec.membership(pkg.dir.clone(), "**", "unsupported shell syntax");

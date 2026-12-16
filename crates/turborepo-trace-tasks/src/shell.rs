@@ -25,9 +25,11 @@
 //! The parser never panics on any input and never executes anything.
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use turborepo_trace_core::UncertaintyKind;
@@ -51,6 +53,10 @@ pub struct Parsed {
     /// The working directory after the last command (for multi-line recipes
     /// that keep a shell, such as `.ONESHELL`).
     pub final_cwd: PathBuf,
+    /// Whether an expansion hit [`MAX_WORD`] or [`MAX_EXPANSION`]. Budget
+    /// exhaustion drops later expansions (including paths), so callers
+    /// conservatively cover more than the package directory.
+    pub expansion_budget_exhausted: bool,
 }
 
 /// Parses `src` with working directory `cwd` (absolute) and known variables
@@ -64,7 +70,7 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
             heredocs: Vec::new(),
             depth: 0,
             arrays: BTreeMap::new(),
-            expanded: 0,
+            budget: Rc::new(ExpansionBudget::default()),
         },
         env: env.clone(),
         out: Vec::new(),
@@ -73,17 +79,22 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
     let mut cwd = cwd.to_path_buf();
     let mut stack = Vec::new();
     p.list(&mut cwd, &mut stack, 0);
-    let mut uncertainties: Vec<TaskUncertainty> =
-        p.lx.issues
-            .into_iter()
-            .map(|d| TaskUncertainty::new(UncertaintyKind::ShellUnsupported, d))
-            .collect();
+    let expansion_budget_exhausted = p.lx.budget.exhausted.get();
+    let mut issues = p.lx.issues;
+    if expansion_budget_exhausted && issues.is_empty() {
+        issues.push("shell expansion budget exhausted".to_owned());
+    }
+    let mut uncertainties: Vec<TaskUncertainty> = issues
+        .into_iter()
+        .map(|d| TaskUncertainty::new(UncertaintyKind::ShellUnsupported, d))
+        .collect();
     uncertainties.sort();
     uncertainties.dedup();
     Parsed {
         commands: p.out,
         uncertainties,
         final_cwd: cwd,
+        expansion_budget_exhausted,
     }
 }
 
@@ -124,8 +135,18 @@ struct Lexer {
     /// contents are not known (an element assignment, an append to an
     /// unknown array, too many literals).
     arrays: BTreeMap<String, Option<Vec<Vec<Word>>>>,
+    /// Shared by every lexer in one parse (nested array elements and
+    /// command substitutions included), so a per-parse budget covers all of
+    /// them.
+    budget: Rc<ExpansionBudget>,
+}
+
+#[derive(Debug, Default)]
+struct ExpansionBudget {
     /// Bytes of expanded values written into words so far ([`MAX_EXPANSION`]).
-    expanded: usize,
+    used: Cell<usize>,
+    /// Whether either expansion limit was reached.
+    exhausted: Cell<bool>,
 }
 
 const MAX_NEST: usize = 64;
@@ -443,17 +464,19 @@ impl Lexer {
             heredocs: Vec::new(),
             depth: self.depth + 1,
             arrays: BTreeMap::new(),
-            expanded: 0,
+            budget: Rc::clone(&self.budget),
         };
         let mut words = Vec::new();
-        loop {
+        let result = loop {
             match lx.next(env) {
                 Tok::Word { word, .. } => words.push(word),
                 Tok::Sep(_) => {}
-                Tok::Eof => return Some(words),
-                _ => return None,
+                Tok::Eof => break Some(words),
+                _ => break None,
             }
-        }
+        };
+        self.issues.append(&mut lx.issues);
+        result
     }
 
     /// At the `'` of `$'…'` (ANSI-C quoting): the decoded text up to the
@@ -512,7 +535,7 @@ impl Lexer {
                 heredocs: Vec::new(),
                 depth: self.depth + 1,
                 arrays: BTreeMap::new(),
-                expanded: 0,
+                budget: Rc::clone(&self.budget),
             },
             env: env.clone(),
             out: Vec::new(),
@@ -920,12 +943,14 @@ impl Lexer {
     /// and reports it as a shell uncertainty.
     fn expand(&mut self, w: &mut Word, v: &str, src: Range<usize>) {
         let fits_word = w.text.len().saturating_add(v.len()) <= MAX_WORD;
-        if fits_word && self.expanded.saturating_add(v.len()) <= MAX_EXPANSION {
-            self.expanded += v.len();
+        let used = self.budget.used.get();
+        if fits_word && used.saturating_add(v.len()) <= MAX_EXPANSION {
+            self.budget.used.set(used + v.len());
             w.text.push_str(v);
             w.explicit = false;
             return;
         }
+        self.budget.exhausted.set(true);
         if fits_word {
             self.issue(format!(
                 "expanded values past {MAX_EXPANSION} bytes in one command line"
@@ -1597,6 +1622,7 @@ mod tests {
             "{:?}",
             r.uncertainties
         );
+        assert!(r.expansion_budget_exhausted);
         // The assignment whose expansion ran out is not kept either.
         assert!(
             r.uncertainties
@@ -1607,5 +1633,29 @@ mod tests {
         let r = p("B=out; tsc --outDir $B/dist");
         assert_eq!(argv(&r.commands[0]), ["tsc", "--outDir", "out/dist"]);
         assert!(r.uncertainties.is_empty());
+        assert!(!r.expansion_budget_exhausted);
+    }
+
+    /// Array elements run in nested lexers, but they spend the same per-parse
+    /// budget as the parent: two arrays cannot each keep 64 KiB of copies.
+    #[test]
+    fn arrays_share_the_parse_expansion_budget() {
+        let mut src = String::from("A=0123456789");
+        for _ in 0..8 {
+            src.push_str("; A=$A$A");
+        }
+        let elements = " $A".repeat(25);
+        src.push_str(&format!(
+            "; first=({elements}); second=({elements}); echo done"
+        ));
+        let r = p(&src);
+        assert!(r.expansion_budget_exhausted, "{:?}", r.uncertainties);
+        assert!(
+            r.uncertainties
+                .iter()
+                .any(|u| u.detail.contains("expanded")),
+            "{:?}",
+            r.uncertainties
+        );
     }
 }

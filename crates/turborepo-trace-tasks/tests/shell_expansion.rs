@@ -99,4 +99,5 @@ fn a_doubling_script_stays_within_the_expansion_budget() {
         BUDGET / (1024 * 1024)
     );
     assert!(!parsed.uncertainties.is_empty());
+    assert!(parsed.expansion_budget_exhausted);
 }
