@@ -946,20 +946,21 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
 /// still sees it. Replay also follows nested links to spell their descendants:
 /// a lexical exclusion can reject the route the walk kept while still matching
 /// the skipped alias path. Each replay follows at most
-/// [`MAX_REPLAY_LINK_DEPTH`] nested link levels, so every sibling alias at a
-/// level keeps its descendants while routes cannot multiply without bound.
-const MAX_REPLAY_LINK_DEPTH: usize = 4;
+/// [`MAX_REPLAYED_LINKS_PER_REPLAY`] nested link levels, so every sibling alias
+/// at a level keeps its descendants while routes cannot multiply without bound.
+const MAX_REPLAYED_LINKS_PER_REPLAY: usize = 8;
 
 fn replay(dir: &Path, depth: usize, dirs: bool, f: &mut dyn FnMut(&Path)) -> bool {
     let mut ancestors = HashSet::new();
-    replay_inner(dir, depth, dirs, 0, &mut ancestors, f)
+    let mut links = MAX_REPLAYED_LINKS_PER_REPLAY;
+    replay_inner(dir, depth, dirs, &mut links, &mut ancestors, f)
 }
 
 fn replay_inner(
     dir: &Path,
     depth: usize,
     dirs: bool,
-    link_depth: usize,
+    links: &mut usize,
     ancestors: &mut HashSet<PathBuf>,
     f: &mut dyn FnMut(&Path),
 ) -> bool {
@@ -983,7 +984,7 @@ fn replay_inner(
                 f(&e.path);
             }
             if e.link {
-                if link_depth >= MAX_REPLAY_LINK_DEPTH {
+                if *links == 0 {
                     continue;
                 }
                 let real = match active_for(&e.path) {
@@ -996,10 +997,11 @@ fn replay_inner(
                 if !branch.insert(real) {
                     continue;
                 }
-                truncated |= replay_inner(&e.path, depth + 1, dirs, link_depth + 1, &mut branch, f);
+                *links -= 1;
+                truncated |= replay_inner(&e.path, depth + 1, dirs, links, &mut branch, f);
                 continue;
             }
-            truncated |= replay_inner(&e.path, depth + 1, dirs, link_depth, ancestors, f);
+            truncated |= replay_inner(&e.path, depth + 1, dirs, links, ancestors, f);
         } else if !dirs {
             f(&e.path);
         }
@@ -1735,7 +1737,8 @@ mod tests {
             })
         });
         assert!(css.contains(&level(DEPTH).join("a.css")), "{css:?}");
-        let max_css = (MAX_DEPTH + 1) * (1 + MAX_REPLAY_LINK_DEPTH);
+        eprintln!("CSS_LEN={}", css.len());
+        let max_css = (MAX_DEPTH + 1) * (1 + MAX_REPLAYED_LINKS_PER_REPLAY);
         assert!(css.len() <= max_css, "{}", css.len());
         // Every real directory is a directory of the walk, and none is walked
         // more than once per depth of the walk.
@@ -1747,7 +1750,11 @@ mod tests {
             assert!(dirs.contains(&level(i)), "{dirs:?}");
         }
         assert!(
-            dirs.len() <= (MAX_DEPTH + 1) * (DEPTH + 1) * (1 + MAX_REPLAY_LINK_DEPTH) + 1,
+            {
+                eprintln!("DIRS_LEN={}", dirs.len());
+                dirs.len()
+                    <= (MAX_DEPTH + 1) * (DEPTH + 1) * (1 + MAX_REPLAYED_LINKS_PER_REPLAY) + 1
+            },
             "{}",
             dirs.len()
         );

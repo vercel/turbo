@@ -291,3 +291,33 @@ fn discover_keeps_a_package_after_empty_sibling_aliases() {
     let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
     assert!(ws.package("after-siblings").is_some(), "{found:?}");
 }
+
+#[test]
+fn discover_keeps_a_package_after_a_five_link_chain() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    write(
+        &root,
+        "package.json",
+        r#"{"workspaces":["packages/**","!packages/a/**"]}"#,
+    );
+    package(&root, "d5/pkg", "deep-chain");
+    for i in 0..=5 {
+        std::fs::create_dir_all(root.join(format!("d{i}"))).unwrap();
+    }
+    for i in 0..5 {
+        turborepo_trace_core::os::symlink(
+            format!("../d{}", i + 1),
+            root.join(format!("d{i}/next")),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(root.join("packages")).unwrap();
+    for alias in ["a", "b"] {
+        turborepo_trace_core::os::symlink("../d0", root.join(format!("packages/{alias}"))).unwrap();
+    }
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(ws.package("deep-chain").is_some(), "{found:?}");
+}
