@@ -499,6 +499,7 @@ impl Recognizer for Concurrently {
         // filesystem) costs more than it buys: fall back to the whole package
         // (the registry adds it for the uncertainty).
         const MAX_COMMANDS: usize = 64;
+        let outer_env = cmd.shell_env.as_ref().unwrap_or(cx.env);
         let words: Vec<&crate::spec::Word> = cmd.arg_words().iter().collect();
         let mut i = 0;
         let mut commands = 0;
@@ -506,7 +507,14 @@ impl Recognizer for Concurrently {
         while i < words.len() {
             let w = words[i];
             i += 1;
-            let t = w.text.as_str();
+            let recovered;
+            let t = if w.dynamic {
+                recovered =
+                    crate::sources::gha::script::recover_word_source(w, outer_env, Some(cx.env));
+                recovered.as_str()
+            } else {
+                w.text.as_str()
+            };
             if t.starts_with('-') {
                 if !t.contains('=') && VALUE.contains(&t) {
                     i += 1;
@@ -641,5 +649,49 @@ impl Recognizer for Lerna {
                 Recognition::Partial
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::{
+        registry::{Budget, RecognizeCx, registry},
+        shell,
+        spec::TaskSpec,
+    };
+
+    /// `concurrently` reparses each argument as a command line. When an
+    /// oversized expansion left `$CMD` in an argument, the known value the
+    /// outer shell would have expanded is recovered instead of losing the
+    /// command's output.
+    #[test]
+    fn concurrently_recovers_a_known_command_variable() {
+        let root = std::path::Path::new("/repo");
+        let env = BTreeMap::new();
+        let command = format!("node gen.js --pad={} > dist/out.js", "x".repeat(4200));
+        let script = format!("CMD='{command}'; concurrently \"$CMD\"");
+        let parsed = shell::parse(&script, root, &env);
+        let cx = RecognizeCx {
+            repo_root: root,
+            package_root: root,
+            env: &env,
+            task_name: None,
+            scripts: &[],
+            depth: 0,
+            budget: &Budget::default(),
+        };
+        let mut out = TaskSpec::default();
+        for c in &parsed.commands {
+            registry().recognize(c, &cx, &mut out);
+        }
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
     }
 }

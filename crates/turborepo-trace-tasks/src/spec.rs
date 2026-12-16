@@ -1227,10 +1227,10 @@ pub struct Word {
     /// ([`Word::written_path`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub explicit: bool,
-    /// The source escaped a `$`, so the word carries a literal dollar sign for
-    /// a child shell rather than an outer-shell expansion.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub escaped_dollar: bool,
+    /// Byte offsets in `text` of `$` characters the source escaped (`\$`). The
+    /// outer shell leaves those for a child shell rather than expanding them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub escaped_dollars: Vec<usize>,
 }
 
 impl Word {
@@ -1241,7 +1241,7 @@ impl Word {
             glob: false,
             dynamic: false,
             explicit: true,
-            escaped_dollar: false,
+            escaped_dollars: Vec::new(),
         }
     }
 

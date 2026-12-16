@@ -408,14 +408,22 @@ fn simple_var_ref(s: &str) -> Option<&str> {
 /// Expands known `$VAR` / `${VAR}` references in an outer inline word before
 /// the child shell parses the resulting command text. Values stay literal
 /// source, so operators inside a command variable become syntax only in the
-/// fresh child parse.
-fn outer_expand_source(s: &str, env: &Env) -> String {
+/// fresh child parse. `escaped` holds byte offsets in `s` of `$` characters
+/// the outer shell escaped (`\$`), which stay for the child shell. When
+/// `child_env` is given, an unset outer name that only the child environment
+/// defines expands to nothing, as it would in the outer shell.
+fn outer_expand_source(s: &str, env: &Env, escaped: &[usize], child_env: Option<&Env>) -> String {
     const CAP: usize = 512 * 1024;
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'$' {
+            if escaped.contains(&i) {
+                out.push('$');
+                i += 1;
+                continue;
+            }
             let mut default_value: Option<&str> = None;
             let (name, end) = if bytes.get(i + 1) == Some(&b'{') {
                 let start = i + 2;
@@ -467,6 +475,14 @@ fn outer_expand_source(s: &str, env: &Env) -> String {
                     i = end;
                     continue;
                 }
+                if default_value.is_none()
+                    && let Some(child) = child_env
+                    && !env.contains_key(name)
+                    && child.contains_key(name)
+                {
+                    i = end;
+                    continue;
+                }
             }
         }
         let Some(c) = s[i..].chars().next() else {
@@ -476,6 +492,13 @@ fn outer_expand_source(s: &str, env: &Env) -> String {
         i += c.len_utf8();
     }
     out
+}
+
+/// Source of a dynamic inline command word, recovered for reparsing: known
+/// outer references expanded and `\$` references left for the child shell.
+pub(crate) fn recover_word_source(w: &Word, outer_env: &Env, child_env: Option<&Env>) -> String {
+    let text = blank_odd_whitespace(&w.text);
+    outer_expand_source(&text, outer_env, &w.escaped_dollars, child_env)
 }
 
 /// Replaces whitespace characters other than space, tab, CR and LF (vertical
@@ -681,16 +704,17 @@ impl Recognizer for ShellScript {
                         child_env.remove(k);
                     }
                 }
-                let outer_interpolation = w.dynamic && known.is_none() && !w.escaped_dollar;
-                let source = match known {
-                    Some(value) => std::borrow::Cow::Borrowed(value.as_str()),
-                    None if outer_interpolation => std::borrow::Cow::Owned(outer_expand_source(
-                        &blank_odd_whitespace(&w.text),
-                        outer_env,
-                    )),
-                    None => blank_odd_whitespace(&w.text),
-                };
-                let parse_env = if outer_interpolation {
+                let escaped = !w.escaped_dollars.is_empty();
+                let outer_interpolation = w.dynamic && known.is_none();
+                let source =
+                    match known {
+                        Some(value) => std::borrow::Cow::Borrowed(value.as_str()),
+                        None if outer_interpolation => std::borrow::Cow::Owned(
+                            recover_word_source(w, outer_env, escaped.then_some(&child_env)),
+                        ),
+                        None => blank_odd_whitespace(&w.text),
+                    };
+                let parse_env = if outer_interpolation && !escaped {
                     outer_env
                 } else {
                     &child_env
@@ -1144,6 +1168,25 @@ mod tests {
         ));
         assert!(
             out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let big_command = format!("node gen.js --pad={} > dist/out.js", "x".repeat(4200));
+        let out = run(&format!(
+            "CMD='{big_command}'; bash -c \"$CMD; echo \\$HOME\""
+        ));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(r#"OUT=dist bash -c "node gen.js > $OUT \$HOME""#);
+        assert!(
+            !out.outputs
                 .iter()
                 .any(|o| o.path == root.join("dist/out.js")),
             "{:?}",

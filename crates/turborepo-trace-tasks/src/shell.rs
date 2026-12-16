@@ -775,7 +775,7 @@ impl Lexer {
                                     Some('\n') => self.i += 2,
                                     Some(c @ ('$' | '`' | '"' | '\\')) => {
                                         if c == '$' {
-                                            w.escaped_dollar = true;
+                                            w.escaped_dollars.push(w.text.len());
                                         }
                                         w.text.push(c);
                                         self.i += 2;
@@ -801,7 +801,7 @@ impl Lexer {
                         Some('\n') => self.i += 2,
                         Some(c) => {
                             if c == '$' {
-                                w.escaped_dollar = true;
+                                w.escaped_dollars.push(w.text.len());
                             }
                             w.text.push(c);
                             self.i += 2;
@@ -850,6 +850,11 @@ impl Lexer {
                 let mut whole = Word::lit(format!("{name}={}", w.text));
                 whole.dynamic = w.dynamic;
                 whole.explicit = w.explicit;
+                whole.escaped_dollars = w
+                    .escaped_dollars
+                    .iter()
+                    .map(|p| p + name.len() + 1)
+                    .collect();
                 Tok::Word {
                     word: whole,
                     assign: Some((name, w)),
@@ -1188,6 +1193,9 @@ impl Parser {
                         let mut target = word;
                         if op.ends_with('&') {
                             target.text = format!("&{}", target.text);
+                            for p in &mut target.escaped_dollars {
+                                *p += 1;
+                            }
                         }
                         cur.redirects.push(Redirect {
                             op: op.trim_end_matches('&').to_string(),
