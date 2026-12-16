@@ -679,16 +679,41 @@ fn split_placeholders(s: &str) -> Vec<(String, bool)> {
 /// exponential in the placeholders. This keeps the offsets of `v` the parts so
 /// far can account for instead, one pass per part.
 fn seg_can_equal(seg: &[Part], v: &str) -> bool {
-    fn go(parts: &[Part], s: &str) -> bool {
-        match parts.first() {
-            None => s.is_empty(),
-            Some(Part::Lit(t)) => s.starts_with(t.as_str()) && go(&parts[1..], &s[t.len()..]),
-            Some(Part::Any) => (0..=s.len())
-                .filter(|&k| s.is_char_boundary(k))
-                .any(|k| go(&parts[1..], &s[k..])),
+    // `reach[o]`: the parts so far can take `v[..o]`.
+    let mut reach = vec![false; v.len() + 1];
+    let mut next = vec![false; v.len() + 1];
+    reach[0] = true;
+    for p in seg {
+        next.fill(false);
+        let mut any = false;
+        match p {
+            Part::Lit(t) => {
+                for (o, r) in reach.iter().enumerate() {
+                    if *r && v[o..].starts_with(t.as_str()) {
+                        next[o + t.len()] = true;
+                        any = true;
+                    }
+                }
+            }
+            Part::Any => {
+                // Any text: from an offset the parts so far reach, every later
+                // boundary.
+                let mut open = false;
+                for o in 0..=v.len() {
+                    open |= reach[o];
+                    if open && v.is_char_boundary(o) {
+                        next[o] = true;
+                        any = true;
+                    }
+                }
+            }
         }
+        if !any {
+            return false;
+        }
+        std::mem::swap(&mut reach, &mut next);
     }
-    go(seg, v)
+    reach[v.len()]
 }
 
 /// Sound overlap: some URL the pattern stands for is matched by the route
