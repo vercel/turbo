@@ -8,6 +8,7 @@ use turborepo_api_client::SharedHttpClient;
 use turborepo_config::ConfigurationFileInputs;
 use turborepo_repository::inference::{RepoMode, RepoState};
 use turborepo_shim::TurboState;
+use turborepo_signals::{ShutdownReason, SignalHandler, listeners::get_signal};
 use turborepo_telemetry::{
     TelemetryHandle,
     events::{EventBuilder, command::CommandEventBuilder, generic::GenericEventBuilder},
@@ -31,6 +32,7 @@ mod args;
 mod configuration;
 mod error;
 mod observability;
+mod picker;
 #[cfg(test)]
 mod test;
 
@@ -784,16 +786,61 @@ async fn run_main(
             let event = CommandEventBuilder::new("run").with_parent(&root_telemetry);
             event.track_call();
 
-            let base = {
+            let mut base = {
                 let _span = tracing::info_span!("command_base_new").entered();
                 CommandBase::new(cli_args.clone(), repo_root, version, color_config)?
             };
             event.track_ui_mode(base.opts.run_opts.ui_mode);
 
             if execution_args.tasks.is_empty() {
-                print_potential_tasks(base, event).await?;
-                finalize_chrome_profile(logger, version);
-                return Ok(1);
+                if !picker::interactive() {
+                    let tasks = error::potential_tasks(&base, event.clone()).await?;
+                    print_potential_tasks(tasks, color_config);
+                    finalize_chrome_profile(logger, version);
+                    return Ok(1);
+                }
+                let signal = get_signal()?;
+                let handler = SignalHandler::new(signal);
+                let discovered = error::discover_picker_tasks(&base, event.clone(), &handler).await;
+                let discovered = match discovered {
+                    Ok(discovered) => discovered,
+                    Err(err) => {
+                        handler.close().await;
+                        return Err(err);
+                    }
+                };
+                if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
+                    handler.done().await;
+                    finalize_chrome_profile(logger, version);
+                    return Ok(0);
+                }
+                if discovered.tasks.is_empty() {
+                    handler.close().await;
+                    print_potential_tasks(discovered.potential_tasks, color_config);
+                    finalize_chrome_profile(logger, version);
+                    return Ok(1);
+                }
+                let mut picker_opts = base.opts.clone();
+                picker_opts.run_opts.single_package = discovered.single_package;
+                let picked = picker::pick(
+                    discovered.tasks,
+                    discovered.root_tasks,
+                    picker_opts,
+                    color_config,
+                    &handler,
+                )
+                .await
+                .map_err(error::Error::Picker);
+                handler.close().await;
+                if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
+                    finalize_chrome_profile(logger, version);
+                    return Ok(0);
+                }
+                let Some(selected) = picked? else {
+                    finalize_chrome_profile(logger, version);
+                    return Ok(0);
+                };
+                base.opts.run_opts.tasks = selected;
             }
 
             run_args.track(&event);
@@ -861,7 +908,7 @@ async fn run_main(
             event.track_ui_mode(base.opts.run_opts.ui_mode);
 
             if execution_args.tasks.is_empty() {
-                print_potential_tasks(base, event).await?;
+                print_potential_tasks(error::potential_tasks(&base, event).await?, color_config);
                 return Ok(1);
             }
 
