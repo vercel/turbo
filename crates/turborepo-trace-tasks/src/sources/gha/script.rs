@@ -405,6 +405,58 @@ fn simple_var_ref(s: &str) -> Option<&str> {
         .then_some(name)
 }
 
+/// Expands known `$VAR` / `${VAR}` references in an outer inline word before
+/// the child shell parses the resulting command text. Values stay literal
+/// source, so operators inside a command variable become syntax only in the
+/// fresh child parse.
+fn outer_expand_source(s: &str, env: &Env) -> String {
+    const CAP: usize = 64 * 1024;
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let (name, end) = if bytes.get(i + 1) == Some(&b'{') {
+                let start = i + 2;
+                let mut j = start;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'}') && j > start {
+                    (&s[start..j], j + 1)
+                } else {
+                    ("", i)
+                }
+            } else {
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j > start {
+                    (&s[start..j], j)
+                } else {
+                    ("", i)
+                }
+            };
+            if !name.is_empty()
+                && let Some(value) = env.get(name)
+                && out.len().saturating_add(value.len()) <= CAP
+            {
+                out.push_str(value);
+                i = end;
+                continue;
+            }
+        }
+        let Some(c) = s[i..].chars().next() else {
+            break;
+        };
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
 /// Replaces whitespace characters other than space, tab, CR and LF (vertical
 /// tab, form feed, NBSP, U+2028, ...) with spaces of the same UTF-8 length. The
 /// task shell parser treats them as word ends without skipping them, which
@@ -611,6 +663,10 @@ impl Recognizer for ShellScript {
                 let outer_interpolation = w.dynamic && known.is_none();
                 let source = match known {
                     Some(value) => std::borrow::Cow::Borrowed(value.as_str()),
+                    None if outer_interpolation => std::borrow::Cow::Owned(outer_expand_source(
+                        &blank_odd_whitespace(&w.text),
+                        outer_env,
+                    )),
                     None => blank_odd_whitespace(&w.text),
                 };
                 let parse_env = if outer_interpolation {
@@ -1027,6 +1083,16 @@ mod tests {
             out.outputs
         );
         let out = run(&format!("SCRIPT='{composite}'; bash -c \"$SCRIPT\""));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(&format!(
+            "SCRIPT='{composite}'; bash -c \"set -e; $SCRIPT\""
+        ));
         assert!(
             out.outputs
                 .iter()
