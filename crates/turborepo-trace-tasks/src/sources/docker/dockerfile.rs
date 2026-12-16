@@ -290,6 +290,9 @@ pub enum VarValue {
     /// Its value was not retained (past the value budget or resolved from an
     /// unknown variable): any expansion that reads it is unknown.
     Unknown,
+    /// Its value was not retained because an expansion overflowed the cap, but
+    /// it is known to be non-empty.
+    UnknownNonEmpty,
 }
 
 impl VarValue {
@@ -297,7 +300,7 @@ impl VarValue {
     pub fn known(&self) -> Option<&str> {
         match self {
             VarValue::Known(value) => Some(value),
-            VarValue::Unset | VarValue::Unknown => None,
+            VarValue::Unset | VarValue::Unknown | VarValue::UnknownNonEmpty => None,
         }
     }
 }
@@ -481,12 +484,26 @@ fn subst_into(
                 let modifier = &inner[name_len..];
                 let declared = vars.get(name);
                 let val = declared.and_then(VarValue::known);
-                let set = matches!(declared, Some(VarValue::Known(_)));
-                let nonempty = val.is_some_and(|v| !v.is_empty());
+                let set = matches!(
+                    declared,
+                    Some(VarValue::Known(_) | VarValue::UnknownNonEmpty)
+                );
+                let nonempty = matches!(declared, Some(VarValue::UnknownNonEmpty))
+                    || val.is_some_and(|v| !v.is_empty());
                 // A variable held unknown may be any text, so any expansion of
-                // it is unknown. Unset variables fall through to the operator
-                // rules, which apply their default.
-                let fit = if matches!(declared, Some(VarValue::Unknown)) {
+                // it is unknown. An overflowing variable is known non-empty, so
+                // its `:+`/`+` result is the default. Unset variables fall
+                // through to the operator rules, which apply their default.
+                let fit = if matches!(declared, Some(VarValue::UnknownNonEmpty)) {
+                    if let Some(w) = modifier.strip_prefix(":+") {
+                        subst_into(w, vars, escape, unknown, depth + 1, out)
+                    } else if let Some(w) = modifier.strip_prefix('+') {
+                        subst_into(w, vars, escape, unknown, depth + 1, out)
+                    } else {
+                        unknown.push(name.to_string());
+                        out.push(&format!("${{{inner}}}"))
+                    }
+                } else if matches!(declared, Some(VarValue::Unknown)) {
                     unknown.push(name.to_string());
                     out.push(&format!("${{{inner}}}"))
                 } else if let Some(w) = modifier.strip_prefix(":-") {

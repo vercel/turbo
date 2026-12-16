@@ -503,9 +503,11 @@ impl Cx<'_> {
             dockerfile::VarValue::Known(v) if self.vars.take(v.len()) => {
                 dockerfile::VarValue::Known(v)
             }
-            dockerfile::VarValue::Known(_) => dockerfile::VarValue::Unknown,
+            dockerfile::VarValue::Known(v) if v.is_empty() => dockerfile::VarValue::Unknown,
+            dockerfile::VarValue::Known(_) => dockerfile::VarValue::UnknownNonEmpty,
             dockerfile::VarValue::Unset => dockerfile::VarValue::Unset,
             dockerfile::VarValue::Unknown => dockerfile::VarValue::Unknown,
+            dockerfile::VarValue::UnknownNonEmpty => dockerfile::VarValue::UnknownNonEmpty,
         };
         vars.insert(name, value);
     }
@@ -549,9 +551,11 @@ impl Cx<'_> {
                 dockerfile::VarValue::Known(v) if self.vars.take(v.len()) => {
                     dockerfile::VarValue::Known(v.clone())
                 }
-                dockerfile::VarValue::Known(_) => dockerfile::VarValue::Unknown,
+                dockerfile::VarValue::Known(v) if v.is_empty() => dockerfile::VarValue::Unknown,
+                dockerfile::VarValue::Known(_) => dockerfile::VarValue::UnknownNonEmpty,
                 dockerfile::VarValue::Unset => dockerfile::VarValue::Unset,
                 dockerfile::VarValue::Unknown => dockerfile::VarValue::Unknown,
+                dockerfile::VarValue::UnknownNonEmpty => dockerfile::VarValue::UnknownNonEmpty,
             };
             out.insert(name.clone(), value);
         }
@@ -609,6 +613,8 @@ impl Cx<'_> {
                         let e = substitute(&v, &state.vars, self.escape);
                         let v = if e.known() {
                             dockerfile::VarValue::Known(e.text)
+                        } else if e.overflow {
+                            dockerfile::VarValue::UnknownNonEmpty
                         } else {
                             dockerfile::VarValue::Unknown
                         };
@@ -1877,16 +1883,12 @@ mod tests {
         );
     }
 
-    /// A value the budget dropped stays unknown through `${A:+x}`: the
+    /// A genuinely unknown value stays unknown through `${A:+x}`: the
     /// instruction may read either branch, so the whole context is kept.
     #[test]
     fn a_dropped_value_is_unknown_in_a_modifier() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
-        let mut src = String::from("FROM alpine\nENV A=x\n");
-        // 17 doublings pass the 64 KiB cap on the value itself.
-        for _ in 0..17 {
-            src.push_str("ENV A=$A$A\n");
-        }
+        let mut src = String::from("FROM alpine\nENV A=$MISSING\n");
         src.push_str("COPY ${A:+src}/file /out\n");
         let a = analyze(
             &ws,
@@ -2013,12 +2015,8 @@ mod tests {
             std::env::temp_dir().join(format!("turbo-docker-run-env-{}", std::process::id()));
         std::fs::create_dir_all(root.join("app")).unwrap();
         let ws = Workspace::from_roots(&root, Vec::<String>::new());
-        let mut src = String::from("FROM alpine\nCOPY app /app\nWORKDIR /app\nENV A=x\n");
-        // 16 doublings reach the 64 KiB expansion cap; `${A}x` exceeds it.
-        for _ in 0..16 {
-            src.push_str("ENV A=$A$A\n");
-        }
-        src.push_str("ENV A=${A}x\nENV TASK=${A:+build}\nRUN pnpm run $TASK\n");
+        let mut src = String::from("FROM alpine\nCOPY app /app\nWORKDIR /app\nENV A=$MISSING\n");
+        src.push_str("ENV TASK=${A:+build}\nRUN pnpm run $TASK\n");
         let a = analyze(
             &ws,
             &root.join("Dockerfile"),
@@ -2052,16 +2050,51 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// An overflowing assignment is still known non-empty, so a `:+` modifier
+    /// resolves the script name and keeps the task dependency.
+    #[test]
+    fn an_overflowing_value_keeps_its_nonempty_modifier_result() {
+        let root =
+            std::env::temp_dir().join(format!("turbo-docker-nonempty-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let mut src = String::from("FROM alpine\nCOPY . /repo\nWORKDIR /repo\nENV A=x\n");
+        for _ in 0..16 {
+            src.push_str("ENV A=$A$A\n");
+        }
+        src.push_str("ENV A=${A}x\nENV TASK=${A:+build}\nRUN pnpm run $TASK\n");
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[0].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// A budget-dropped variable feeding an `ARG` default leaves the `ARG`
     /// unknown, not the literal `${A:+src}` text.
     #[test]
     fn an_arg_default_from_a_dropped_value_stays_unknown() {
         let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
-        let mut src = String::from("FROM alpine\nENV A=x\n");
-        // 17 doublings pass the 64 KiB cap on the value itself.
-        for _ in 0..17 {
-            src.push_str("ENV A=$A$A\n");
-        }
+        let mut src = String::from("FROM alpine\nENV A=$MISSING\n");
         src.push_str("ARG B=${A:+src}\nCOPY $B /out\n");
         let a = analyze(
             &ws,
