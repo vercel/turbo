@@ -199,7 +199,9 @@ pub struct Analysis {
 #[derive(Clone, Debug, Default)]
 struct State {
     vars: BuildVars,
-    workdir: String,
+    /// Image working directory, or `None` when a substitution could not be
+    /// resolved completely.
+    workdir: Option<String>,
     /// Image directory ← repo directory, from `COPY`/`ADD`.
     mounts: Vec<(String, PathBuf)>,
     posix_shell: bool,
@@ -401,7 +403,7 @@ pub fn analyze(
             let computed = !e.known();
             let image = e.text;
             let mut state = State {
-                workdir: "/".into(),
+                workdir: Some("/".into()),
                 posix_shell: true,
                 ..Default::default()
             };
@@ -617,7 +619,24 @@ impl Cx<'_> {
                     DArgs::Json(v) => v.first().cloned().unwrap_or_default(),
                 };
                 let e = substitute(&w, &state.vars, self.escape);
-                state.workdir = image_join(&state.workdir, &e.text);
+                if !e.known() {
+                    stage.spec.uncertain(
+                        UncertaintyKind::ComputedSpecifier,
+                        format!(
+                            "WORKDIR `{w}` uses {} (line {})",
+                            unknown_reason(&e),
+                            ins.line
+                        ),
+                    );
+                    state.workdir = None;
+                } else if e.text.starts_with('/') {
+                    state.workdir = Some(image_join("/", &e.text));
+                } else if let Some(wd) = &state.workdir {
+                    state.workdir = Some(image_join(wd, &e.text));
+                } else {
+                    // Relative to a working directory that is not known.
+                    state.workdir = None;
+                }
             }
             "SHELL" => {
                 if let DArgs::Json(v) = &ins.args {
@@ -702,8 +721,35 @@ impl Cx<'_> {
         let Some(dest_raw) = words.pop() else {
             return;
         };
-        let dest = substitute(&dest_raw, &state.vars, self.escape).text;
-        let dest_abs = image_join(&state.workdir, &dest);
+        let dest_e = substitute(&dest_raw, &state.vars, self.escape);
+        let dest_known = dest_e.known();
+        let dest_abs = if dest_known {
+            if dest_e.text.starts_with('/') {
+                Some(image_join("/", &dest_e.text))
+            } else {
+                state
+                    .workdir
+                    .as_ref()
+                    .map(|wd| image_join(wd, &dest_e.text))
+            }
+        } else {
+            None
+        };
+        if dest_abs.is_none() {
+            let why = if dest_known {
+                "an unknown WORKDIR".to_string()
+            } else {
+                unknown_reason(&dest_e)
+            };
+            stage.spec.uncertain(
+                UncertaintyKind::ComputedSpecifier,
+                format!(
+                    "{} destination `{dest_raw}` uses {why} (line {})",
+                    ins.keyword, ins.line
+                ),
+            );
+        }
+        let dest = dest_e.text;
         let mut excludes = Vec::new();
         for pattern in ins.flags_named("exclude") {
             let e = substitute(pattern, &state.vars, self.escape);
@@ -748,9 +794,11 @@ impl Cx<'_> {
             let reason = format!("{} {}", ins.keyword, if c.is_empty() { "." } else { &c });
             if c.is_empty() {
                 self.memberships(&mut stage.spec, None, &excludes, &reason);
-                state
-                    .mounts
-                    .push((dest_abs.clone(), self.ctx.to_path_buf()));
+                if let Some(dest_abs) = &dest_abs {
+                    state
+                        .mounts
+                        .push((dest_abs.clone(), self.ctx.to_path_buf()));
+                }
                 continue;
             }
             // `{c,c/**}` covers a file or a directory source without a filesystem check (a
@@ -759,7 +807,9 @@ impl Cx<'_> {
             let path = fsx::join(self.ctx, &c);
             let last = c.rsplit('/').next().unwrap_or(&c);
             if crate::glob::is_glob(&c) {
-                if dest.ends_with('/') || many {
+                if (dest.ends_with('/') || many)
+                    && let Some(dest_abs) = &dest_abs
+                {
                     let (prefix, _) = crate::glob::split_static_prefix(&c);
                     state
                         .mounts
@@ -767,14 +817,18 @@ impl Cx<'_> {
                 }
             } else if !last.contains('.') && !many {
                 // Probably a directory: its contents go to `dest`.
-                state.mounts.push((dest_abs.clone(), path));
+                if let Some(dest_abs) = &dest_abs {
+                    state.mounts.push((dest_abs.clone(), path));
+                }
             } else if dest.ends_with('/') || many {
-                if let Some(parent) = path.parent() {
+                if let (Some(dest_abs), Some(parent)) = (&dest_abs, path.parent()) {
                     state.mounts.push((dest_abs.clone(), parent.to_path_buf()));
                 }
-            } else if let (Some(ip), Some(rp)) = (dest_abs.rsplit_once('/'), path.parent()) {
+            } else if let (Some(dest_abs), Some(rp)) = (&dest_abs, path.parent())
+                && let Some((ip, _)) = dest_abs.rsplit_once('/')
+            {
                 // `COPY package.json /app/package.json`: the directory maps too.
-                let ip = if ip.0.is_empty() { "/" } else { ip.0 };
+                let ip = if ip.is_empty() { "/" } else { ip };
                 state.mounts.push((ip.to_string(), rp.to_path_buf()));
             }
         }
@@ -831,8 +885,10 @@ impl Cx<'_> {
                 &[],
                 &reason,
             );
-            if !target.is_empty() {
-                mounts.push((image_join(&state.workdir, target), path));
+            if !target.is_empty()
+                && let Some(wd) = &state.workdir
+            {
+                mounts.push((image_join(wd, target), path));
             }
         }
         if !state.posix_shell {
@@ -858,7 +914,15 @@ impl Cx<'_> {
             }
             DArgs::Shell(s) => s.clone(),
         };
-        let repo_cwd = map_image_path(&mounts, &state.workdir);
+        let Some(workdir) = state.workdir.as_deref() else {
+            stage.spec.uncertain(
+                UncertaintyKind::ComputedSpecifier,
+                format!("RUN in an unknown WORKDIR (line {})", ins.line),
+            );
+            self.whole_context(&mut stage.spec, "RUN in an unknown WORKDIR");
+            return;
+        };
+        let repo_cwd = map_image_path(&mounts, workdir);
         let cwd = repo_cwd.clone().unwrap_or_else(|| self.ctx.to_path_buf());
         let env: BTreeMap<String, String> = state
             .vars
@@ -871,8 +935,15 @@ impl Cx<'_> {
             .package_of(&cwd)
             .or_else(|| self.ws.packages.first())
         else {
+            stage.spec.uncertainties.extend(parsed.uncertainties);
             return;
         };
+        if !parsed.uncertainties.is_empty() {
+            stage
+                .spec
+                .membership(pkg.dir.clone(), "**", "unsupported shell syntax");
+        }
+        stage.spec.uncertainties.extend(parsed.uncertainties);
         let scripts: Vec<String> = crate::sources::read_json(&pkg.dir.join("package.json"))
             .and_then(|m| {
                 m.get("scripts")
@@ -910,6 +981,19 @@ impl Cx<'_> {
                     t => t,
                 };
                 stage.spec.dep(target, format!("RUN: {}", d.reason));
+            }
+            // An unknown container program (`pip`, `apt-get`) does not run a
+            // repository task; its effects stay inside the image. Shell issues and
+            // computed task references can lose a task edge, so they keep the
+            // package-level fallback.
+            let task_uncertainties: Vec<_> = scratch
+                .uncertainties
+                .into_iter()
+                .filter(|u| u.kind != UncertaintyKind::UnknownCommand)
+                .collect();
+            if !task_uncertainties.is_empty() {
+                stage.spec.uncertainties.extend(task_uncertainties);
+                stage.spec.memberships.extend(scratch.memberships);
             }
             stage.spec.toolchain.extend(scratch.toolchain);
         }
@@ -1840,6 +1924,142 @@ mod tests {
             "{:?}",
             a.stages[0].spec.memberships
         );
+    }
+
+    /// A `WORKDIR` whose substitution overflows keeps no prefix as the
+    /// directory: following `RUN`s resolve to no wrong package.
+    #[test]
+    fn an_overflowing_workdir_is_not_its_prefix() {
+        let ws = Workspace::from_roots(
+            Path::new("/repo"),
+            vec!["apps/web".to_string(), "apps/api".to_string()],
+        );
+        let mut src =
+            String::from("FROM alpine\nCOPY apps/web /app\nCOPY apps/api /other\nENV P=./\n");
+        // 15 doublings reach 64 KiB: substituting the WORKDIR overflows.
+        for _ in 0..15 {
+            src.push_str("ENV P=$P$P\n");
+        }
+        src.push_str("WORKDIR /app/${P}../other\nRUN pnpm run build\n");
+        let a = analyze(
+            &ws,
+            Path::new("/repo/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/repo")),
+            &BuildVars::new(),
+        );
+        let spec = &a.stages[0].spec;
+        let details: Vec<&str> = spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.as_str())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("WORKDIR `/app/${P}../other` uses an expansion past")),
+            "{details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("RUN in an unknown WORKDIR")),
+            "{details:?}"
+        );
+        assert!(spec.task_deps.is_empty(), "{:?}", spec.task_deps);
+        assert!(
+            spec.memberships.iter().any(|m| m.pattern == "**"),
+            "{:?}",
+            spec.memberships
+        );
+    }
+
+    /// A `COPY` destination whose substitution overflows adds no image-to-repo
+    /// mapping.
+    #[test]
+    fn an_overflowing_copy_destination_is_not_its_prefix() {
+        let ws = Workspace::from_roots(
+            Path::new("/repo"),
+            vec!["apps/web".to_string(), "apps/api".to_string()],
+        );
+        let mut src = String::from("FROM alpine\nCOPY apps/web /app\nENV P=./\n");
+        for _ in 0..15 {
+            src.push_str("ENV P=$P$P\n");
+        }
+        src.push_str("COPY apps/api ${P}../other\n");
+        let a = analyze(
+            &ws,
+            Path::new("/repo/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/repo")),
+            &BuildVars::new(),
+        );
+        let details: Vec<&str> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.as_str())
+            .collect();
+        assert!(
+            details.iter().any(|d| {
+                d.starts_with("COPY destination `${P}../other` uses an expansion past")
+            }),
+            "{details:?}"
+        );
+    }
+
+    /// `RUN` keeps the shell issue and conservative package membership when a
+    /// variable budget dropped the task name.
+    #[test]
+    fn a_run_with_a_dropped_task_variable_keeps_the_fallback() {
+        let root =
+            std::env::temp_dir().join(format!("turbo-docker-run-env-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let mut src = String::from("FROM alpine\nCOPY app /app\nWORKDIR /app\nENV A=x\n");
+        // 16 doublings reach the 64 KiB expansion cap; `${A}x` exceeds it.
+        for _ in 0..16 {
+            src.push_str("ENV A=$A$A\n");
+        }
+        src.push_str("ENV A=${A}x\nENV TASK=${A:+build}\nRUN pnpm run $TASK\n");
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let spec = &a.stages[0].spec;
+        let details: Vec<&str> = spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.as_str())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("unknown variable `$TASK`")),
+            "{details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("is computed") || d.contains("$TASK")),
+            "{details:?}"
+        );
+        assert!(
+            spec.memberships.iter().any(|m| m.pattern == "**"),
+            "{:?}",
+            spec.memberships
+        );
+        assert!(
+            spec.task_deps
+                .iter()
+                .all(|d| !matches!(&d.target, crate::spec::TaskRef::Package { name, .. } | crate::spec::TaskRef::Local { name } if name == "$TASK")),
+            "{:?}",
+            spec.task_deps
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// A budget-dropped variable feeding an `ARG` default leaves the `ARG`

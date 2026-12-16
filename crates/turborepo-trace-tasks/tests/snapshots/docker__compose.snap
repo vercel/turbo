@@ -60,6 +60,11 @@ expression: s
       },
       {
         "dir": ".",
+        "pattern": "**",
+        "reason": "unsupported shell syntax"
+      },
+      {
+        "dir": ".",
         "pattern": "{shared,shared/**}",
         "reason": "COPY shared"
       }
@@ -73,11 +78,23 @@ expression: s
     "uncertainties": [
       {
         "kind": "computed_specifier",
+        "detail": "COPY destination `${APP}/` uses unknown APP (line 6)"
+      },
+      {
+        "kind": "computed_specifier",
+        "detail": "COPY destination `${APP}/src` uses unknown APP (line 7)"
+      },
+      {
+        "kind": "computed_specifier",
         "detail": "COPY source `${APP}/package.json` uses unknown APP (line 6)"
       },
       {
         "kind": "computed_specifier",
         "detail": "COPY source `${APP}/src` uses unknown APP (line 7)"
+      },
+      {
+        "kind": "shell_unsupported",
+        "detail": "unknown variable `${APP}`"
       }
     ]
   }
