@@ -7828,6 +7828,7 @@ dependencies = [
  "flate2",
  "httpmock",
  "insta",
+ "libc",
  "libghostty-vt",
  "miette",
  "mimalloc",

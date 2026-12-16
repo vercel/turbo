@@ -57,7 +57,7 @@ fn new_toolchain_cache(toolchain: &str) -> tempfile::TempDir {
     TOOLCHAIN_CACHE_CLEANUP.call_once(|| {
         // SAFETY: The callback only reads process-lifetime statics and ignores
         // removal errors; registering it once is thread-safe.
-        let registered = unsafe { nix::libc::atexit(cleanup_toolchain_caches) };
+        let registered = unsafe { libc::atexit(cleanup_toolchain_caches) };
         assert_eq!(registered, 0, "register toolchain cache cleanup");
     });
     tempfile::Builder::new()
