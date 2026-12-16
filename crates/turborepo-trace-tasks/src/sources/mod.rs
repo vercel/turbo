@@ -429,12 +429,23 @@ impl Workspace {
                     let rel = rel.to_string_lossy().replace('\\', "/");
                     crate::glob::prefix_rank(pat, &rel).map(|rank| {
                         let partial_exclude = exclude.iter().any(|e| {
-                            let (prefix, _) = crate::glob::split_static_prefix(e);
-                            !prefix.is_empty()
-                                && (rel == prefix
-                                    || rel
-                                        .strip_prefix(prefix)
-                                        .is_some_and(|rest| rest.starts_with('/')))
+                            let segs: Vec<&str> = e.split('/').collect();
+                            let end = segs.iter().position(|&s| s == "**").unwrap_or(segs.len());
+                            if end == 0 {
+                                return false;
+                            }
+                            let prefix = segs[..end].join("/");
+                            let mut cum = String::new();
+                            for (i, seg) in rel.split('/').enumerate() {
+                                if i > 0 {
+                                    cum.push('/');
+                                }
+                                cum.push_str(seg);
+                                if !seg.is_empty() && crate::glob::matches(&prefix, &cum) {
+                                    return true;
+                                }
+                            }
+                            false
                         });
                         rank.saturating_mul(2) + usize::from(!partial_exclude)
                     })

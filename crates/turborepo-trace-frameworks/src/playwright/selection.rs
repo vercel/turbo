@@ -448,7 +448,7 @@ impl<'a> Comparison<'a> {
                 });
             }
         }
-        if (base.public_incomplete() || head.public_incomplete()) && !diff.public.is_empty() {
+        if base.public_incomplete() || head.public_incomplete() {
             global.push(Why::Global {
                 what: "public/ files (the public file map is incomplete, so the changed files may \
                        answer under other URL spellings)"
