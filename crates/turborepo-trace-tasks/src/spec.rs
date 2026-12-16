@@ -1236,6 +1236,10 @@ pub struct Word {
     /// assignment environment, not a later invocation environment.
     #[serde(skip)]
     pub assignment_env: Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
+    /// Shell variables whose value was unknown when the array element was
+    /// assigned, alongside [`Word::assignment_env`].
+    #[serde(skip)]
+    pub assignment_unknown: Option<std::sync::Arc<std::collections::BTreeSet<String>>>,
 }
 
 impl PartialEq for Word {
@@ -1254,10 +1258,14 @@ impl PartialEq for Word {
         // identical literals distinct.
         let ea = self.assignment_env.as_deref();
         let eb = other.assignment_env.as_deref();
+        let ua = self.assignment_unknown.as_deref();
+        let ub = other.assignment_unknown.as_deref();
         for name in env_refs(&self.text, &self.escaped_dollars) {
             let va = ea.and_then(|e| e.get(name));
             let vb = eb.and_then(|e| e.get(name));
-            if va != vb {
+            let ka = va.is_none() && ua.is_some_and(|u| u.contains(name));
+            let kb = vb.is_none() && ub.is_some_and(|u| u.contains(name));
+            if va != vb || ka != kb {
                 return false;
             }
         }
@@ -1312,6 +1320,7 @@ impl Word {
             explicit: true,
             escaped_dollars: Vec::new(),
             assignment_env: None,
+            assignment_unknown: None,
         }
     }
 

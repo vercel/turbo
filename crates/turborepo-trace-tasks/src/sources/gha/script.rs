@@ -751,7 +751,9 @@ impl Recognizer for ShellScript {
                         std::borrow::Cow::Owned(recover_word_source_unknown(
                             w,
                             outer_env,
-                            &cmd.shell_unknown,
+                            w.assignment_unknown
+                                .as_deref()
+                                .unwrap_or(cmd.shell_unknown.as_ref()),
                             Some(&child_env),
                         ))
                     }
@@ -1286,6 +1288,18 @@ mod tests {
             "{:?}",
             pout.outputs
         );
+        let big = format!("node gen.js --pad={} > dist/out.js", "x".repeat(70_000));
+        let out = run(&format!(
+            "CMD='{big}'; cmd=(bash -c \"set -e; $CMD\"); CMD=$(date); \"${{cmd[@]}}\""
+        ));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
         let old = format!("node gen.js --pad={} > dist/old.js", "x".repeat(70_000));
         let new = format!("node gen.js --pad={} > dist/new.js", "x".repeat(70_000));
         let script = format!(

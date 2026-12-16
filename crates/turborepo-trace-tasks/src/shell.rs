@@ -75,11 +75,11 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
             redirect_target: false,
             assignment_value: false,
             output_option_value: false,
+            unknown: BTreeSet::new(),
         },
         env: env.clone(),
         exported: env.keys().cloned().collect(),
         changed_exports: BTreeSet::new(),
-        unknown: BTreeSet::new(),
         out: Vec::new(),
         cwd_unknown: false,
     };
@@ -156,6 +156,8 @@ struct Lexer {
     assignment_value: bool,
     /// Whether the current word is the argument of an output option.
     output_option_value: bool,
+    /// Names whose current shell value came from a dynamic assignment.
+    unknown: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -503,10 +505,12 @@ impl Lexer {
             // of leaving source to resolve against a later environment.
             assignment_value: true,
             output_option_value: false,
+            unknown: self.unknown.clone(),
         };
         let mut words = Vec::new();
         let mut previous_is_option = false;
         let mut env_snapshot: Option<std::sync::Arc<Env>> = None;
+        let unknown_snapshot = std::sync::Arc::new(self.unknown.clone());
         let result = loop {
             lx.output_option_value = previous_is_option;
             match lx.next(env) {
@@ -515,6 +519,7 @@ impl Lexer {
                         let snapshot =
                             env_snapshot.get_or_insert_with(|| std::sync::Arc::new(env.clone()));
                         word.assignment_env = Some(std::sync::Arc::clone(snapshot));
+                        word.assignment_unknown = Some(std::sync::Arc::clone(&unknown_snapshot));
                     }
                     previous_is_option = is_output_option(&word.text);
                     words.push(word);
@@ -595,11 +600,11 @@ impl Lexer {
                 redirect_target: false,
                 assignment_value: false,
                 output_option_value: false,
+                unknown: BTreeSet::new(),
             },
             env: env.clone(),
             exported: env.keys().cloned().collect(),
             changed_exports: BTreeSet::new(),
-            unknown: BTreeSet::new(),
             out: Vec::new(),
             cwd_unknown: false,
         };
@@ -1101,8 +1106,6 @@ struct Parser {
     env: Env,
     exported: BTreeSet<String>,
     changed_exports: BTreeSet<String>,
-    /// Names whose current value came from a dynamic assignment.
-    unknown: BTreeSet<String>,
     out: Vec<Command>,
     /// The working directory is not known: a `cd` to a computed directory came
     /// before.
@@ -1361,9 +1364,9 @@ impl Parser {
                 }
                 if v.dynamic {
                     self.env.remove(&k);
-                    self.unknown.insert(k);
+                    self.lx.unknown.insert(k);
                 } else {
-                    self.unknown.remove(&k);
+                    self.lx.unknown.remove(&k);
                     self.env.insert(k, v.text);
                 }
             }
@@ -1380,7 +1383,7 @@ impl Parser {
         if c.argv.iter().any(|w| w.dynamic) || shell_prog {
             if c.argv.iter().any(|w| w.dynamic) {
                 c.shell_env = Some(self.env.clone());
-                c.shell_unknown = Box::new(self.unknown.clone());
+                c.shell_unknown = Box::new(self.lx.unknown.clone());
             }
             let exports: BTreeMap<_, _> = self
                 .changed_exports
@@ -1425,10 +1428,10 @@ impl Parser {
                     if let Some((k, v)) = w.text.split_once('=') {
                         if w.dynamic {
                             self.env.remove(k);
-                            self.unknown.insert(k.to_string());
+                            self.lx.unknown.insert(k.to_string());
                         } else {
                             self.env.insert(k.to_string(), v.to_string());
-                            self.unknown.remove(k);
+                            self.lx.unknown.remove(k);
                         }
                         self.exported.insert(k.to_string());
                         self.changed_exports.insert(k.to_string());

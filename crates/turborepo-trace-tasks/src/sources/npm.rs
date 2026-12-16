@@ -512,7 +512,9 @@ impl Recognizer for Concurrently {
                 recovered = crate::sources::gha::script::recover_word_source_unknown(
                     w,
                     outer_env,
-                    &cmd.shell_unknown,
+                    w.assignment_unknown
+                        .as_deref()
+                        .unwrap_or(cmd.shell_unknown.as_ref()),
                     Some(cx.env),
                 );
                 recovered.as_str()
