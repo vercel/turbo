@@ -937,6 +937,11 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
     Enter::Walk(WalkKey::Link(real.path))
 }
 
+/// How many routes through one canonical directory may credit its entries to
+/// a replay's budget. Sibling fanout up to this many routes stays complete;
+/// repeated fanout beyond it spends the budget instead of growing unboundedly.
+const MAX_REPLAY_VISITS: u16 = 5;
+
 struct ReplayBudget {
     /// Canonical directories whose entries were credited to this replay, and
     /// how many times (up to two routes may credit a shared directory).
@@ -997,10 +1002,10 @@ fn replay_inner(
     };
     let visits = budget.counted.entry(key.to_path_buf()).or_insert(0);
     // Every canonical directory may credit its entries on a bounded number of
-    // routes (at most the walk depth): sibling fanout at one directory stays
-    // complete, while repeated fanout across many levels still drains the
-    // budget instead of multiplying routes without bound.
-    if *visits < MAX_DEPTH as u16 {
+    // routes: a sibling fanout at one directory stays complete, while repeated
+    // fanout across many levels still drains the budget instead of multiplying
+    // routes without bound.
+    if *visits < MAX_REPLAY_VISITS {
         *visits += 1;
         budget.budget = budget.budget.saturating_add(entries.len());
     }
@@ -1874,7 +1879,7 @@ mod tests {
             "{} files",
             css.len()
         );
-        let bound = 2 * (MAX_DEPTH + 1) * (DEPTH + 1);
+        let bound = 4 * (MAX_DEPTH + 1) * (DEPTH + 1);
         assert!(css.len() <= bound, "{} > {bound}", css.len());
     }
 
