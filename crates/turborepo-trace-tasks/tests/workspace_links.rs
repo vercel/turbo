@@ -187,3 +187,28 @@ fn discover_keeps_a_package_behind_a_second_sibling_replay_link() {
     let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
     assert!(ws.package("sibling").is_some(), "{found:?}");
 }
+
+#[test]
+fn discover_keeps_a_package_behind_a_second_nested_replay_link() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    write(
+        &root,
+        "package.json",
+        r#"{"workspaces":["packages/**","!packages/a/**","!packages/b/**","!packages/c/**"]}"#,
+    );
+    package(&root, "deep/pkg", "deep-pkg");
+    std::fs::create_dir_all(root.join("shared")).unwrap();
+    turborepo_trace_core::os::symlink("../actual", root.join("shared/nested")).unwrap();
+    std::fs::create_dir_all(root.join("actual")).unwrap();
+    turborepo_trace_core::os::symlink("../deep", root.join("actual/next")).unwrap();
+    std::fs::create_dir_all(root.join("packages")).unwrap();
+    for alias in ["a", "b", "c", "d"] {
+        turborepo_trace_core::os::symlink("../shared", root.join(format!("packages/{alias}")))
+            .unwrap();
+    }
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(ws.package("deep-pkg").is_some(), "{found:?}");
+}

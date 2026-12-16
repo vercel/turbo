@@ -953,7 +953,7 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
 /// descendants. Links deeper than that are replayed at most
 /// [`MAX_REPLAYED_ROUTES_PER_TARGET`] times per target and depth across the
 /// walk, so alias graphs cannot multiply routes exponentially.
-const MAX_REPLAYED_ROUTES_PER_TARGET: u8 = 1;
+const MAX_REPLAYED_ROUTES_PER_TARGET: u8 = 3;
 
 fn replay(
     dir: &Path,
@@ -1002,8 +1002,7 @@ fn replay_inner(
                     _ => std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone()),
                 };
                 if nested_links == 0 {
-                    let mut branch = HashSet::new();
-                    truncated |= replay_inner(&e.path, depth + 1, dirs, 1, links, &mut branch, f);
+                    truncated |= replay_inner(&e.path, depth + 1, dirs, 1, links, local, f);
                     continue;
                 }
                 if !local.insert((real.clone(), depth + 1)) {
@@ -1729,9 +1728,10 @@ mod tests {
 
     /// Two aliases per level make a compact acyclic graph whose route count
     /// doubles per level. A real directory is walked once per depth it appears
-    /// at, and the depths a target is walked at only go down, so the CSS file
-    /// at the end is reached once per depth rather than once per route to
-    /// it, and the tree's own path to it is one of them.
+    /// at, and the depths a target is walked at only go down, so the tree's
+    /// own path reaches the CSS file once per depth rather than once per route
+    /// to it. Skipped aliases replay at most [`MAX_REPLAYED_ROUTES_PER_TARGET`]
+    /// additional nested-link routes per target and depth.
     #[test]
     fn a_walk_costs_one_route_per_real_directory_per_depth() {
         const DEPTH: usize = 12;
@@ -1759,7 +1759,8 @@ mod tests {
             })
         });
         assert!(css.contains(&level(DEPTH).join("a.css")), "{css:?}");
-        assert!(css.len() <= MAX_DEPTH + 1, "{}", css.len());
+        let max_css = (MAX_DEPTH + 1) * (1 + usize::from(MAX_REPLAYED_ROUTES_PER_TARGET));
+        assert!(css.len() <= max_css, "{}", css.len());
         // Every real directory is a directory of the walk, and none is walked
         // more than once per depth of the walk.
         let mut dirs = Vec::new();
