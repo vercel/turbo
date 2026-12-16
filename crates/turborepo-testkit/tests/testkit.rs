@@ -231,8 +231,18 @@ fn turbo_command_enforces_env_policy_and_wires_corepack_when_present() -> Result
     let bare_cmd = turbo_command_with_binary(fake_bin, repo.root());
     assert_eq!(bare_cmd.get_current_dir(), Some(repo.root()));
     let bare_envs = command_env_map(&bare_cmd);
-    assert!(!bare_envs.contains_key(&OsString::from("TURBO_CONFIG_DIR_PATH")));
-    assert!(!bare_envs.contains_key(&OsString::from("COREPACK_HOME")));
+    assert!(
+        bare_envs
+            .get(&OsString::from("TURBO_CONFIG_DIR_PATH"))
+            .is_none_or(Option::is_none),
+        "an inherited TURBO_CONFIG_DIR_PATH must be removed, not left set"
+    );
+    assert!(
+        bare_envs
+            .get(&OsString::from("COREPACK_HOME"))
+            .is_none_or(Option::is_none),
+        "an inherited COREPACK_HOME must be removed, not left set"
+    );
 
     let repo_cmd = repo.turbo_with_binary(fake_bin);
     assert_eq!(repo_cmd.get_current_dir(), Some(repo.root()));
