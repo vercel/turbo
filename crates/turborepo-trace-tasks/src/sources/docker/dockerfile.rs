@@ -279,9 +279,31 @@ pub fn heredoc_markers(s: &str) -> Vec<(String, bool)> {
     out
 }
 
-/// Known build variables: `Some(value)`, or `None` for a declared `ARG` without
-/// a value.
-pub type BuildVars = BTreeMap<String, Option<String>>;
+/// What a build variable holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VarValue {
+    /// A known value.
+    Known(String),
+    /// Declared without a value (a bare `ARG` or a `--build-arg` with no
+    /// value): Docker treats it as unset, so defaults apply.
+    Unset,
+    /// Its value was not retained (past the value budget or resolved from an
+    /// unknown variable): any expansion that reads it is unknown.
+    Unknown,
+}
+
+impl VarValue {
+    /// The value, when known.
+    pub fn known(&self) -> Option<&str> {
+        match self {
+            VarValue::Known(value) => Some(value),
+            VarValue::Unset | VarValue::Unknown => None,
+        }
+    }
+}
+
+/// Build variables by name.
+pub type BuildVars = BTreeMap<String, VarValue>;
 
 /// Longest text one substitution may produce. A value copied once per reference
 /// (`$A$A$A…`) would otherwise materialize as often as the argument names it.
@@ -308,10 +330,11 @@ impl Substitution {
         self.unknown.is_empty() && !self.overflow
     }
 
-    /// The text to keep for an `ARG` default: such a default that names an
-    /// unknown variable stays text, and an expansion past the cap is dropped.
+    /// The known text to keep for an `ARG` default, or `None` when the default
+    /// reads an unknown variable or overflows the cap: the assigned value is
+    /// then unknown, not literal `${…}` text.
     pub fn arg_default(self) -> Option<String> {
-        (!self.overflow).then_some(self.text)
+        self.known().then_some(self.text)
     }
 }
 
@@ -457,12 +480,13 @@ fn subst_into(
                 let name = &inner[..name_len];
                 let modifier = &inner[name_len..];
                 let declared = vars.get(name);
-                let val = declared.and_then(|v| v.as_deref());
-                let set = val.is_some();
+                let val = declared.and_then(VarValue::known);
+                let set = matches!(declared, Some(VarValue::Known(_)));
                 let nonempty = val.is_some_and(|v| !v.is_empty());
-                // A variable held unknown may be any text, so an operator that
-                // tests it (`:-`, `:+`) cannot pick a branch.
-                let fit = if declared.is_some_and(|v| v.is_none()) {
+                // A variable held unknown may be any text, so any expansion of
+                // it is unknown. Unset variables fall through to the operator
+                // rules, which apply their default.
+                let fit = if matches!(declared, Some(VarValue::Unknown)) {
                     unknown.push(name.to_string());
                     out.push(&format!("${{{inner}}}"))
                 } else if let Some(w) = modifier.strip_prefix(":-") {
@@ -516,7 +540,7 @@ fn subst_into(
                     j += 1;
                 }
                 let name: String = chars[i + 1..j].iter().collect();
-                match vars.get(&name).and_then(|v| v.as_deref()) {
+                match vars.get(&name).and_then(VarValue::known) {
                     Some(v) => {
                         if !out.push(v) {
                             return false;
@@ -663,9 +687,9 @@ mod tests {
     #[test]
     fn substitution() {
         let mut v = BuildVars::new();
-        v.insert("APP".into(), Some("web".into()));
-        v.insert("EMPTY".into(), Some(String::new()));
-        v.insert("NOVAL".into(), None);
+        v.insert("APP".into(), VarValue::Known("web".into()));
+        v.insert("EMPTY".into(), VarValue::Known(String::new()));
+        v.insert("NOVAL".into(), VarValue::Unset);
         let s = |x: &str| substitute(x, &v, '\\');
         assert_eq!(s("apps/$APP/x").text, "apps/web/x");
         assert_eq!(
@@ -673,6 +697,11 @@ mod tests {
             "web-d-u-alt"
         );
         assert_eq!(s("\\$APP").text, "$APP");
+        // An unset variable resolves its default.
+        assert_eq!(s("${NOVAL:-d}").text, "d");
+        assert_eq!(s("${NOVAL-d}").text, "d");
+        assert_eq!(s("${NOVAL:+a}").text, "");
+        assert_eq!(s("${NOVAL+a}").text, "");
         let e = s("$NOVAL/$UNSET");
         assert_eq!(e.text, "${NOVAL}/${UNSET}");
         assert_eq!(e.unknown, ["NOVAL", "UNSET"]);
@@ -683,7 +712,10 @@ mod tests {
     #[test]
     fn expansion_past_the_cap_is_not_a_value() {
         let mut v = BuildVars::new();
-        v.insert("HALF".into(), Some("x".repeat(MAX_EXPANSION / 2)));
+        v.insert(
+            "HALF".into(),
+            VarValue::Known("x".repeat(MAX_EXPANSION / 2)),
+        );
         let e = substitute("$HALF$HALF", &v, '\\');
         assert!(e.known());
         assert_eq!(e.text.len(), MAX_EXPANSION);
@@ -701,7 +733,7 @@ mod tests {
     #[test]
     fn a_modifier_of_an_unknown_value_is_unknown() {
         let mut v = BuildVars::new();
-        v.insert("HIDDEN".into(), None);
+        v.insert("HIDDEN".into(), VarValue::Unknown);
         for src in ["${HIDDEN:-d}", "${HIDDEN-d}", "${HIDDEN:+a}", "${HIDDEN+a}"] {
             let e = substitute(src, &v, '\\');
             assert!(!e.known(), "{src}");

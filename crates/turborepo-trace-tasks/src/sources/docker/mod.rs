@@ -42,6 +42,7 @@ pub mod dockerfile;
 pub mod ignore;
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
@@ -50,10 +51,8 @@ use turborepo_trace_core::UncertaintyKind;
 use turborepo_trace_frameworks::fsx;
 
 use self::{
-    dockerfile::{
-        Args as DArgs, BuildVars, Instruction, MAX_EXPANSION, Substitution, VarBudget, substitute,
-    },
-    ignore::{Ignore, clean},
+    dockerfile::{Args as DArgs, BuildVars, Instruction, substitute},
+    ignore::{Ignore, MAX_MEMBERSHIP_BYTES, clean},
 };
 use crate::{
     recognizers::util::{Arg, Args, opt, opts, positionals},
@@ -216,9 +215,9 @@ fn local_sources(df: &dockerfile::Dockerfile) -> Vec<String> {
             "ARG" => {
                 for w in ins.args.words() {
                     if let Some((k, v)) = w.split_once('=') {
-                        vars.insert(k.to_string(), Some(v.to_string()));
+                        vars.insert(k.to_string(), dockerfile::VarValue::Known(v.to_string()));
                     } else {
-                        vars.entry(w.clone()).or_insert(None);
+                        vars.entry(w.clone()).or_insert(dockerfile::VarValue::Unset);
                     }
                 }
             }
@@ -373,8 +372,9 @@ pub fn analyze(
         ws,
         ctx: &ctx,
         ig: &ig,
+        vars: dockerfile::VarBudget::new(),
         escape: df.escape,
-        vars: VarBudget::new(),
+        membership_bytes: Cell::new(MAX_MEMBERSHIP_BYTES),
     };
     let mut global = BuildVars::new();
     let mut states: Vec<State> = Vec::new();
@@ -438,13 +438,19 @@ pub fn analyze(
             // Before the first FROM: only global ARGs matter.
             if ins.keyword == "ARG" {
                 for w in ins.args.words() {
-                    let (k, v) = match w.split_once('=') {
+                    let (k, default) = match w.split_once('=') {
                         Some((k, v)) => (k.to_string(), Some(v.to_string())),
                         None => (w.clone(), None),
                     };
                     let v = match args.get(&k) {
                         Some(x) => x.clone(),
-                        None => v.and_then(|d| substitute(&d, &global, df.escape).arg_default()),
+                        None => match default {
+                            Some(d) => match substitute(&d, &global, df.escape).arg_default() {
+                                Some(text) => dockerfile::VarValue::Known(text),
+                                None => dockerfile::VarValue::Unknown,
+                            },
+                            None => dockerfile::VarValue::Unset,
+                        },
                     };
                     cx.store(&mut global, k, v);
                 }
@@ -460,47 +466,61 @@ pub fn analyze(
     a
 }
 
+/// What a substitution whose text is not its argument's value is missing.
+fn unknown_reason(e: &dockerfile::Substitution) -> String {
+    if e.unknown.is_empty() {
+        format!("an expansion past {} bytes", dockerfile::MAX_EXPANSION)
+    } else {
+        format!("unknown {}", e.unknown.join(", "))
+    }
+}
+
 /// What instruction evaluation needs.
 struct Cx<'a> {
     ws: &'a Workspace,
     ctx: &'a Path,
     ig: &'a Ignore,
-    escape: char,
     /// What build variables may still hold.
-    vars: VarBudget,
-}
-
-/// What a substitution whose text is not its argument's value is missing.
-fn unknown_reason(e: &Substitution) -> String {
-    if e.unknown.is_empty() {
-        format!("an expansion past {MAX_EXPANSION} bytes")
-    } else {
-        format!("unknown {}", e.unknown.join(", "))
-    }
+    vars: dockerfile::VarBudget,
+    escape: char,
+    /// What the `.dockerignore` memberships of this analysis may still retain.
+    membership_bytes: Cell<usize>,
 }
 
 impl Cx<'_> {
     /// Records `value` for `name`, or holds it unknown when the value is not
     /// known or its bytes pass what build variables may hold. The value it
     /// replaces is released first, so a smaller value still fits.
-    fn store(&mut self, vars: &mut BuildVars, name: String, value: Option<String>) {
-        if let Some(old) = vars.remove(&name).flatten() {
+    fn store(&mut self, vars: &mut BuildVars, name: String, value: dockerfile::VarValue) {
+        if let Some(dockerfile::VarValue::Known(old)) = vars.remove(&name) {
             self.vars.refund(old.len());
         }
-        let value = value.filter(|v| self.vars.take(v.len()));
+        let value = match value {
+            dockerfile::VarValue::Known(v) if self.vars.take(v.len()) => {
+                dockerfile::VarValue::Known(v)
+            }
+            dockerfile::VarValue::Known(_) => dockerfile::VarValue::Unknown,
+            dockerfile::VarValue::Unset => dockerfile::VarValue::Unset,
+            dockerfile::VarValue::Unknown => dockerfile::VarValue::Unknown,
+        };
         vars.insert(name, value);
     }
 
     /// Gives back the bytes of a map of values that is dropped.
     fn release(&mut self, vars: &BuildVars) {
-        for value in vars.values().flatten() {
+        for value in vars.values().filter_map(dockerfile::VarValue::known) {
             self.vars.refund(value.len());
         }
     }
 
     /// The image of a `FROM`: supplied arguments overlay the globals only while
     /// the image is read.
-    fn base_image(&mut self, raw: &str, global: &BuildVars, args: &BuildVars) -> Substitution {
+    fn base_image(
+        &mut self,
+        raw: &str,
+        global: &BuildVars,
+        args: &BuildVars,
+    ) -> dockerfile::Substitution {
         if args.is_empty() {
             return substitute(raw, global, self.escape);
         }
@@ -522,8 +542,12 @@ impl Cx<'_> {
         let mut out = BuildVars::new();
         for (name, value) in vars {
             let value = match value {
-                Some(v) if self.vars.take(v.len()) => Some(v.clone()),
-                _ => None,
+                dockerfile::VarValue::Known(v) if self.vars.take(v.len()) => {
+                    dockerfile::VarValue::Known(v.clone())
+                }
+                dockerfile::VarValue::Known(_) => dockerfile::VarValue::Unknown,
+                dockerfile::VarValue::Unset => dockerfile::VarValue::Unset,
+                dockerfile::VarValue::Unknown => dockerfile::VarValue::Unknown,
             };
             out.insert(name.clone(), value);
         }
@@ -560,8 +584,15 @@ impl Cx<'_> {
                     let v = match args.get(&k) {
                         Some(x) => x.clone(),
                         None => match default {
-                            Some(d) => substitute(&d, &state.vars, self.escape).arg_default(),
-                            None => global.get(&k).cloned().flatten(),
+                            Some(d) => match substitute(&d, &state.vars, self.escape).arg_default()
+                            {
+                                Some(text) => dockerfile::VarValue::Known(text),
+                                None => dockerfile::VarValue::Unknown,
+                            },
+                            None => global
+                                .get(&k)
+                                .cloned()
+                                .unwrap_or(dockerfile::VarValue::Unset),
                         },
                     };
                     self.store(&mut state.vars, k, v);
@@ -571,7 +602,11 @@ impl Cx<'_> {
                 if let DArgs::Shell(s) = &ins.args {
                     for (k, v) in dockerfile::env_pairs(s) {
                         let e = substitute(&v, &state.vars, self.escape);
-                        let v = if e.known() { Some(e.text) } else { None };
+                        let v = if e.known() {
+                            dockerfile::VarValue::Known(e.text)
+                        } else {
+                            dockerfile::VarValue::Unknown
+                        };
                         self.store(&mut state.vars, k, v);
                     }
                 }
@@ -630,9 +665,32 @@ impl Cx<'_> {
         stage.spec.tool("docker", f);
     }
 
+    /// Adds the memberships of the files the source `src` copies, minus
+    /// `extra` excludes, drawn from the analysis's membership budget.
+    ///
+    /// Past [`MAX_MEMBERSHIP_BYTES`] the memberships cover the whole source and
+    /// the task records that its `COPY` inputs are broader than the build's.
+    fn memberships(&self, spec: &mut TaskSpec, src: Option<&str>, extra: &[String], reason: &str) {
+        let mut budget = self.membership_bytes.get();
+        let e = self
+            .ig
+            .memberships(self.ctx, src, extra, reason, &mut budget);
+        self.membership_bytes.set(budget);
+        spec.memberships.extend(e.memberships);
+        if e.truncated {
+            spec.uncertain(
+                UncertaintyKind::PatternTooBroad,
+                format!(
+                    "`.dockerignore` expands past {MAX_MEMBERSHIP_BYTES} bytes of exclusions for \
+                     this Dockerfile; `{reason}` covers the whole source, so files the build does \
+                     not copy are inputs too"
+                ),
+            );
+        }
+    }
+
     fn whole_context(&self, spec: &mut TaskSpec, reason: &str) {
-        spec.memberships
-            .extend(self.ig.memberships(self.ctx, None, &[], reason));
+        self.memberships(spec, None, &[], reason);
     }
 
     fn copy(&self, ins: &Instruction, stage: &mut Stage, state: &mut State, earlier: &[Stage]) {
@@ -689,10 +747,7 @@ impl Cx<'_> {
             let c = clean(&s);
             let reason = format!("{} {}", ins.keyword, if c.is_empty() { "." } else { &c });
             if c.is_empty() {
-                stage
-                    .spec
-                    .memberships
-                    .extend(self.ig.memberships(self.ctx, None, &excludes, &reason));
+                self.memberships(&mut stage.spec, None, &excludes, &reason);
                 state
                     .mounts
                     .push((dest_abs.clone(), self.ctx.to_path_buf()));
@@ -700,12 +755,7 @@ impl Cx<'_> {
             }
             // `{c,c/**}` covers a file or a directory source without a filesystem check (a
             // probe during discovery would be shared by every task of the package).
-            stage.spec.memberships.extend(self.ig.memberships(
-                self.ctx,
-                Some(&c),
-                &excludes,
-                &reason,
-            ));
+            self.memberships(&mut stage.spec, Some(&c), &excludes, &reason);
             let path = fsx::join(self.ctx, &c);
             let last = c.rsplit('/').next().unwrap_or(&c);
             if crate::glob::is_glob(&c) {
@@ -775,12 +825,12 @@ impl Cx<'_> {
             let c = clean(&e.text);
             let path = fsx::join(self.ctx, &c);
             let reason = format!("RUN --mount {}", if c.is_empty() { "." } else { &c });
-            stage.spec.memberships.extend(self.ig.memberships(
-                self.ctx,
+            self.memberships(
+                &mut stage.spec,
                 (!c.is_empty()).then_some(c.as_str()),
                 &[],
                 &reason,
-            ));
+            );
             if !target.is_empty() {
                 mounts.push((image_join(&state.workdir, target), path));
             }
@@ -813,7 +863,7 @@ impl Cx<'_> {
         let env: BTreeMap<String, String> = state
             .vars
             .iter()
-            .filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
+            .filter_map(|(k, v)| v.known().map(|v| (k.clone(), v.to_owned())))
             .collect();
         let parsed = crate::shell::parse(&script, &cwd, &env);
         let Some(pkg) = self
@@ -1205,8 +1255,13 @@ fn build_args(vals: &[&str], env: &BTreeMap<String, String>) -> BuildVars {
     let mut out = BuildVars::new();
     for v in vals {
         match v.split_once('=') {
-            Some((k, v)) => out.insert(k.to_string(), Some(v.to_string())),
-            None => out.insert(v.to_string(), env.get(*v).cloned()),
+            Some((k, v)) => out.insert(k.to_string(), dockerfile::VarValue::Known(v.to_string())),
+            None => out.insert(
+                v.to_string(),
+                env.get(*v).map_or(dockerfile::VarValue::Unset, |s| {
+                    dockerfile::VarValue::Known(s.clone())
+                }),
+            ),
         };
     }
     out
@@ -1303,12 +1358,7 @@ fn build_command(
             UncertaintyKind::UnresolvedSpecifier,
             format!("docker build --target {} not found", target.unwrap_or("")),
         );
-        out.memberships.extend(Ignore::default().memberships(
-            &a.context,
-            None,
-            &[],
-            "docker build context",
-        ));
+        out.membership(&a.context, "**", "docker build context");
         return Recognition::Partial;
     };
     if same && discoverable(cx.repo_root, &file, is_dockerfile_name) {
@@ -1613,7 +1663,7 @@ fn run_command(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{dockerfile::MAX_EXPANSION, *};
 
     #[test]
     fn names() {
@@ -1667,44 +1717,6 @@ mod tests {
             Some(PathBuf::from("/repo/packages"))
         );
         assert_eq!(map_image_path(&m, "/usr"), None);
-    }
-
-    #[test]
-    fn stages_and_sources() {
-        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
-        let src = "ARG NODE=20\nFROM node:${NODE}-alpine AS base\nWORKDIR /app\nFROM base AS deps\n\
-                   COPY package.json pnpm-lock.yaml ./\nRUN pnpm install --frozen-lockfile\n\
-                   FROM base AS build\nCOPY --from=deps /app/node_modules ./node_modules\nCOPY . .\n\
-                   ARG APP\nCOPY apps/${APP} ./x\nRUN pnpm build\nFROM nginx:1.27\nCOPY --from=build /app/dist /usr/share/nginx/html\n\
-                   ADD https://example.com/x.tgz /tmp/\n";
-        let a = analyze(
-            &ws,
-            Path::new("/nonexistent-docker/Dockerfile"),
-            Some(src),
-            Some(Path::new("/nonexistent-docker")),
-            &BuildVars::new(),
-        );
-        assert_eq!(a.stages.len(), 4);
-        assert_eq!(a.stages[0].spec.toolchain[0].name, "node:20-alpine");
-        assert_eq!(a.stages[1].deps, BTreeSet::from([0]));
-        assert_eq!(a.stages[1].spec.memberships.len(), 2);
-        assert_eq!(a.stages[2].deps, BTreeSet::from([0, 1]));
-        // `COPY apps/${APP}` with an unknown ARG.
-        assert!(!a.stages[2].spec.uncertainties.is_empty());
-        assert_eq!(a.stages[3].id(), "3");
-        assert!(
-            a.stages[3]
-                .spec
-                .toolchain
-                .iter()
-                .any(|t| t.ecosystem == "url")
-        );
-        assert_eq!(a.closure(3), vec![0, 1, 2, 3]);
-        assert!(
-            a.runs
-                .iter()
-                .any(|r| r.report.program.as_deref() == Some("pnpm"))
-        );
     }
 
     /// `ENV A=$A$A` copies the previous value, so a short Dockerfile doubles it
@@ -1830,6 +1842,69 @@ mod tests {
         );
     }
 
+    /// A budget-dropped variable feeding an `ARG` default leaves the `ARG`
+    /// unknown, not the literal `${A:+src}` text.
+    #[test]
+    fn an_arg_default_from_a_dropped_value_stays_unknown() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let mut src = String::from("FROM alpine\nENV A=x\n");
+        // 17 doublings pass the 64 KiB cap on the value itself.
+        for _ in 0..17 {
+            src.push_str("ENV A=$A$A\n");
+        }
+        src.push_str("ARG B=${A:+src}\nCOPY $B /out\n");
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let details: Vec<String> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.chars().take(64).collect())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("COPY source `$B` uses unknown B")),
+            "{details:?}"
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "**"),
+            "{:?}",
+            a.stages[0].spec.memberships
+        );
+    }
+
+    /// A bare `ARG APP` is unset, not unknown: its conditional default names
+    /// the build context, so standalone discovery finds the inputs above the
+    /// Dockerfile.
+    #[test]
+    fn an_unset_arg_resolves_its_conditional_default() {
+        let df = dockerfile::parse("FROM alpine\nARG APP\nCOPY ${APP:-apps/web} /app\n");
+        assert_eq!(local_sources(&df), vec!["apps/web".to_string()]);
+
+        let root = std::env::temp_dir().join(format!("turbo-docker-ctx-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::create_dir_all(root.join("docker")).unwrap();
+        let dockerfile = root.join("docker/Dockerfile");
+        std::fs::write(
+            &dockerfile,
+            "FROM alpine\nARG APP\nCOPY ${APP:-apps/web} /app\n",
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// An exclusion whose expansion overflows is dropped instead of applied as
     /// its prefix (`**$H` leaves `**`, which excludes everything).
     #[test]
@@ -1882,7 +1957,7 @@ mod tests {
         }
         src.push_str("FROM s15\nENV SOURCE=src\nCOPY $SOURCE /out\n");
         let mut args = BuildVars::new();
-        args.insert("UNRELATED".into(), Some("1".into()));
+        args.insert("UNRELATED".into(), dockerfile::VarValue::Known("1".into()));
         let a = analyze(
             &ws,
             Path::new("/nonexistent-docker/Dockerfile"),
@@ -1973,5 +2048,84 @@ mod tests {
             &BuildVars::new(),
         );
         assert_eq!(a.stages[2].deps, BTreeSet::from([0, 1]));
+    }
+
+    #[test]
+    fn stages_and_sources() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let src = "ARG NODE=20\nFROM node:${NODE}-alpine AS base\nWORKDIR /app\nFROM base AS deps\n\
+                   COPY package.json pnpm-lock.yaml ./\nRUN pnpm install --frozen-lockfile\n\
+                   FROM base AS build\nCOPY --from=deps /app/node_modules ./node_modules\nCOPY . .\n\
+                   ARG APP\nCOPY apps/${APP} ./x\nRUN pnpm build\nFROM nginx:1.27\nCOPY --from=build /app/dist /usr/share/nginx/html\n\
+                   ADD https://example.com/x.tgz /tmp/\n";
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        assert_eq!(a.stages.len(), 4);
+        assert_eq!(a.stages[0].spec.toolchain[0].name, "node:20-alpine");
+        assert_eq!(a.stages[1].deps, BTreeSet::from([0]));
+        assert_eq!(a.stages[1].spec.memberships.len(), 2);
+        assert_eq!(a.stages[2].deps, BTreeSet::from([0, 1]));
+        // `COPY apps/${APP}` with an unknown ARG.
+        assert!(!a.stages[2].spec.uncertainties.is_empty());
+        assert_eq!(a.stages[3].id(), "3");
+        assert!(
+            a.stages[3]
+                .spec
+                .toolchain
+                .iter()
+                .any(|t| t.ecosystem == "url")
+        );
+        assert_eq!(a.closure(3), vec![0, 1, 2, 3]);
+        assert!(
+            a.runs
+                .iter()
+                .any(|r| r.report.program.as_deref() == Some("pnpm"))
+        );
+    }
+
+    /// A `.dockerignore` of N exceptions followed by N exclusions expands to
+    /// N² globs of `COPY` inputs, which a sub-megabyte file turns into
+    /// hundreds of millions of them. Past the budget the `COPY` keeps the whole
+    /// context and the task records that its inputs are broader than the build.
+    #[test]
+    fn dockerignore_expansion_is_bounded() {
+        let ctx = Path::new("/nonexistent-docker");
+        let ws = Workspace::from_roots(ctx, Vec::<String>::new());
+        let n = 500;
+        let mut ignore = String::new();
+        for i in 0..n {
+            ignore.push_str(&format!("!keep{i}/**\n"));
+        }
+        for i in 0..n {
+            ignore.push_str(&format!("drop{i}/**\n"));
+        }
+        let a = fsx::with_contents(
+            vec![(ctx.join(".dockerignore"), ignore.into_bytes())],
+            || {
+                analyze(
+                    &ws,
+                    Path::new("/nonexistent-docker/Dockerfile"),
+                    Some("FROM node:20\nCOPY . .\n"),
+                    Some(ctx),
+                    &BuildVars::new(),
+                )
+            },
+        );
+        let spec = &a.stages[0].spec;
+        assert!(
+            spec.uncertainties
+                .iter()
+                .any(|u| u.kind == UncertaintyKind::PatternTooBroad),
+            "{:?}",
+            spec.uncertainties
+        );
+        assert_eq!(spec.memberships.len(), 1, "{:?}", spec.memberships);
+        assert_eq!(spec.memberships[0].pattern, "**");
+        assert!(spec.memberships[0].exclude.is_empty());
     }
 }
