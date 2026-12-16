@@ -748,7 +748,7 @@ fn resolution_fields_reach_a_task_that_preloads_a_package() {
   "name": "@acme/preload",
   "version": "1.0.0",
   "main": "./src/a.js",
-  "exports": { ".": "./src/a.js", "./register": "./src/a.js" }
+  "exports": { ".": { "types": "./src/a.d.ts", "default": "./src/a.js" }, "./register": "./src/a.js" }
 }
 "#;
     let d = tempfile::tempdir().unwrap();
@@ -813,7 +813,7 @@ fn resolution_fields_reach_a_task_that_preloads_a_package() {
     assert_eq!(selection(&[START], &[]), [START]);
 
     // The root `exports` entry.
-    edit("\".\": \"./src/a.js\"", "\".\": \"./src/b.js\"");
+    edit(r#""default": "./src/a.js""#, r#""default": "./src/b.js""#);
     assert_eq!(selection(&["--tasks", "**"], &[]), [build]);
     assert_eq!(selection(&[START], &[]), [START]);
 
@@ -822,6 +822,12 @@ fn resolution_fields_reach_a_task_that_preloads_a_package() {
         r#""main": "./src/a.js","#,
         r#""main": "./src/a.js", "types": "./src/a.d.ts","#,
     );
+    assert!(selection(&["--tasks", "**"], &[]).is_empty());
+    assert!(selection(&[START], &[]).is_empty());
+
+    // A `types` condition nested inside an export entry is type-only too: the
+    // runtime target is unchanged.
+    edit(r#""types": "./src/a.d.ts""#, r#""types": "./src/b.d.ts""#);
     assert!(selection(&["--tasks", "**"], &[]).is_empty());
     assert!(selection(&[START], &[]).is_empty());
 }

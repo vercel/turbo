@@ -1348,7 +1348,7 @@ fn resolution_seeds(
             // A task's edge names its toolchain package, not the entry of it the
             // task loads: any runtime resolution change of the manifest can change
             // what the task runs. Its work does not type-check through the package.
-            if requested && runtime_changed {
+            if requested && runtime_changed && crate::exportsdiff::runtime_changed(old, new)? {
                 out.runtime.push(n);
             }
             continue;

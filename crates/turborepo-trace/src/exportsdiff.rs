@@ -367,6 +367,58 @@ pub fn request_changed(old: &Json, new: &Json, request: &str) -> Result<Outcome,
     Ok(out)
 }
 
+/// Whether the manifests `old` and `new` give a runtime resolver a different
+/// target for any request: the runtime views of `exports` and `imports` plus
+/// the runtime entry fields. Type-only fields and `types` conditions do not
+/// count. Shapes outside the model are reported as [`Shape`], so callers keep
+/// the whole-file treatment.
+pub fn runtime_changed(old: &Json, new: &Json) -> Result<bool, Shape> {
+    match (old.get("exports"), new.get("exports")) {
+        (None, None) => {}
+        (Some(a), Some(b)) => {
+            let (a, b) = (subpath_map(a)?, subpath_map(b)?);
+            if runtime_view(&Json::Obj(a)) != runtime_view(&Json::Obj(b)) {
+                return Ok(true);
+            }
+        }
+        _ => {
+            return Err(Shape(
+                "`exports` exists at one revision only: every request of the package changes \
+                 meaning"
+                    .into(),
+            ));
+        }
+    }
+    match (old.get("imports"), new.get("imports")) {
+        (None, None) => {}
+        (Some(a), Some(b)) => {
+            let (a, b) = (imports_map(a)?, imports_map(b)?);
+            if runtime_view(&Json::Obj(a)) != runtime_view(&Json::Obj(b)) {
+                return Ok(true);
+            }
+        }
+        _ => {
+            return Err(Shape(
+                "`imports` exists at one revision only: every request of the package changes \
+                 meaning"
+                    .into(),
+            ));
+        }
+    }
+    for f in ["main", "module"] {
+        let (a, b) = (old.get(f), new.get(f));
+        if a != b {
+            if !matches!(a, None | Some(Json::Str(_))) || !matches!(b, None | Some(Json::Str(_))) {
+                return Err(Shape(format!("`{f}` is not a path")));
+            }
+            return Ok(true);
+        }
+    }
+    // A string names the browser entry point; an object remaps files. Both
+    // decide what a runtime loader gets.
+    Ok(old.get("browser") != new.get("browser"))
+}
+
 /// Whether any of [`FIELDS`] differs between the two manifests, as written (key
 /// order included).
 pub fn fields_differ(old: &Json, new: &Json) -> Vec<&'static str> {
@@ -608,6 +660,29 @@ mod tests {
             changed(r#"{"exports":null}"#, r#"{"exports":null}"#, "."),
             Ok(SAME)
         );
+    }
+
+    #[test]
+    fn runtime_changed_ignores_type_only_fields() {
+        let old = Json::parse_object(
+            r#"{"exports":{".":{"types":"./a.d.ts","default":"./a.js"}},"main":"./a.js"}"#,
+        )
+        .unwrap();
+        let nested_types = Json::parse_object(
+            r#"{"exports":{".":{"types":"./b.d.ts","default":"./a.js"}},"main":"./a.js"}"#,
+        )
+        .unwrap();
+        let top_level_types = Json::parse_object(
+            r#"{"exports":{".":{"types":"./a.d.ts","default":"./a.js"}},"main":"./a.js","types":"./b.d.ts"}"#,
+        )
+        .unwrap();
+        let runtime = Json::parse_object(
+            r#"{"exports":{".":{"types":"./a.d.ts","default":"./b.js"}},"main":"./a.js"}"#,
+        )
+        .unwrap();
+        assert_eq!(runtime_changed(&old, &nested_types), Ok(false));
+        assert_eq!(runtime_changed(&old, &top_level_types), Ok(false));
+        assert_eq!(runtime_changed(&old, &runtime), Ok(true));
     }
 
     #[test]
