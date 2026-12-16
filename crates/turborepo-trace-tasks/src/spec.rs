@@ -1231,6 +1231,11 @@ pub struct Word {
     /// outer shell leaves those for a child shell rather than expanding them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub escaped_dollars: Vec<usize>,
+    /// Shell variables at the time an array element was assigned, when the
+    /// element is dynamic: recovery resolves rejected expansions against the
+    /// assignment environment, not a later invocation environment.
+    #[serde(skip)]
+    pub assignment_env: Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
 }
 
 impl Word {
@@ -1242,6 +1247,7 @@ impl Word {
             dynamic: false,
             explicit: true,
             escaped_dollars: Vec::new(),
+            assignment_env: None,
         }
     }
 

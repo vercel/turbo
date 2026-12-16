@@ -508,6 +508,7 @@ fn outer_expand_source(s: &str, env: &Env, escaped: &[usize], child_env: Option<
 /// outer references expanded and `\$` references left for the child shell.
 pub(crate) fn recover_word_source(w: &Word, outer_env: &Env, child_env: Option<&Env>) -> String {
     let text = blank_odd_whitespace(&w.text);
+    let outer_env = w.assignment_env.as_deref().unwrap_or(outer_env);
     outer_expand_source(&text, outer_env, &w.escaped_dollars, child_env)
 }
 
@@ -681,7 +682,10 @@ impl Recognizer for ShellScript {
                     );
                     return Recognition::Partial;
                 }
-                let outer_env = cmd.shell_env.as_ref().unwrap_or(cx.env);
+                let outer_env = w
+                    .assignment_env
+                    .as_deref()
+                    .unwrap_or_else(|| cmd.shell_env.as_ref().unwrap_or(cx.env));
                 let known = if w.dynamic {
                     simple_var_ref(&w.text).and_then(|name| outer_env.get(name))
                 } else {
@@ -1208,6 +1212,17 @@ mod tests {
             out.outputs
         );
         let inline = format!("node gen.js --pad={} > dist/out.js", "x".repeat(4200));
+        let out = run(&format!(
+            "CMD='{inline}'; cmd=(bash -c \"$CMD\"); CMD=true; \"${{cmd[@]}}\""
+        ));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let inline = format!("node gen.js --pad={} > dist/out.js", "x".repeat(70_000));
         let out = run(&format!(
             "CMD='{inline}'; cmd=(bash -c \"$CMD\"); CMD=true; \"${{cmd[@]}}\""
         ));

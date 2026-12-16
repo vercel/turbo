@@ -505,10 +505,16 @@ impl Lexer {
         };
         let mut words = Vec::new();
         let mut previous_is_option = false;
+        let mut env_snapshot: Option<std::sync::Arc<Env>> = None;
         let result = loop {
             lx.output_option_value = previous_is_option;
             match lx.next(env) {
-                Tok::Word { word, .. } => {
+                Tok::Word { mut word, .. } => {
+                    if word.dynamic {
+                        let snapshot =
+                            env_snapshot.get_or_insert_with(|| std::sync::Arc::new(env.clone()));
+                        word.assignment_env = Some(std::sync::Arc::clone(snapshot));
+                    }
                     previous_is_option = is_output_option(&word.text);
                     words.push(word);
                 }
