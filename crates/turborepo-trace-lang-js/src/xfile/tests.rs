@@ -1810,3 +1810,64 @@ fn an_array_method_hands_its_elements_to_a_callback() {
         );
     }
 }
+
+/// More than 16 distinct handoffs of a parameter turn its handoffs and the
+/// reads through it unknown, rather than listing all of them.
+#[test]
+fn handoffs_past_the_cap_are_unknown() {
+    let build = |n: usize| {
+        let mut src = String::from("import { h } from './m';\nexport function f(p: any) {\n");
+        for _ in 0..n {
+            src.push_str("  h(p);\n");
+        }
+        src.push_str("  return p.a;\n}\n");
+        facts(&src, "handoffs.ts")
+    };
+    let at_cap = build(16);
+    assert!(
+        at_cap.contains("fn f: named returns f#0.a | changed .a(import(./m#h)@0"),
+        "{at_cap}"
+    );
+    assert!(at_cap.contains("hands #0 to [import(./m#h)@0"), "{at_cap}");
+    assert!(!at_cap.contains("and unknown code"), "{at_cap}");
+    let over = build(17);
+    assert!(
+        over.contains("fn f: named returns f#0.a | ?unknown"),
+        "{over}"
+    );
+    assert!(over.contains("hands #0 to [] and unknown code"), "{over}");
+}
+
+/// A parameter handed to many imported calls and read through many distinct
+/// properties stays linear: the handoff set saturates instead of being rebuilt
+/// for every property read.
+#[test]
+fn many_handoffs_and_property_reads_stay_linear() {
+    const N: usize = 3_000;
+    let mut src = String::from("import { h } from './m';\nexport function f(p: any) {\n");
+    for _ in 0..N {
+        src.push_str("  h(p);\n");
+    }
+    for i in 0..N {
+        src.push_str(&format!("  h(p.a{i});\n"));
+    }
+    src.push_str("  return p;\n}\n");
+    let t = std::time::Instant::now();
+    let f = facts(&src, "handoffs.ts");
+    assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
+    assert!(
+        f.contains("fn f: named returns f#0 hands #0 to [] and unknown code"),
+        "{}",
+        &f[..f.len().min(500)]
+    );
+    assert!(
+        f.contains("import(./m#h)(f#0.a0 | ?unknown)"),
+        "{}",
+        &f[..f.len().min(500)]
+    );
+    assert!(
+        f.contains(&format!("import(./m#h)(f#0.a{} | ?unknown)", N - 1)),
+        "{}",
+        &f[..f.len().min(500)]
+    );
+}
