@@ -55,7 +55,10 @@ pub enum ValidateError {
 impl ValidateError {
     fn retained_bytes(&self) -> usize {
         match self {
-            Self::MissingTask { task_id, package_name } => task_id.len() + package_name.len(),
+            Self::MissingTask {
+                task_id,
+                package_name,
+            } => task_id.len() + package_name.len(),
             Self::MissingPackageJson { package } => package.len(),
             Self::DependencyOnPersistentTask {
                 persistent_task,
