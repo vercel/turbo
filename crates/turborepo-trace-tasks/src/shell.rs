@@ -509,9 +509,7 @@ impl Lexer {
                     previous_is_option = is_output_option(&word.text);
                     words.push(word);
                 }
-                Tok::Sep(_) => {
-                    previous_is_option = false;
-                }
+                Tok::Sep(_) => {}
                 Tok::Eof => break Some(words),
                 _ => break None,
             }
@@ -1905,6 +1903,13 @@ mod tests {
         src.push_str(&format!(
             "; O=\"{nested}\"; cmd=(tsc src/index.ts --outDir \"$O\"); \"${{cmd[@]}}\""
         ));
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.argv[3].text, nested);
+        assert!(!c.argv[3].dynamic);
+
+        src.truncate(src.len() - "; \"${cmd[@]}\"".len());
+        src.push_str("; cmd=(\n  tsc\n  src/index.ts\n  --outDir\n  \"$O\"\n); \"${cmd[@]}\"");
         let r = p(&src);
         let c = r.commands.last().unwrap();
         assert_eq!(c.argv[3].text, nested);
