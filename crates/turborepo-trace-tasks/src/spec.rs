@@ -1240,15 +1240,67 @@ pub struct Word {
 
 impl PartialEq for Word {
     fn eq(&self, other: &Self) -> bool {
-        self.text == other.text
-            && self.glob == other.glob
-            && self.dynamic == other.dynamic
-            && self.explicit == other.explicit
-            && self.escaped_dollars == other.escaped_dollars
+        if self.text != other.text
+            || self.glob != other.glob
+            || self.dynamic != other.dynamic
+            || self.explicit != other.explicit
+            || self.escaped_dollars != other.escaped_dollars
+        {
+            return false;
+        }
+        // An array element's recovery reads the assignment environment only for
+        // variables its dynamic source still references. Bindings it never
+        // reads (a loop counter, an unrelated command) do not make otherwise
+        // identical literals distinct.
+        let ea = self.assignment_env.as_deref();
+        let eb = other.assignment_env.as_deref();
+        for name in env_refs(&self.text) {
+            let va = ea.and_then(|e| e.get(name));
+            let vb = eb.and_then(|e| e.get(name));
+            if va != vb {
+                return false;
+            }
+        }
+        true
     }
 }
 
 impl Eq for Word {}
+
+fn env_refs(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'$' {
+            i += 1;
+            continue;
+        }
+        if b.get(i + 1) == Some(&b'{') {
+            i += 2;
+            let start = i;
+            if i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphabetic()) {
+                i += 1;
+                while i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphanumeric()) {
+                    i += 1;
+                }
+                out.push(&text[start..i]);
+            }
+            continue;
+        }
+        let start = i + 1;
+        if start < b.len() && (b[start] == b'_' || b[start].is_ascii_alphabetic()) {
+            i = start + 1;
+            while i < b.len() && (b[i] == b'_' || b[i].is_ascii_alphanumeric()) {
+                i += 1;
+            }
+            out.push(&text[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
 
 impl Word {
     /// A plain literal word.

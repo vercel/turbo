@@ -1211,6 +1211,26 @@ mod tests {
             "{:?}",
             out.outputs
         );
+        let old = format!("node gen.js --pad={} > dist/old.js", "x".repeat(70_000));
+        let new = format!("node gen.js --pad={} > dist/new.js", "x".repeat(70_000));
+        let script = format!(
+            "CMD={old}\ncmd=(bash -c \"$CMD\")\nCMD={new}\ncmd=(bash -c \"$CMD\")\n\"${{cmd[@]}}\""
+        );
+        let out = run(&script);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/old.js")),
+            "{:?}",
+            out.outputs
+        );
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/new.js")),
+            "{:?}",
+            out.outputs
+        );
         let mut script = String::new();
         for i in 0..9 {
             script.push_str(&format!(
