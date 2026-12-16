@@ -184,9 +184,11 @@ const MAX_EXPANSION: usize = 64 * 1024;
 /// would also lose the links from importers to the producing task.
 const MAX_RECOVERY_EXPANSION: usize = 64 * 1024;
 /// Expanded values at most this long still resolve after both budgets are
-/// exhausted. Paths and output variables are short; keeping them preserves
-/// producer links without allowing a flood of large arguments. Copies stay
-/// bounded by the number of references in the source.
+/// exhausted. Short values are common in paths and output variables; keeping
+/// them preserves producer links without allowing a flood of large arguments.
+/// Redirection targets, assignment values, and path-like values are kept
+/// regardless of length so long known output paths also keep their producer
+/// links.
 const MAX_POST_BUDGET_VALUE: usize = 256;
 
 impl Lexer {
@@ -993,7 +995,10 @@ impl Lexer {
             w.explicit = false;
             return;
         }
-        if fits_word && v.len() <= MAX_POST_BUDGET_VALUE {
+        let preserves_output = self.redirect_target
+            || self.assignment_value
+            || v.bytes().any(|b| matches!(b, b'/' | b'\\' | b'.' | b':'));
+        if fits_word && (preserves_output || v.len() <= MAX_POST_BUDGET_VALUE) {
             self.budget.exhausted.set(true);
             w.text.push_str(v);
             w.explicit = false;
@@ -1758,6 +1763,26 @@ mod tests {
         assert_eq!(c.argv[2].text, "--outfile=dist/out.js");
         assert!(!c.argv[2].dynamic);
         assert_eq!(c.redirects[0].target.text, "dist/out.js");
+        assert!(!c.redirects[0].target.dynamic);
+
+        let base = format!("dist/{}", "p".repeat(300));
+        let long = format!("{base}/out.js");
+        let mut src = format!("A={}", "x".repeat(4096));
+        for _ in 0..17 {
+            src.push_str("; echo $A");
+        }
+        for _ in 0..17 {
+            src.push_str("; B=$A");
+        }
+        src.push_str(&format!(
+            "; D={base}; O=$D/out.js; esbuild in.js --outfile=$O > $O"
+        ));
+        let r = p(&src);
+        assert!(r.expansion_budget_exhausted);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.argv[2].text, format!("--outfile={long}"));
+        assert!(!c.argv[2].dynamic);
+        assert_eq!(c.redirects[0].target.text, long);
         assert!(!c.redirects[0].target.dynamic);
     }
 
