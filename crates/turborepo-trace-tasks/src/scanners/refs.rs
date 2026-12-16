@@ -97,6 +97,20 @@ fn value_end(b: &[u8], start: usize) -> usize {
     j
 }
 
+/// A quote that a newline or the next marker reaches first closes nothing, as
+/// the apostrophe in a description does, and the caller reads the value by the
+/// plain rules instead of running it over a real reference later on the line.
+fn quoted_end(b: &[u8], from: usize, q: u8) -> Option<usize> {
+    let mut j = from;
+    while j < b.len() && b[j] != b'\n' && opens_ref(b, j).is_none() {
+        if b[j] == q {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
 /// Local file targets of `$ref: "file#/pointer"` (JSON and YAML) and GraphQL
 /// `#import` lines in `text` (the part before `#`; internal `#/...` refs
 /// skipped).
@@ -128,14 +142,9 @@ pub fn spec_refs(text: &str) -> Vec<String> {
         }
         let start = j;
         // A quoted value ends at its closing quote and may name a file that
-        // holds `$ref` (`"./defs$ref.json"`). A quote that never closes on the
-        // line quotes nothing, so the plain rules apply from there and the
-        // markers after it are still found.
+        // holds `$ref` (`"./defs$ref.json"`).
         let end = match quote {
-            Some(q) => match b[j..].iter().position(|&c| c == q || c == b'\n') {
-                Some(k) if b[j + k] == q => j + k,
-                _ => value_end(b, j),
-            },
+            Some(q) => quoted_end(b, j, q).unwrap_or_else(|| value_end(b, j)),
             None => value_end(b, j),
         };
         let v = text[start..end].trim();
@@ -247,6 +256,12 @@ mod tests {
             );
             assert!(elapsed < std::time::Duration::from_secs(2), "{elapsed:?}");
         }
+    }
+
+    #[test]
+    fn a_description_quote_does_not_swallow_a_later_reference() {
+        let text = r#"{"description": "$ref: 'see", "$ref": "./real.json", "note": "it's"}"#;
+        assert_eq!(spec_refs(text), ["./real.json", "see\""], "{text}");
     }
 
     #[test]
