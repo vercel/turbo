@@ -249,6 +249,13 @@ impl Recognizer for GoGenerate {
                 let mut env = cx.env.clone();
                 env.extend(directive_env(&f, d.line, &src));
                 let parsed = crate::shell::parse(&d.command, &dir, &env);
+                if parsed.expansion_budget_exhausted {
+                    out.membership(
+                        cx.repo_root.to_path_buf(),
+                        "**",
+                        "shell expansion budget exhausted",
+                    );
+                }
                 out.uncertainties.extend(parsed.uncertainties);
                 let rcx = RecognizeCx { env: &env, ..*cx };
                 for c in &parsed.commands {

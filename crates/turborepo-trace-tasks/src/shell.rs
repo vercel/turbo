@@ -53,9 +53,10 @@ pub struct Parsed {
     /// The working directory after the last command (for multi-line recipes
     /// that keep a shell, such as `.ONESHELL`).
     pub final_cwd: PathBuf,
-    /// Whether an expansion hit [`MAX_WORD`] or [`MAX_EXPANSION`]. Budget
-    /// exhaustion drops later expansions (including paths), so callers
-    /// conservatively cover more than the package directory.
+    /// Whether an expansion hit [`MAX_WORD`], [`MAX_EXPANSION`], or
+    /// [`MAX_REDIRECT_EXPANSION`]. Budget exhaustion drops later expansions
+    /// (including paths), so callers conservatively cover more than the
+    /// package directory.
     pub expansion_budget_exhausted: bool,
 }
 
@@ -71,6 +72,7 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
             depth: 0,
             arrays: BTreeMap::new(),
             budget: Rc::new(ExpansionBudget::default()),
+            redirect_target: false,
         },
         env: env.clone(),
         out: Vec::new(),
@@ -139,13 +141,20 @@ struct Lexer {
     /// command substitutions included), so a per-parse budget covers all of
     /// them.
     budget: Rc<ExpansionBudget>,
+    /// Whether the current word is a redirection target, which charges
+    /// [`ExpansionBudget::redirect_used`] instead of the word budget so
+    /// input/output paths survive exhausted command arguments.
+    redirect_target: bool,
 }
 
 #[derive(Debug, Default)]
 struct ExpansionBudget {
     /// Bytes of expanded values written into words so far ([`MAX_EXPANSION`]).
     used: Cell<usize>,
-    /// Whether either expansion limit was reached.
+    /// Bytes of expanded values written into redirection targets so far
+    /// ([`MAX_REDIRECT_EXPANSION`]).
+    redirect_used: Cell<usize>,
+    /// Whether any expansion limit was reached.
     exhausted: Cell<bool>,
 }
 
@@ -164,6 +173,11 @@ const MAX_WORD: usize = 4 * 1024;
 /// [`MAX_WORD`], but the copies still add up, so the parse as a whole is
 /// bounded too. Real scripts expand a few dozen values of a few dozen bytes.
 const MAX_EXPANSION: usize = 64 * 1024;
+/// Most bytes one parse copies into redirection targets. Kept separate from
+/// [`MAX_EXPANSION`] so input and output paths survive a command whose
+/// arguments exhausted the main budget; losing an output path would also lose
+/// the links from importers to the producing task.
+const MAX_REDIRECT_EXPANSION: usize = 64 * 1024;
 
 impl Lexer {
     fn peek(&self) -> Option<char> {
@@ -465,6 +479,7 @@ impl Lexer {
             depth: self.depth + 1,
             arrays: BTreeMap::new(),
             budget: Rc::clone(&self.budget),
+            redirect_target: false,
         };
         let mut words = Vec::new();
         let result = loop {
@@ -536,6 +551,7 @@ impl Lexer {
                 depth: self.depth + 1,
                 arrays: BTreeMap::new(),
                 budget: Rc::clone(&self.budget),
+                redirect_target: false,
             },
             env: env.clone(),
             out: Vec::new(),
@@ -938,14 +954,25 @@ impl Lexer {
 
     /// Appends the expanded value `v` to `w`, keeping the source text
     /// `self.s[src]` in its place once the word ([`MAX_WORD`]) or this parse
-    /// ([`MAX_EXPANSION`]) is past its budget. The word is then dynamic: the
-    /// shell may expand it to anything, so the parser stops copying the value
-    /// and reports it as a shell uncertainty.
+    /// ([`MAX_EXPANSION`], or [`MAX_REDIRECT_EXPANSION`] for a redirection
+    /// target) is past its budget. The word is then dynamic: the shell may
+    /// expand it to anything, so the parser stops copying the value and
+    /// reports it as a shell uncertainty.
     fn expand(&mut self, w: &mut Word, v: &str, src: Range<usize>) {
         let fits_word = w.text.len().saturating_add(v.len()) <= MAX_WORD;
-        let used = self.budget.used.get();
-        if fits_word && used.saturating_add(v.len()) <= MAX_EXPANSION {
-            self.budget.used.set(used + v.len());
+        let used = if self.redirect_target {
+            &self.budget.redirect_used
+        } else {
+            &self.budget.used
+        };
+        let limit = if self.redirect_target {
+            MAX_REDIRECT_EXPANSION
+        } else {
+            MAX_EXPANSION
+        };
+        let used_bytes = used.get();
+        if fits_word && used_bytes.saturating_add(v.len()) <= limit {
+            used.set(used_bytes + v.len());
             w.text.push_str(v);
             w.explicit = false;
             return;
@@ -953,7 +980,7 @@ impl Lexer {
         self.budget.exhausted.set(true);
         if fits_word {
             self.issue(format!(
-                "expanded values past {MAX_EXPANSION} bytes in one command line"
+                "expanded values past {limit} bytes in one command line"
             ));
         } else {
             self.issue(format!("an expanded word past {MAX_WORD} bytes"));
@@ -996,6 +1023,7 @@ impl Parser {
         let mut in_test = false;
         let mut after_op = false;
         loop {
+            self.lx.redirect_target = pending_redir.is_some();
             let tok = self.lx.next(&self.env);
             if in_test {
                 let was_op = std::mem::replace(&mut after_op, matches!(tok, Tok::Op(..)));
@@ -1634,6 +1662,42 @@ mod tests {
         assert_eq!(argv(&r.commands[0]), ["tsc", "--outDir", "out/dist"]);
         assert!(r.uncertainties.is_empty());
         assert!(!r.expansion_budget_exhausted);
+    }
+
+    /// Redirection targets keep their own expansion budget, so input and
+    /// output paths survive a command that exhausted the argument budget.
+    #[test]
+    fn exhausted_argument_budget_still_resolves_redirection_paths() {
+        let mut src = format!("A={}", "x".repeat(4096));
+        for _ in 0..16 {
+            src.push_str("; echo $A");
+        }
+        src.push_str("; F=../fixtures/data.json; O=dist/out.js; node gen.js < $F > $O");
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        let redirects: Vec<_> = c
+            .redirects
+            .iter()
+            .map(|r| (r.op.as_str(), r.target.text.as_str(), r.target.dynamic))
+            .collect();
+        assert_eq!(
+            redirects,
+            [
+                ("<", "../fixtures/data.json", false),
+                (">", "dist/out.js", false)
+            ]
+        );
+        assert!(r.uncertainties.is_empty(), "{:?}", r.uncertainties);
+        assert!(!r.expansion_budget_exhausted);
+
+        let mut src = format!("A={}", "x".repeat(4096));
+        src.push_str(&format!("; echo {}", "$A ".repeat(16)));
+        src.push_str("; echo $A; O=dist/out.js; node gen.js > $O");
+        let r = p(&src);
+        assert!(r.expansion_budget_exhausted);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.redirects[0].target.text, "dist/out.js");
+        assert!(!c.redirects[0].target.dynamic);
     }
 
     /// Array elements run in nested lexers, but they spend the same per-parse

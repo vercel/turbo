@@ -573,6 +573,13 @@ impl Recognizer for ShellScript {
                     return Recognition::Partial;
                 }
                 let parsed = shell::parse(&blank_odd_whitespace(&w.text), &cmd.cwd, cx.env);
+                if parsed.expansion_budget_exhausted {
+                    out.membership(
+                        cx.repo_root.to_path_buf(),
+                        "**",
+                        "shell expansion budget exhausted",
+                    );
+                }
                 out.uncertainties
                     .extend(parsed.uncertainties.iter().cloned());
                 STACK.with(|s| s.borrow_mut().push(PathBuf::from("<-c>")));
@@ -681,6 +688,13 @@ fn inline_script(
         }
     }
     let parsed = shell::parse(&rw.text, &cmd.cwd, &env);
+    if parsed.expansion_budget_exhausted {
+        out.membership(
+            cx.repo_root.to_path_buf(),
+            "**",
+            "shell expansion budget exhausted",
+        );
+    }
     if !parsed.uncertainties.is_empty() {
         // Command substitutions and `eval` may start tests ([`crate::runs`]).
         crate::runs::scan_unsupported_shell(&rw.text, cx.repo_root, out);

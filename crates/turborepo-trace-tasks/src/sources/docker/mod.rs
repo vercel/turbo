@@ -721,6 +721,13 @@ impl Cx<'_> {
             .filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
             .collect();
         let parsed = crate::shell::parse(&script, &cwd, &env);
+        if parsed.expansion_budget_exhausted {
+            stage.spec.membership(
+                self.ws.root.clone(),
+                "**",
+                "shell expansion budget exhausted",
+            );
+        }
         let Some(pkg) = self
             .ws
             .package_of(&cwd)

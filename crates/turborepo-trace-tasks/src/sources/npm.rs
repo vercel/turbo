@@ -548,6 +548,13 @@ impl Recognizer for Concurrently {
                 Recognition::Full
             } else {
                 let parsed = crate::shell::parse(t, &cmd.cwd, cx.env);
+                if parsed.expansion_budget_exhausted {
+                    out.membership(
+                        cx.repo_root.to_path_buf(),
+                        "**",
+                        "shell expansion budget exhausted",
+                    );
+                }
                 out.uncertainties
                     .extend(parsed.uncertainties.iter().cloned());
                 let mut r = if parsed.uncertainties.is_empty() {
