@@ -73,7 +73,7 @@
 //! Symbolic evaluation (cross-file facts, [`super::sym`]) is not narrowed:
 //! there the parameter stays a hole that callers fill.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, rc::Rc};
 
 use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::{NodeId, SymbolId};
@@ -91,7 +91,6 @@ const MAX_REGEX_STARTS: usize = 16;
 
 /// An `if` in a statement list that leaves the list: its test has `truth` for
 /// the statements after it. `index` is its place in the list.
-#[derive(Clone, Copy)]
 struct ExitGuard<'a> {
     index: usize,
     test: &'a Expression<'a>,
@@ -112,8 +111,9 @@ pub(super) struct Guards<'a> {
     /// Whether a symbol is a fixed binding.
     fixed: HashMap<SymbolId, bool>,
     /// The `if`s that leave each statement list, by the node of the list itself
-    /// (`BlockStatement`, `FunctionBody` or `Program`). Built once per list.
-    exit_guards: HashMap<NodeId, Vec<ExitGuard<'a>>>,
+    /// (`BlockStatement`, `FunctionBody` or `Program`). Built once per list and
+    /// shared by every use in it.
+    exit_guards: HashMap<NodeId, Rc<[ExitGuard<'a>]>>,
 }
 
 /// What is known about a binding from tests: `None` is nothing, `Some(v)` says
@@ -366,41 +366,34 @@ impl<'a> Engine<'a, '_> {
         if hoisted {
             return None;
         }
-        let guards: Vec<ExitGuard<'a>> = self
-            .guards
-            .exit_guards
-            .entry(list_node)
-            .or_insert_with(|| {
-                list.iter()
-                    .enumerate()
-                    .filter_map(|(index, s)| {
-                        let Statement::IfStatement(s) = s else {
-                            return None;
-                        };
-                        if exits(&s.consequent) {
-                            Some(ExitGuard {
-                                index,
-                                test: &s.test,
-                                truth: false,
-                            })
-                        } else if s.alternate.as_ref().is_some_and(exits) {
-                            Some(ExitGuard {
-                                index,
-                                test: &s.test,
-                                truth: true,
-                            })
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            })
-            .iter()
-            .copied()
-            .take_while(|g| g.index < i)
-            .collect();
+        let guards = Rc::clone(self.guards.exit_guards.entry(list_node).or_insert_with(|| {
+            list.iter()
+                .enumerate()
+                .filter_map(|(index, s)| {
+                    let Statement::IfStatement(s) = s else {
+                        return None;
+                    };
+                    if exits(&s.consequent) {
+                        Some(ExitGuard {
+                            index,
+                            test: &s.test,
+                            truth: false,
+                        })
+                    } else if s.alternate.as_ref().is_some_and(exits) {
+                        Some(ExitGuard {
+                            index,
+                            test: &s.test,
+                            truth: true,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into()
+        }));
         let mut acc: Cover<'a> = None;
-        for g in guards {
+        for g in guards.iter().take_while(|g| g.index < i) {
             if !self.tick() {
                 return None;
             }
