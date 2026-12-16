@@ -348,3 +348,32 @@ fn discover_keeps_a_package_after_eight_empty_sibling_aliases() {
     let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
     assert!(ws.package("after-eight-siblings").is_some(), "{found:?}");
 }
+
+#[test]
+fn discover_keeps_a_package_after_an_ordinary_descendant_directory() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    write(
+        &root,
+        "package.json",
+        r#"{"workspaces":["packages/**","!packages/a/**"]}"#,
+    );
+    package(&root, "actual/pkg", "ordinary-descendant");
+    std::fs::create_dir_all(root.join("empty")).unwrap();
+    write(
+        &root,
+        "shared/sub/package.json",
+        r#"{"name":"shared","version":"1.0.0"}"#,
+    );
+    turborepo_trace_core::os::symlink("../../empty", root.join("shared/sub/a")).unwrap();
+    turborepo_trace_core::os::symlink("../../actual", root.join("shared/sub/z")).unwrap();
+    std::fs::create_dir_all(root.join("packages")).unwrap();
+    for alias in ["a", "b"] {
+        turborepo_trace_core::os::symlink("../shared", root.join(format!("packages/{alias}")))
+            .unwrap();
+    }
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(ws.package("ordinary-descendant").is_some(), "{found:?}");
+}

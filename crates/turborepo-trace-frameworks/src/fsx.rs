@@ -1012,7 +1012,8 @@ fn replay_inner(
                 truncated |= replay_inner(&e.path, depth + 1, dirs, &real, budget, &mut branch, f);
                 continue;
             }
-            truncated |= replay_inner(&e.path, depth + 1, dirs, key, budget, ancestors, f);
+            let child_key = key.join(name_of(&e.path).as_ref());
+            truncated |= replay_inner(&e.path, depth + 1, dirs, &child_key, budget, ancestors, f);
         } else if !dirs {
             f(&e.path);
         }
