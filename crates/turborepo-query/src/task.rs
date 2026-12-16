@@ -1,7 +1,6 @@
 use std::{collections::HashSet, sync::Arc};
 
 use async_graphql::{Any, Enum, InputObject, Json, Object, SimpleObject, Value};
-use turborepo_errors::Spanned;
 use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskDefinitionExt};
 
 use crate::{Array, Error, QueryRun, QueryTaskHash, QueryTaskId, package::Package};
@@ -106,18 +105,15 @@ impl TaskPredicate {
 pub struct RepositoryTask {
     pub name: String,
     pub package: Package,
-    pub script: Option<Spanned<String>>,
 }
 
 impl RepositoryTask {
     pub fn new(task_id: &QueryTaskId, run: &Arc<dyn QueryRun>) -> Result<Self, Error> {
         let package = Package::for_task(run.clone(), task_id.package.clone().into())?;
-        let script = package.get_tasks().get(&task_id.task).cloned();
 
         Ok(RepositoryTask {
             name: task_id.task.clone(),
             package,
-            script,
         })
     }
 
@@ -249,7 +245,9 @@ impl RepositoryTask {
     }
 
     async fn script(&self) -> Option<String> {
-        self.script.as_ref().map(|script| script.value.to_string())
+        self.package
+            .get_script(&self.name)
+            .map(|script| script.value.to_string())
     }
 
     /// The command Turbo will execute for this task, including implicit native

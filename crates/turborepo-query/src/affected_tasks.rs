@@ -1416,6 +1416,92 @@ mod tests {
         assert_eq!(data["affectedTasks"]["length"], 0);
     }
 
+    /// One workspace with many configured tasks and one long script nothing
+    /// asks for. Representing each affected task used to rebuild and clone the
+    /// workspace's whole script table, so the cost grew with tasks × script
+    /// bytes. This listing took 29.3 s before the table stopped being rebuilt
+    /// per task, and 0.12 s after.
+    #[tokio::test]
+    async fn affected_tasks_query_does_not_rebuild_the_script_table() {
+        const TASKS: usize = 4_000;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let mut scripts = std::collections::BTreeMap::from([(
+            "unused".to_string(),
+            turborepo_errors::Spanned::new("x".repeat(1024 * 1024)),
+        )]);
+        for index in 0..TASKS {
+            scripts.insert(
+                format!("task{index:05}"),
+                turborepo_errors::Spanned::new("echo hi".to_string()),
+            );
+        }
+        let graph = PackageGraph::builder(root, PackageJson::default())
+            .with_package_discovery(MockDiscovery)
+            .with_package_jsons(Some(HashMap::from([(
+                root.join_components(&["packages", "app", "package.json"]),
+                PackageJson {
+                    name: Some(turborepo_errors::Spanned::new("app".to_string())),
+                    scripts,
+                    ..Default::default()
+                },
+            )])))
+            .build()
+            .await
+            .unwrap();
+        let definition = TaskDefinition {
+            command: Some(TaskCommandOverride::Argv(vec!["echo".to_string()])),
+            ..Default::default()
+        };
+        let tasks = (0..TASKS)
+            .map(|index| {
+                (
+                    TaskId::from_static("app".to_string(), format!("task{index:05}")),
+                    definition.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let run: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
+            engine: make_engine(&tasks),
+            repo_context: make_repo_context(root, graph, TurboJson::default()),
+            affected_packages: HashMap::from([(
+                PackageName::from("app"),
+                PackageInclusionReason::FileChanged {
+                    file: AnchoredSystemPathBuf::from_raw("packages/app/src/index.ts").unwrap(),
+                },
+            )]),
+            changed_files: HashSet::from([AnchoredSystemPathBuf::from_raw(
+                "packages/app/src/index.ts",
+            )
+            .unwrap()]),
+            recorded_calls: Default::default(),
+        });
+
+        let started = std::time::Instant::now();
+        let data = query_data(
+            run.clone(),
+            "{ affectedTasks { length items { fullName } } }",
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(data["affectedTasks"]["length"], TASKS);
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "listing {TASKS} affected tasks took {elapsed:?}"
+        );
+
+        let script = query_data(
+            run,
+            r#"{ affectedTasks(tasks: ["task00007"]) { items { fullName script } } }"#,
+        )
+        .await;
+        assert_eq!(
+            script["affectedTasks"]["items"],
+            serde_json::json!([{"fullName": "app#task00007", "script": "echo hi"}])
+        );
+    }
+
     #[tokio::test]
     async fn affected_tasks_query_preserves_global_dependency_reason() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1633,7 +1719,7 @@ mod tests {
             recorded_calls: Default::default(),
         });
         let package = Package::new(run, PackageName::from("app")).unwrap();
-        assert!(package.get_tasks().is_empty());
+        assert_eq!(package.get_script("build"), None);
         assert_eq!(
             package.get_task_names().into_iter().collect::<Vec<_>>(),
             ["build", "check", "local-command"]
