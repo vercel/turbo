@@ -315,6 +315,12 @@ pub const MAX_EXPANSION: usize = 64 * 1024;
 /// Bytes of known build-variable values one analysis may hold.
 pub const MAX_VAR_BYTES: usize = 1024 * 1024;
 
+/// Short values (task names, paths, flags) use a separate bounded budget so a
+/// full aggregate budget does not discard them.
+pub const MAX_SMALL_VAR_BYTES: usize = 1024;
+/// Total bytes short build-variable values one analysis may hold.
+pub const MAX_SMALL_VAR_TOTAL: usize = 64 * 1024;
+
 /// A substituted instruction argument.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Substitution {
@@ -349,16 +355,29 @@ impl Substitution {
 #[derive(Debug)]
 pub struct VarBudget {
     held: usize,
+    small_held: usize,
 }
 
 impl VarBudget {
     /// The whole budget, for one analysis.
     pub fn new() -> VarBudget {
-        VarBudget { held: 0 }
+        VarBudget {
+            held: 0,
+            small_held: 0,
+        }
     }
 
     /// Pays for a known value of `len` bytes, or says it does not fit.
     pub fn take(&mut self, len: usize) -> bool {
+        if len <= MAX_SMALL_VAR_BYTES {
+            return match self.small_held.checked_add(len) {
+                Some(held) if held <= MAX_SMALL_VAR_TOTAL => {
+                    self.small_held = held;
+                    true
+                }
+                _ => false,
+            };
+        }
         match self.held.checked_add(len) {
             Some(held) if held <= MAX_VAR_BYTES => {
                 self.held = held;
@@ -370,7 +389,11 @@ impl VarBudget {
 
     /// Gives back the bytes of a value that was dropped.
     pub fn refund(&mut self, len: usize) {
-        self.held = self.held.saturating_sub(len);
+        if len <= MAX_SMALL_VAR_BYTES {
+            self.small_held = self.small_held.saturating_sub(len);
+        } else {
+            self.held = self.held.saturating_sub(len);
+        }
     }
 }
 

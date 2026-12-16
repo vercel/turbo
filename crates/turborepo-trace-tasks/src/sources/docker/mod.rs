@@ -1823,6 +1823,46 @@ mod tests {
         assert_eq!(map_image_path(&m, "/usr"), None);
     }
 
+    #[test]
+    fn a_small_task_variable_survives_a_full_value_budget() {
+        let root =
+            std::env::temp_dir().join(format!("turbo-docker-small-task-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let mut src = String::from("FROM alpine\nCOPY . /repo\nWORKDIR /repo\nENV BIG=x\n");
+        for _ in 0..16 {
+            src.push_str("ENV BIG=$BIG$BIG\n");
+        }
+        for i in 0..15 {
+            src.push_str(&format!("ENV V{i}=$BIG\n"));
+        }
+        src.push_str("ENV TASK=build\nRUN pnpm run $TASK\n");
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[0].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// `ENV A=$A$A` copies the previous value, so a short Dockerfile doubles it
     /// again on every line: an assignment past what build variables may hold is
     /// kept unknown instead of materialized.
