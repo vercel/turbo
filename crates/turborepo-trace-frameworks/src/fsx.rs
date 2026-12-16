@@ -54,7 +54,7 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     path::{Component, Path, PathBuf},
     sync::Arc,
@@ -948,10 +948,11 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
 /// consumer that matches its path (a workspace glob, a project's `testDir`)
 /// still sees it. Replay also follows nested links to spell their descendants:
 /// a lexical exclusion can reject the route the walk kept while still matching
-/// the skipped alias path. A nested link target is replayed at most
-/// [`MAX_REPLAYED_ROUTES_PER_TARGET`] times per depth across the walk, so alias
-/// graphs cannot multiply routes exponentially while an excluded route and the
-/// retained route can both keep their spelling.
+/// the skipped alias path. Each skipped alias independently follows its first
+/// nested link, so every alias spelling a consumer could match keeps its
+/// descendants. Links deeper than that are replayed at most
+/// [`MAX_REPLAYED_ROUTES_PER_TARGET`] times per target and depth across the
+/// walk, so alias graphs cannot multiply routes exponentially.
 const MAX_REPLAYED_ROUTES_PER_TARGET: u8 = 2;
 
 fn replay(
@@ -961,14 +962,17 @@ fn replay(
     links: &mut HashMap<(PathBuf, usize), u8>,
     f: &mut dyn FnMut(&Path),
 ) -> bool {
-    replay_inner(dir, depth, dirs, links, f)
+    let mut local = HashSet::new();
+    replay_inner(dir, depth, dirs, 0, links, &mut local, f)
 }
 
 fn replay_inner(
     dir: &Path,
     depth: usize,
     dirs: bool,
+    nested_links: usize,
     links: &mut HashMap<(PathBuf, usize), u8>,
+    local: &mut HashSet<(PathBuf, usize)>,
     f: &mut dyn FnMut(&Path),
 ) -> bool {
     if depth > MAX_DEPTH {
@@ -997,13 +1001,26 @@ fn replay_inner(
                     }
                     _ => std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone()),
                 };
-                let count = links.entry((real, depth + 1)).or_insert(0);
-                if *count >= MAX_REPLAYED_ROUTES_PER_TARGET {
+                if !local.insert((real.clone(), depth + 1)) {
                     continue;
                 }
-                *count += 1;
+                if nested_links >= 1 {
+                    let count = links.entry((real, depth + 1)).or_insert(0);
+                    if *count >= MAX_REPLAYED_ROUTES_PER_TARGET {
+                        continue;
+                    }
+                    *count += 1;
+                }
             }
-            truncated |= replay_inner(&e.path, depth + 1, dirs, links, f);
+            truncated |= replay_inner(
+                &e.path,
+                depth + 1,
+                dirs,
+                nested_links + usize::from(e.link),
+                links,
+                local,
+                f,
+            );
         } else if !dirs {
             f(&e.path);
         }

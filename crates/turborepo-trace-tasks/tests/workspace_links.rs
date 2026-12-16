@@ -139,3 +139,29 @@ fn discover_keeps_a_package_reached_through_deep_nested_links() {
     let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
     assert!(ws.package("deep").is_some(), "{found:?}");
 }
+
+#[test]
+fn discover_keeps_a_package_whose_only_matching_alias_is_replayed() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    write(
+        &root,
+        "package.json",
+        r#"{"workspaces":["packages/**","!packages/a/**","!packages/b/**","!packages/c/**"]}"#,
+    );
+    package(&root, "actual/pkg", "pkg");
+    std::fs::create_dir_all(root.join("shared")).unwrap();
+    turborepo_trace_core::os::symlink("../actual", root.join("shared/nested")).unwrap();
+    std::fs::create_dir_all(root.join("packages")).unwrap();
+    for alias in ["a", "b", "c", "d"] {
+        turborepo_trace_core::os::symlink(
+            format!("../shared"),
+            root.join(format!("packages/{alias}")),
+        )
+        .unwrap();
+    }
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(ws.package("pkg").is_some(), "{found:?}");
+}
