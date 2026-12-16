@@ -258,6 +258,10 @@ impl Authorization {
         })
     }
 
+    pub(super) fn host_tools(&self) -> &HostTools {
+        &self.host_tools
+    }
+
     /// Invoke only at the actual use boundary, not to cache PATH for later use.
     /// Revalidate original root/source bytes, the planned selection and the
     /// repository's record before invoking the callback with the plan and the

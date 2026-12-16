@@ -351,6 +351,33 @@ fn unavailable_host_node_provisions_and_authorizes_the_locked_runtime() {
 }
 
 #[test]
+fn offline_setup_adopts_a_newly_requested_host_without_downloading() {
+    let f = Fixture::new();
+    let upstream = Upstream::new(&f, false, None);
+    f.install(&upstream);
+    let hits = upstream.hits();
+    let bin = tempfile::tempdir().unwrap();
+    let node = write_stub(bin.path(), "node", "echo v24.9.1");
+    let config = HostToolConfig::with_path(
+        HostToolSet::parse("node").unwrap(),
+        Some(bin.path().as_os_str().to_owned()),
+    );
+    let flags = &["--offline", "--tools-only"];
+    run_host_setup(&f, upstream.origin(), flags, config.clone()).unwrap();
+    let installed = recorded_installation_for_tests(f.owned.root(), f.owned.home())
+        .unwrap()
+        .unwrap();
+    let record: Value = serde_json::from_slice(&installed.record).unwrap();
+    assert_eq!(record["host_tools"]["node"]["executable"], json!(node));
+    assert!(!installed.trees.contains_key("node"));
+    assert!(installed.trees.contains_key("pnpm"));
+    let before = checks::snapshot(f.owned.root().parent().unwrap());
+    run_host_setup(&f, upstream.origin(), flags, config).unwrap();
+    assert_eq!(before, checks::snapshot(f.owned.root().parent().unwrap()));
+    assert_eq!(upstream.hits(), hits);
+}
+
+#[test]
 fn missing_host_does_not_bypass_offline_mode() {
     let f = Fixture::new();
     let upstream = Upstream::new(&f, false, None);
