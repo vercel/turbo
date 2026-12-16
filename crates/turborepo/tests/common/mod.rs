@@ -8,7 +8,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Output,
-    sync::OnceLock,
+    sync::{Once, OnceLock},
 };
 
 /// A Windows arm64 host, read from the system environment, which x64
@@ -40,9 +40,26 @@ pub fn manifest_dir() -> PathBuf {
 
 /// A native toolchain cache for the integration tests, outside every fixture
 /// workspace and its task inputs. It belongs to the process that creates it, so
-/// a static is what keeps it alive and the system's temporary directory is what
-/// eventually removes it.
+/// a static keeps it alive and a process-exit hook removes it.
+static GO_TOOLCHAIN_CACHE: OnceLock<tempfile::TempDir> = OnceLock::new();
+static CARGO_TOOLCHAIN_CACHE: OnceLock<tempfile::TempDir> = OnceLock::new();
+static TOOLCHAIN_CACHE_CLEANUP: Once = Once::new();
+
+extern "C" fn cleanup_toolchain_caches() {
+    for cache in [&GO_TOOLCHAIN_CACHE, &CARGO_TOOLCHAIN_CACHE] {
+        if let Some(dir) = cache.get() {
+            let _ = fs::remove_dir_all(dir.path());
+        }
+    }
+}
+
 fn new_toolchain_cache(toolchain: &str) -> tempfile::TempDir {
+    TOOLCHAIN_CACHE_CLEANUP.call_once(|| {
+        // SAFETY: The callback only reads process-lifetime statics and ignores
+        // removal errors; registering it once is thread-safe.
+        let registered = unsafe { nix::libc::atexit(cleanup_toolchain_caches) };
+        assert_eq!(registered, 0, "register toolchain cache cleanup");
+    });
     tempfile::Builder::new()
         .prefix(&format!("turbo-integration-{toolchain}-"))
         .tempdir()
@@ -54,15 +71,17 @@ fn new_toolchain_cache(toolchain: &str) -> tempfile::TempDir {
 /// every test and nothing needs a second process. A test that needs a cache to
 /// itself passes its own directory in, as the cold-cache cases do.
 pub fn go_toolchain_cache_dir() -> &'static Path {
-    static CACHE: OnceLock<tempfile::TempDir> = OnceLock::new();
-    CACHE.get_or_init(|| new_toolchain_cache("go")).path()
+    GO_TOOLCHAIN_CACHE
+        .get_or_init(|| new_toolchain_cache("go"))
+        .path()
 }
 
 /// Cargo's build directory, shared on the same terms as
 /// [`go_toolchain_cache_dir`].
 pub fn cargo_toolchain_build_dir() -> &'static Path {
-    static CACHE: OnceLock<tempfile::TempDir> = OnceLock::new();
-    CACHE.get_or_init(|| new_toolchain_cache("cargo")).path()
+    CARGO_TOOLCHAIN_CACHE
+        .get_or_init(|| new_toolchain_cache("cargo"))
+        .path()
 }
 
 /// Insta filters that normalize non-deterministic parts of turbo's stdout:
