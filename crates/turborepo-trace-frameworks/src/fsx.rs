@@ -940,7 +940,7 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
 struct ReplayBudget {
     /// Canonical directories whose entries were credited to this replay, and
     /// how many times (up to two routes may credit a shared directory).
-    counted: std::collections::HashMap<PathBuf, u8>,
+    counted: std::collections::HashMap<PathBuf, u16>,
     budget: usize,
 }
 
@@ -996,7 +996,11 @@ fn replay_inner(
         return false;
     };
     let visits = budget.counted.entry(key.to_path_buf()).or_insert(0);
-    if *visits < 2 {
+    // Every canonical directory may credit its entries on a bounded number of
+    // routes (at most the walk depth): sibling fanout at one directory stays
+    // complete, while repeated fanout across many levels still drains the
+    // budget instead of multiplying routes without bound.
+    if *visits < MAX_DEPTH as u16 {
         *visits += 1;
         budget.budget = budget.budget.saturating_add(entries.len());
     }

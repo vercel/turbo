@@ -287,7 +287,11 @@ impl Framework for GoTest {
         if td.fx_is_dir() {
             let mut n = 0usize;
             let mut truncated = false;
+            let mut seen = std::collections::HashSet::new();
             let mut visit = |p: &Path| {
+                if !seen.insert(p.to_path_buf()) {
+                    return;
+                }
                 if n < MAX_TESTDATA {
                     out.entries.push(InputRef {
                         role: InputRole::TestData,

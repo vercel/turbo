@@ -912,6 +912,49 @@ mod tests {
     /// replaced on each side of it (the lossy text is longer than the path,
     /// and the offset fell into one of its characters).
     #[test]
+    fn enumerate_keeps_the_third_filtered_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["first", "second", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            include: vec![TestPattern::Glob("**/*.test.ts".into())],
+            exclude: vec![
+                TestPattern::Glob("**/a/**".into()),
+                TestPattern::Glob("**/b/first/**".into()),
+                TestPattern::Glob("**/b/second/**".into()),
+            ],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| { p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts") }),
+            "{tests:?}"
+        );
+    }
+
+    #[test]
     fn a_name_that_is_not_utf8_is_matched_like_any_other() {
         use std::ffi::OsStr;
 

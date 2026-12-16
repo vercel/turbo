@@ -356,11 +356,11 @@ impl Workspace {
         let (exclude, include): (Vec<_>, Vec<_>) =
             patterns.iter().partition(|p| p.starts_with('!'));
         let exclude: Vec<String> = exclude.iter().map(|p| norm_rel(&p[1..])).collect();
+        let include: Vec<String> = include.iter().map(|p| norm_rel(p)).collect();
         let mut rels = Vec::new();
         let mut truncated = false;
-        for pat in include {
-            let pat = norm_rel(pat);
-            let (prefix, _) = crate::glob::split_static_prefix(&pat);
+        for pat in &include {
+            let (prefix, _) = crate::glob::split_static_prefix(pat);
             let base = if prefix.is_empty() {
                 root.to_path_buf()
             } else {
@@ -371,7 +371,7 @@ impl Workspace {
                     return;
                 };
                 let rel = rel.to_string_lossy().replace('\\', "/");
-                if rel.is_empty() || !crate::glob::matches(&pat, &rel) {
+                if rel.is_empty() || !crate::glob::matches(pat, &rel) {
                     return;
                 }
                 if exclude.iter().any(|e| crate::glob::matches(e, &rel)) {
@@ -383,15 +383,19 @@ impl Workspace {
             });
         }
         if truncated {
-            // A bounded walk could not finish replaying alias paths. Keep every
-            // real package directory as a conservative fallback: extra packages
-            // are safe, a missing package would lose its tests and tasks.
+            // A bounded walk could not finish replaying alias paths. Keep the real
+            // package directories that the workspace patterns still select: a
+            // missing package would lose its tasks, while an excluded fixture
+            // must not shadow a real workspace package of the same name.
             fsx::walk_real_dirs(root, &mut |d| {
                 let Ok(rel) = d.strip_prefix(root) else {
                     return;
                 };
                 let rel = rel.to_string_lossy().replace('\\', "/");
-                if rel.is_empty() {
+                if rel.is_empty()
+                    || !include.iter().any(|p| crate::glob::matches(p, &rel))
+                    || exclude.iter().any(|e| crate::glob::matches(e, &rel))
+                {
                     return;
                 }
                 if fsx::is_file(&d.join("package.json")) {

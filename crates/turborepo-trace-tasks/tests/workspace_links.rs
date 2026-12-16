@@ -472,18 +472,17 @@ fn discover_keeps_a_package_a_replay_branches_three_times_to_reach() {
 }
 
 #[test]
-fn discover_falls_back_to_real_package_when_alias_walk_is_incomplete() {
+fn discover_fallback_does_not_admit_an_excluded_package_shadowing_a_workspace() {
     let t = tempfile::tempdir().unwrap();
     let root = t.path().canonicalize().unwrap();
     write(
         &root,
         "package.json",
-        r#"{"workspaces":["packages/**","!packages/a/**"]}"#,
+        r#"{"workspaces":["packages/*","!packages/aaa-fixture"]}"#,
     );
-    package(&root, "actual/pkg", "fallback-package");
-    // A directory tree deeper than the walk depth makes the bounded walk
-    // incomplete; the real package directory is kept conservatively.
-    let mut deep = root.join("packages");
+    package(&root, "packages/aaa-fixture", "shared");
+    package(&root, "packages/shared", "shared");
+    let mut deep = root.join("packages/app");
     for _ in 0..70 {
         deep = deep.join("d");
     }
@@ -491,5 +490,9 @@ fn discover_falls_back_to_real_package_when_alias_walk_is_incomplete() {
 
     let ws = discover(&root);
     let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
-    assert!(ws.package("fallback-package").is_some(), "{found:?}");
+    assert_eq!(
+        ws.package("shared").map(|p| p.rel.as_str()),
+        Some("packages/shared"),
+        "{found:?}"
+    );
 }
