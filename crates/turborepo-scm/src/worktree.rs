@@ -29,12 +29,11 @@ impl WorktreeInfo {
 
     /// Detect worktree configuration from a path within a Git repository.
     ///
-    /// Walks up from `path` looking for a `.git` entry (directory or file),
-    /// then reads the git metadata directly from the filesystem instead of
-    /// spawning a `git rev-parse` subprocess.
+    /// Walks up from `path` to the nearest directory Git treats as a
+    /// repository, then reads the git metadata directly from the filesystem
+    /// instead of spawning a `git rev-parse` subprocess.
     #[tracing::instrument]
     pub fn detect(path: &AbsoluteSystemPath) -> Result<Self, Error> {
-        // Walk up from `path` to find the directory containing `.git`.
         let worktree_root = find_git_ancestor(path)?;
         let dot_git = worktree_root.join_component(".git");
         let dot_git_meta = std::fs::symlink_metadata(dot_git.as_std_path())
@@ -141,12 +140,28 @@ pub fn resolve_git_dir(worktree_root: &AbsoluteSystemPath) -> Result<AbsoluteSys
     }
 }
 
-/// Walk up from `path` looking for a directory that contains a `.git` entry.
+/// Whether `dot_git` holds the metadata Git resolves a repository through: a
+/// pointer file, or a directory with the `HEAD`, `objects` and `refs` Git
+/// requires.
+///
+/// Git walks past an empty or half-initialized `.git` directory and keeps
+/// looking up the tree.
+fn is_git_repository_entry(dot_git: &AbsoluteSystemPath) -> bool {
+    let dot_git = dot_git.as_std_path();
+    dot_git.is_file()
+        || (dot_git.is_dir()
+            && dot_git.join("HEAD").is_file()
+            && dot_git.join("objects").is_dir()
+            && dot_git.join("refs").is_dir())
+}
+
+/// Walk up from `path` looking for a directory Git itself treats as a
+/// repository.
 fn find_git_ancestor(path: &AbsoluteSystemPath) -> Result<AbsoluteSystemPathBuf, Error> {
     let mut current = path.to_owned();
     loop {
         let dot_git = current.join_component(".git");
-        if dot_git.as_std_path().exists() {
+        if is_git_repository_entry(&dot_git) {
             return Ok(current);
         }
         match current.parent() {
@@ -354,6 +369,26 @@ mod tests {
         assert_eq!(info.main_worktree_root, repo_root);
         // git_root should resolve to repo_root even when called from subdir
         assert_eq!(info.git_root, repo_root);
+        assert!(!info.is_linked_worktree());
+    }
+
+    #[test]
+    fn test_empty_nested_git_directory_is_not_the_git_root() {
+        let (_tmp, repo_root) = tmp_dir();
+        setup_repository(&repo_root);
+
+        let subdir = repo_root.join_component("workspace");
+        subdir.create_dir_all().unwrap();
+        subdir.join_component(".git").create_dir_all().unwrap();
+
+        let info = WorktreeInfo::detect(&subdir).unwrap();
+        let subprocess = detect_via_subprocess(&subdir).unwrap();
+
+        assert_eq!(info.worktree_root, repo_root);
+        assert_eq!(
+            info.git_root, subprocess.git_root,
+            "an empty .git directory must resolve to the same root as git"
+        );
         assert!(!info.is_linked_worktree());
     }
 
