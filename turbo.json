@@ -234,6 +234,7 @@
     "topo": {
       "dependsOn": ["^topo"]
     },
+    "check-examples": {},
     "check-lockfiles": {}
   }
 }
