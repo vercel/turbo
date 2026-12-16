@@ -410,7 +410,7 @@ fn simple_var_ref(s: &str) -> Option<&str> {
 /// source, so operators inside a command variable become syntax only in the
 /// fresh child parse.
 fn outer_expand_source(s: &str, env: &Env) -> String {
-    const CAP: usize = 64 * 1024;
+    const CAP: usize = 512 * 1024;
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
@@ -1093,6 +1093,15 @@ mod tests {
         let out = run(&format!(
             "SCRIPT='{composite}'; bash -c \"set -e; $SCRIPT\""
         ));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let big = format!("node gen.js --pad={} > dist/out.js", "x".repeat(70_000));
+        let out = run(&format!("SCRIPT='{big}'; bash -c \"set -e; $SCRIPT\""));
         assert!(
             out.outputs
                 .iter()
