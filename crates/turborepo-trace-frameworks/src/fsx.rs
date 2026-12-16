@@ -935,7 +935,7 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
 }
 
 struct ReplayBudget {
-    counted: HashSet<PathBuf>,
+    counted: std::collections::HashMap<PathBuf, u8>,
     budget: usize,
 }
 
@@ -957,7 +957,7 @@ struct ReplayBudget {
 fn replay(dir: &Path, depth: usize, dirs: bool, f: &mut dyn FnMut(&Path)) -> bool {
     let mut ancestors = HashSet::new();
     let mut budget = ReplayBudget {
-        counted: HashSet::new(),
+        counted: std::collections::HashMap::new(),
         budget: 0,
     };
     replay_inner(dir, depth, dirs, dir, &mut budget, &mut ancestors, f)
@@ -979,7 +979,9 @@ fn replay_inner(
     let Some(entries) = entries(dir) else {
         return false;
     };
-    if budget.counted.insert(key.to_path_buf()) {
+    let visits = budget.counted.entry(key.to_path_buf()).or_insert(0);
+    if *visits < 2 {
+        *visits += 1;
         budget.budget += entries.len();
     }
     let mut truncated = false;
