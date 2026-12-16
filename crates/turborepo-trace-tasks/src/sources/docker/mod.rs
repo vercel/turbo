@@ -613,10 +613,9 @@ impl Cx<'_> {
                         let e = substitute(&v, &state.vars, self.escape);
                         let v = if e.known() {
                             dockerfile::VarValue::Known(e.text)
-                        } else if e.overflow && e.unknown.is_empty() {
-                            // Only overflowing real text proves non-emptiness;
-                            // overflowing placeholders for an unknown variable
-                            // can still expand to the empty string.
+                        } else if e.nonempty {
+                            // The expansion may be unknown, but known text or a
+                            // known non-empty value guarantees it is non-empty.
                             dockerfile::VarValue::UnknownNonEmpty
                         } else {
                             dockerfile::VarValue::Unknown
@@ -2070,7 +2069,7 @@ mod tests {
         for _ in 0..16 {
             src.push_str("ENV A=$A$A\n");
         }
-        src.push_str("ENV A=${A}x\nENV TASK=${A:+build}\nRUN pnpm run $TASK\n");
+        src.push_str("ENV A=${A}x\nENV B=$A\nENV TASK=${B:+build}\nRUN pnpm run $TASK\n");
         let a = analyze(
             &ws,
             &root.join("Dockerfile"),

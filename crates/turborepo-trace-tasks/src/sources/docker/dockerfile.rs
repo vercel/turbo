@@ -325,6 +325,9 @@ pub struct Substitution {
     pub unknown: Vec<String>,
     /// The text passed [`MAX_EXPANSION`]: it is not the argument's value.
     pub overflow: bool,
+    /// The expansion is guaranteed to be non-empty even when its exact value
+    /// is unknown (known text or a value known non-empty was contributed).
+    pub nonempty: bool,
 }
 
 impl Substitution {
@@ -382,12 +385,14 @@ impl Default for VarBudget {
 /// [`Substitution::overflow`].
 pub fn substitute(s: &str, vars: &BuildVars, escape: char) -> Substitution {
     let mut unknown = Vec::new();
+    let mut nonempty = false;
     let mut out = Capped::new(s.len());
-    let complete = subst_into(s, vars, escape, &mut unknown, 0, &mut out);
+    let complete = subst_into(s, vars, escape, &mut unknown, &mut nonempty, 0, &mut out);
     Substitution {
         text: out.text,
         unknown,
         overflow: !complete,
+        nonempty,
     }
 }
 
@@ -429,10 +434,14 @@ fn subst_into(
     vars: &BuildVars,
     escape: char,
     unknown: &mut Vec<String>,
+    nonempty: &mut bool,
     depth: usize,
     out: &mut Capped,
 ) -> bool {
     if !s.contains('$') || depth > 8 {
+        if !s.is_empty() {
+            *nonempty = true;
+        }
         return out.push(s);
     }
     let chars: Vec<char> = s.chars().collect();
@@ -440,6 +449,7 @@ fn subst_into(
     while i < chars.len() {
         let c = chars[i];
         if c == escape && chars.get(i + 1) == Some(&'$') {
+            *nonempty = true;
             if !out.push_char('$') {
                 return false;
             }
@@ -447,6 +457,7 @@ fn subst_into(
             continue;
         }
         if c != '$' {
+            *nonempty = true;
             if !out.push_char(c) {
                 return false;
             }
@@ -488,7 +499,7 @@ fn subst_into(
                     declared,
                     Some(VarValue::Known(_) | VarValue::UnknownNonEmpty)
                 );
-                let nonempty = matches!(declared, Some(VarValue::UnknownNonEmpty))
+                let value_nonempty = matches!(declared, Some(VarValue::UnknownNonEmpty))
                     || val.is_some_and(|v| !v.is_empty());
                 // A variable held unknown may be any text, so any expansion of
                 // it is unknown. An overflowing variable is known non-empty, so
@@ -496,10 +507,11 @@ fn subst_into(
                 // through to the operator rules, which apply their default.
                 let fit = if matches!(declared, Some(VarValue::UnknownNonEmpty)) {
                     if let Some(w) = modifier.strip_prefix(":+") {
-                        subst_into(w, vars, escape, unknown, depth + 1, out)
+                        subst_into(w, vars, escape, unknown, nonempty, depth + 1, out)
                     } else if let Some(w) = modifier.strip_prefix('+') {
-                        subst_into(w, vars, escape, unknown, depth + 1, out)
+                        subst_into(w, vars, escape, unknown, nonempty, depth + 1, out)
                     } else {
+                        *nonempty = true;
                         unknown.push(name.to_string());
                         out.push(&format!("${{{inner}}}"))
                     }
@@ -507,26 +519,32 @@ fn subst_into(
                     unknown.push(name.to_string());
                     out.push(&format!("${{{inner}}}"))
                 } else if let Some(w) = modifier.strip_prefix(":-") {
-                    if nonempty {
+                    if value_nonempty {
+                        if !val.unwrap_or_default().is_empty() {
+                            *nonempty = true;
+                        }
                         out.push(val.unwrap_or_default())
                     } else {
-                        subst_into(w, vars, escape, unknown, depth + 1, out)
+                        subst_into(w, vars, escape, unknown, nonempty, depth + 1, out)
                     }
                 } else if let Some(w) = modifier.strip_prefix('-') {
                     if set {
+                        if !val.unwrap_or_default().is_empty() {
+                            *nonempty = true;
+                        }
                         out.push(val.unwrap_or_default())
                     } else {
-                        subst_into(w, vars, escape, unknown, depth + 1, out)
+                        subst_into(w, vars, escape, unknown, nonempty, depth + 1, out)
                     }
                 } else if let Some(w) = modifier.strip_prefix(":+") {
-                    if nonempty {
-                        subst_into(w, vars, escape, unknown, depth + 1, out)
+                    if value_nonempty {
+                        subst_into(w, vars, escape, unknown, nonempty, depth + 1, out)
                     } else {
                         true
                     }
                 } else if let Some(w) = modifier.strip_prefix('+') {
                     if set {
-                        subst_into(w, vars, escape, unknown, depth + 1, out)
+                        subst_into(w, vars, escape, unknown, nonempty, depth + 1, out)
                     } else {
                         true
                     }
@@ -535,7 +553,12 @@ fn subst_into(
                     || modifier.starts_with('?')
                 {
                     match val {
-                        Some(v) => out.push(v),
+                        Some(v) => {
+                            if !v.is_empty() {
+                                *nonempty = true;
+                            }
+                            out.push(v)
+                        }
                         None => {
                             unknown.push(name.to_string());
                             out.push(&format!("${{{name}}}"))
@@ -557,8 +580,14 @@ fn subst_into(
                     j += 1;
                 }
                 let name: String = chars[i + 1..j].iter().collect();
+                if matches!(vars.get(&name), Some(VarValue::UnknownNonEmpty)) {
+                    *nonempty = true;
+                }
                 match vars.get(&name).and_then(VarValue::known) {
                     Some(v) => {
+                        if !v.is_empty() {
+                            *nonempty = true;
+                        }
                         if !out.push(v) {
                             return false;
                         }
