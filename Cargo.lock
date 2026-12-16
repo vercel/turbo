@@ -7850,6 +7850,7 @@ dependencies = [
  "turborepo-shim",
  "turborepo-signals",
  "turborepo-stdio",
+ "turborepo-testkit",
  "turborepo-tool-install",
  "turborepo-trace-tasks",
  "which",
@@ -9377,6 +9378,16 @@ dependencies = [
  "turborepo-vercel-api",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "turborepo-testkit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "tempfile",
+ "which",
 ]
 
 [[package]]
