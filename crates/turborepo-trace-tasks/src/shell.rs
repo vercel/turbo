@@ -497,7 +497,10 @@ impl Lexer {
             arrays: BTreeMap::new(),
             budget: Rc::clone(&self.budget),
             redirect_target: false,
-            assignment_value: false,
+            // An array element is an assignment value: a known expansion past
+            // the word cap keeps its value within the recovery budget instead
+            // of leaving source to resolve against a later environment.
+            assignment_value: true,
             output_option_value: false,
         };
         let mut words = Vec::new();
@@ -728,8 +731,9 @@ impl Lexer {
             };
         }
         let first = self.i;
+        let next_assignment_value = self.assignment_value || assign.is_some();
         let previous_assignment_value =
-            std::mem::replace(&mut self.assignment_value, assign.is_some());
+            std::mem::replace(&mut self.assignment_value, next_assignment_value);
         while let Some(c) = self.peek() {
             if Self::is_word_end(c) {
                 // `${…}` / `$(…)` are consumed by `dollar`, so a terminator here ends the word.
@@ -1040,6 +1044,11 @@ impl Lexer {
         let fits_allowed_word = fits_word || (preserves_output && fits_recovery_word);
         if fits_allowed_word && (preserves_output || v.len() <= MAX_POST_BUDGET_VALUE) {
             self.budget.exhausted.set(true);
+            if used_bytes.saturating_add(v.len()) > limit {
+                self.issue(format!(
+                    "expanded values past {limit} bytes in one command line"
+                ));
+            }
             push_expanded(w, v);
             w.explicit = false;
             return;
