@@ -273,7 +273,7 @@ fn line_of(src: &[u8], offset: u32) -> u32 {
 fn rel(dir: &Path, p: &Path) -> Option<String> {
     p.strip_prefix(dir)
         .ok()
-        .map(|r| r.to_string_lossy().into_owned())
+        .map(|r| turborepo_trace_core::fs::graph_path(r).into_owned())
 }
 
 impl Framework for CargoTest {

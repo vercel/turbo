@@ -249,6 +249,28 @@ fn a_library_without_a_test_harness_still_narrows_its_doctests() {
 }
 
 #[test]
+fn a_non_doctestable_library_is_not_a_test_root() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ntest = \
+         false\ncrate-type = [\"cdylib\"]\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
+    );
+    commit(&root, "base");
+    change(&root, "crates/lib-a/src/lib.rs", "// changed\n");
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([("app".to_owned(), CargoTests::Package)])),
+        "a cdylib with no test harness and no doctests is not a test root"
+    );
+}
+
+#[test]
 fn a_sibling_lib_root_runs_the_whole_workspace_test() {
     for absolute in [false, true] {
         for test_harness in [true, false] {

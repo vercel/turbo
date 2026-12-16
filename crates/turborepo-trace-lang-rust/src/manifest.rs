@@ -62,6 +62,8 @@ pub struct TargetDecl {
     pub test: Option<bool>,
     /// `doctest = false` disables the doctests of a library target.
     pub doctest: Option<bool>,
+    /// `crate-type = […]` (lib only; empty means Cargo's default `lib`).
+    pub crate_type: Vec<String>,
     /// `proc-macro = true` (lib only).
     pub proc_macro: bool,
     /// `required-features`.
@@ -381,6 +383,12 @@ impl Manifest {
         };
         if let Some(root) = lib_path {
             let decl = self.lib.clone().unwrap_or_else(empty_decl);
+            // Cargo runs doctests only for a library with the default crate
+            // type (`lib`) or `rlib`. `cdylib`, `staticlib`, `dylib`, and
+            // proc-macro crates have no doctests.
+            let doctestable = !decl.proc_macro
+                && (decl.crate_type.is_empty()
+                    || decl.crate_type.iter().any(|k| k == "lib" || k == "rlib"));
             out.push(CrateTarget {
                 kind: TargetKind::Lib,
                 name: decl
@@ -391,7 +399,7 @@ impl Manifest {
                 root,
                 // `test` and `doctest` both default to true for a library:
                 // either makes `cargo test` run tests from its crate root.
-                tested: decl.test.unwrap_or(true) || decl.doctest.unwrap_or(true),
+                tested: decl.test.unwrap_or(true) || (decl.doctest.unwrap_or(true) && doctestable),
                 required_features: Vec::new(),
                 proc_macro: decl.proc_macro,
             });
@@ -505,6 +513,7 @@ fn empty_decl() -> TargetDecl {
         path: None,
         test: None,
         doctest: None,
+        crate_type: Vec::new(),
         proc_macro: false,
         required_features: Vec::new(),
     }
@@ -516,6 +525,17 @@ fn target_decl(t: &Table) -> TargetDecl {
         path: t.get("path").and_then(Value::as_str).map(str::to_owned),
         test: t.get("test").and_then(Value::as_bool),
         doctest: t.get("doctest").and_then(Value::as_bool),
+        crate_type: t
+            .get("crate-type")
+            .or_else(|| t.get("crate_type"))
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
         proc_macro: t
             .get("proc-macro")
             .or_else(|| t.get("proc_macro"))
