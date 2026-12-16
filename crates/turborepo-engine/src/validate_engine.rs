@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BinaryHeap, sync::Arc};
 
 use miette::{Diagnostic, NamedSource, SourceSpan};
 use thiserror::Error;
@@ -94,6 +94,14 @@ impl ValidationErrors {
 
     fn is_truncated(&self) -> bool {
         self.truncated
+    }
+
+    fn remaining_slots(&self) -> usize {
+        self.max_errors.saturating_sub(self.errors.len())
+    }
+
+    fn mark_truncated(&mut self) {
+        self.truncated = true;
     }
 
     fn push(&mut self, error: ValidateError) -> bool {
@@ -343,16 +351,43 @@ fn validate_interactive(
     if matches!(ui_mode, UIMode::Tui) {
         return;
     }
+    let remaining = validation_errors.remaining_slots();
+    if remaining == 0 {
+        if engine.task_definitions().values().any(|def| def.interactive) {
+            validation_errors.mark_truncated();
+        }
+        return;
+    }
+
+    // Retain the lexicographically smallest interactive task IDs so capped
+    // diagnostics do not depend on HashMap iteration order.
+    let mut smallest = BinaryHeap::with_capacity(remaining.min(engine.task_definitions().len()));
+    let mut overflowed = false;
     for (task, definition) in engine.task_definitions() {
         if !definition.interactive {
             continue;
         }
+        if smallest.len() < remaining {
+            smallest.push(task);
+        } else {
+            overflowed = true;
+            if smallest.peek().is_some_and(|largest| task < *largest) {
+                smallest.pop();
+                smallest.push(task);
+            }
+        }
+    }
+
+    for task in smallest.into_sorted_vec() {
         let error = ValidateError::InteractiveNeedsUI {
             task: task.to_string(),
         };
         if !validation_errors.push(error) {
-            break;
+            return;
         }
+    }
+    if overflowed {
+        validation_errors.mark_truncated();
     }
 }
 
@@ -968,7 +1003,13 @@ mod test {
             .expect_err("interactive tasks without tui should be rejected");
 
         let shown = MAX_VALIDATION_ERRORS;
+        let expected: Vec<ValidateError> = (0..shown)
+            .map(|i| ValidateError::InteractiveNeedsUI {
+                task: format!("a#interactive_{i:03}"),
+            })
+            .collect();
         assert_eq!(errors.len(), shown + 1);
+        assert_eq!(&errors[..shown], expected.as_slice());
         assert_eq!(
             errors.last(),
             Some(&ValidateError::AdditionalErrorsOmitted { shown })
