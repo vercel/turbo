@@ -222,33 +222,6 @@ fn match_one(pattern: &[u8], s: &[u8]) -> bool {
     dp[s.len()]
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn basics() {
-        assert!(matches("src/**/*.ts", "src/a.ts"));
-        assert!(matches("src/**/*.ts", "src/x/y/a.ts"));
-        assert!(!matches("src/*.ts", "src/x/a.ts"));
-        assert!(matches("**/*.{ts,tsx}", "a/b.tsx"));
-        assert!(matches("dist/**", "dist/a/b.js"));
-        assert!(matches("apps/*#build", "apps/web#build"));
-        assert!(!matches("apps/*#build", "apps/web#test"));
-        assert!(matches("[a-c]?.md", "b1.md"));
-        assert!(matches("./a.txt", "a.txt"));
-        assert!(matches("**", "x/y"));
-    }
-
-    #[test]
-    fn prefixes() {
-        assert_eq!(split_static_prefix("src/a/**/*.ts"), ("src/a", "**/*.ts"));
-        assert_eq!(split_static_prefix("**/*.ts"), ("", "**/*.ts"));
-        assert_eq!(split_static_prefix("src/index.ts"), ("src/index.ts", ""));
-        assert_eq!(split_static_prefix("./src/*"), ("src", "*"));
-    }
-}
-
 /// How many leading segments of `pattern` can be matched by `rel` as a prefix
 /// of some descendant path (higher is more specific). `None` when `rel` is
 /// incompatible with the pattern's anchored prefix.
@@ -291,4 +264,31 @@ fn prefix_rank_one(pattern: &str, rel: &str) -> Option<usize> {
         states = next;
     }
     states.iter().rposition(|&x| x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basics() {
+        assert!(matches("src/**/*.ts", "src/a.ts"));
+        assert!(matches("src/**/*.ts", "src/x/y/a.ts"));
+        assert!(!matches("src/*.ts", "src/x/a.ts"));
+        assert!(matches("**/*.{ts,tsx}", "a/b.tsx"));
+        assert!(matches("dist/**", "dist/a/b.js"));
+        assert!(matches("apps/*#build", "apps/web#build"));
+        assert!(!matches("apps/*#build", "apps/web#test"));
+        assert!(matches("[a-c]?.md", "b1.md"));
+        assert!(matches("./a.txt", "a.txt"));
+        assert!(matches("**", "x/y"));
+    }
+
+    #[test]
+    fn prefixes() {
+        assert_eq!(split_static_prefix("src/a/**/*.ts"), ("src/a", "**/*.ts"));
+        assert_eq!(split_static_prefix("**/*.ts"), ("", "**/*.ts"));
+        assert_eq!(split_static_prefix("src/index.ts"), ("src/index.ts", ""));
+        assert_eq!(split_static_prefix("./src/*"), ("src", "*"));
+    }
 }
