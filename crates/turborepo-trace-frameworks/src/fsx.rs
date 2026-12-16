@@ -936,8 +936,11 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
 
 /// How many directories along one replay route may have more than one link to
 /// follow. A sibling fanout at one directory is bounded by its input entries,
-/// while branching at repeated levels cannot multiply routes exponentially.
-const MAX_REPLAY_BRANCHES: usize = 1;
+/// while branching at repeated levels cannot multiply routes exponentially. Two
+/// levels are what a workspace tree with two chained alias fanouts needs: an
+/// exclusion can reject the route the walk kept, and a dead-end link can sort
+/// ahead of the one that leads to the package.
+const MAX_REPLAY_BRANCHES: usize = 2;
 
 fn replay(dir: &Path, depth: usize, dirs: bool, f: &mut dyn FnMut(&Path)) -> bool {
     let mut ancestors = HashSet::new();
@@ -1755,7 +1758,7 @@ mod tests {
             assert!(dirs.contains(&level(i)), "{dirs:?}");
         }
         assert!(
-            dirs.len() <= 2 * (MAX_DEPTH + 1) * (DEPTH + 1) + 1,
+            dirs.len() <= 3 * (MAX_DEPTH + 1) * (DEPTH + 1) + 1,
             "{}",
             dirs.len()
         );

@@ -412,3 +412,31 @@ fn discover_keeps_a_package_on_a_second_sibling_chain() {
     let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
     assert!(ws.package("second-sibling-chain").is_some(), "{found:?}");
 }
+
+#[test]
+fn discover_keeps_a_package_a_replay_branches_twice_to_reach() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    write(
+        &root,
+        "package.json",
+        r#"{"workspaces":["packages/**","!packages/a/**"]}"#,
+    );
+    package(&root, "actual/pkg", "two-branches");
+    std::fs::create_dir_all(root.join("empty")).unwrap();
+    std::fs::create_dir_all(root.join("shared")).unwrap();
+    std::fs::create_dir_all(root.join("mid")).unwrap();
+    turborepo_trace_core::os::symlink("../empty", root.join("shared/first")).unwrap();
+    turborepo_trace_core::os::symlink("../mid", root.join("shared/second")).unwrap();
+    turborepo_trace_core::os::symlink("../empty", root.join("mid/first")).unwrap();
+    turborepo_trace_core::os::symlink("../actual", root.join("mid/second")).unwrap();
+    std::fs::create_dir_all(root.join("packages")).unwrap();
+    for alias in ["a", "b"] {
+        turborepo_trace_core::os::symlink("../shared", root.join(format!("packages/{alias}")))
+            .unwrap();
+    }
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(ws.package("two-branches").is_some(), "{found:?}");
+}
