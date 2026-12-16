@@ -539,16 +539,23 @@ impl Lexer {
                     self.i += 1;
                     let Some(e) = self.peek() else { return };
                     self.i += 1;
-                    w.text.push(match e {
+                    let c = match e {
                         'n' => '\n',
                         't' => '\t',
                         'r' => '\r',
                         'e' | 'E' => '\u{1b}',
                         '0' => '\0',
                         c => c,
-                    });
+                    };
+                    if c == '$' {
+                        w.escaped_dollars.push(w.text.len());
+                    }
+                    w.text.push(c);
                 }
                 Some(c) => {
+                    if c == '$' {
+                        w.escaped_dollars.push(w.text.len());
+                    }
                     w.text.push(c);
                     self.i += 1;
                 }

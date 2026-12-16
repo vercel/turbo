@@ -1189,6 +1189,24 @@ mod tests {
             "{:?}",
             out.outputs
         );
+        let out = run(&format!(
+            "OUT=outer; PAD={}; OUT=inner bash -c $'node gen.js > $OUT/out.js '\"--pad=$PAD\"",
+            "x".repeat(4200)
+        ));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("inner/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("outer/out.js")),
+            "{:?}",
+            out.outputs
+        );
         let inline = format!("node gen.js --pad={} > dist/out.js", "x".repeat(4200));
         let out = run(&format!(
             "CMD='{inline}'; cmd=(bash -c \"$CMD\"); CMD=true; \"${{cmd[@]}}\""
