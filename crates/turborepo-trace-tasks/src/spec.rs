@@ -1254,7 +1254,7 @@ impl PartialEq for Word {
         // identical literals distinct.
         let ea = self.assignment_env.as_deref();
         let eb = other.assignment_env.as_deref();
-        for name in env_refs(&self.text) {
+        for name in env_refs(&self.text, &self.escaped_dollars) {
             let va = ea.and_then(|e| e.get(name));
             let vb = eb.and_then(|e| e.get(name));
             if va != vb {
@@ -1267,12 +1267,12 @@ impl PartialEq for Word {
 
 impl Eq for Word {}
 
-fn env_refs(text: &str) -> Vec<&str> {
+fn env_refs<'a>(text: &'a str, escaped_dollars: &[usize]) -> Vec<&'a str> {
     let mut out = Vec::new();
     let b = text.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        if b[i] != b'$' {
+        if b[i] != b'$' || escaped_dollars.contains(&i) {
             i += 1;
             continue;
         }

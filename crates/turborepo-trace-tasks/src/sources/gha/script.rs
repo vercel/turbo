@@ -1211,10 +1211,27 @@ mod tests {
             "{:?}",
             out.outputs
         );
+        let mut protected = String::new();
+        for i in 0..9 {
+            protected.push_str(&format!(
+                "I={i}; cmd=(esbuild src/index.js --outfile=dist/out.js \
+                 'literal=$I'\"$EXTRA_ENTRY\"); "
+            ));
+        }
+        protected.push_str("\"${cmd[@]}\"");
+        let pout = run(&protected);
+        assert!(
+            pout.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            pout.outputs
+        );
         let old = format!("node gen.js --pad={} > dist/old.js", "x".repeat(70_000));
         let new = format!("node gen.js --pad={} > dist/new.js", "x".repeat(70_000));
         let script = format!(
-            "CMD={old}\ncmd=(bash -c \"$CMD\")\nCMD={new}\ncmd=(bash -c \"$CMD\")\n\"${{cmd[@]}}\""
+            "CMD='{old}'\ncmd=(bash -c \"$CMD\")\nCMD='{new}'\ncmd=(bash -c \
+             \"$CMD\")\n\"${{cmd[@]}}\""
         );
         let out = run(&script);
         assert!(
