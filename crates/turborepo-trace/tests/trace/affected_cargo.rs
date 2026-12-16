@@ -271,6 +271,31 @@ fn a_non_doctestable_library_is_not_a_test_root() {
 }
 
 #[test]
+fn a_proc_macro_library_keeps_its_doctests() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ntest = \
+         false\nproc-macro = true\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
+    );
+    commit(&root, "base");
+    change(&root, "crates/lib-a/src/lib.rs", "// changed\n");
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([
+            ("app".to_owned(), CargoTests::Package),
+            ("lib-a".to_owned(), CargoTests::Package),
+        ])),
+        "a proc-macro library's doctests still run"
+    );
+}
+
+#[test]
 fn a_sibling_lib_root_runs_the_whole_workspace_test() {
     for absolute in [false, true] {
         for test_harness in [true, false] {

@@ -383,12 +383,13 @@ impl Manifest {
         };
         if let Some(root) = lib_path {
             let decl = self.lib.clone().unwrap_or_else(empty_decl);
-            // Cargo runs doctests only for a library with the default crate
-            // type (`lib`) or `rlib`. `cdylib`, `staticlib`, `dylib`, and
-            // proc-macro crates have no doctests.
-            let doctestable = !decl.proc_macro
-                && (decl.crate_type.is_empty()
-                    || decl.crate_type.iter().any(|k| k == "lib" || k == "rlib"));
+            // Cargo runs doctests for a library whose crate type is `lib`,
+            // `rlib`, or `proc-macro` (the default for a plain library and for
+            // a proc-macro library). `cdylib`, `staticlib`, and `dylib` have
+            // no doctests.
+            let doctestable = decl.proc_macro
+                || decl.crate_type.is_empty()
+                || decl.crate_type.iter().any(|k| k == "lib" || k == "rlib" || k == "proc-macro");
             out.push(CrateTarget {
                 kind: TargetKind::Lib,
                 name: decl
