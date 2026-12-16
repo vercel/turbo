@@ -1177,6 +1177,9 @@ struct Significant<'s> {
     current: Option<Token>,
     /// The last byte that is syntax: not whitespace, a comment or literal text.
     last: Option<u8>,
+    /// A query fell inside a regex token, which may be a division after a
+    /// contextual keyword used as an identifier. Ask for the full pass.
+    ambiguous_regex: bool,
 }
 
 impl<'s> Significant<'s> {
@@ -1186,6 +1189,7 @@ impl<'s> Significant<'s> {
             lexer: Lexer::new(src, dialect),
             current: None,
             last: None,
+            ambiguous_regex: false,
         }
     }
 
@@ -1206,7 +1210,14 @@ impl<'s> Significant<'s> {
             }
             if token.end as usize > up_to {
                 // A query inside a token is inside a literal or comment: its
-                // contents are not syntax.
+                // contents are not syntax. A regex token can be a contextual
+                // keyword (`of`) used as an identifier followed by division,
+                // with the next `/` closing the apparent regex; the query can
+                // still be an object key or assignment, so let the full pass
+                // decide.
+                if token.kind == TokKind::Regex {
+                    self.ambiguous_regex = true;
+                }
                 break;
             }
             self.current = None;
@@ -1224,7 +1235,7 @@ impl<'s> Significant<'s> {
     /// Whether the lexer could not classify the source exactly. The prefilter
     /// then conservatively asks for the full pass.
     fn uncertain(&mut self) -> bool {
-        self.lexer.jsx_failed() || self.lexer.take_error().is_some()
+        self.ambiguous_regex || self.lexer.jsx_failed() || self.lexer.take_error().is_some()
     }
 }
 

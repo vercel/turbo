@@ -369,6 +369,22 @@ fn regex_literal_quotes_do_not_hide_environment_facts() {
     );
 }
 
+/// A contextual keyword (`of`) followed by division can be lexed as a regex
+/// through the next `/`; the prefilter must not hide an object key between.
+#[test]
+fn division_after_contextual_keyword_does_not_hide_environment_facts() {
+    let src = "const of = 8, cfg = { half: of / 2, DATA_FILE: 'data.json', quarter: of / 4 };\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+    let fs = facts("division.js", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("data.json")])]
+    );
+}
+
 /// Facts are off without the scan option, and for declaration files.
 #[test]
 fn facts_are_opt_in() {
