@@ -412,7 +412,13 @@ fn simple_var_ref(s: &str) -> Option<&str> {
 /// the outer shell escaped (`\$`), which stay for the child shell. When
 /// `child_env` is given, an unset outer name that only the child environment
 /// defines expands to nothing, as it would in the outer shell.
-fn outer_expand_source(s: &str, env: &Env, escaped: &[usize], child_env: Option<&Env>) -> String {
+fn outer_expand_source(
+    s: &str,
+    env: &Env,
+    unknown: &std::collections::BTreeSet<String>,
+    escaped: &[usize],
+    child_env: Option<&Env>,
+) -> String {
     const CAP: usize = 512 * 1024;
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -472,11 +478,17 @@ fn outer_expand_source(s: &str, env: &Env, escaped: &[usize], child_env: Option<
                 }
             };
             if !name.is_empty() {
-                let value = match (env.get(name), default_value) {
-                    (Some(v), Some((d, true))) if v.is_empty() => Some(d),
-                    (Some(v), _) => Some(v.as_str()),
-                    (None, Some((d, _))) => Some(d),
-                    (None, None) => None,
+                let value = if unknown.contains(name) {
+                    // A dynamic assignment may hold anything, including the
+                    // empty string or a value the default would change.
+                    None
+                } else {
+                    match (env.get(name), default_value) {
+                        (Some(v), Some((d, true))) if v.is_empty() => Some(d),
+                        (Some(v), _) => Some(v.as_str()),
+                        (None, Some((d, _))) => Some(d),
+                        (None, None) => None,
+                    }
                 };
                 if let Some(value) = value
                     && out.len().saturating_add(value.len()) <= CAP
@@ -507,9 +519,18 @@ fn outer_expand_source(s: &str, env: &Env, escaped: &[usize], child_env: Option<
 /// Source of a dynamic inline command word, recovered for reparsing: known
 /// outer references expanded and `\$` references left for the child shell.
 pub(crate) fn recover_word_source(w: &Word, outer_env: &Env, child_env: Option<&Env>) -> String {
+    recover_word_source_unknown(w, outer_env, &std::collections::BTreeSet::new(), child_env)
+}
+
+fn recover_word_source_unknown(
+    w: &Word,
+    outer_env: &Env,
+    unknown: &std::collections::BTreeSet<String>,
+    child_env: Option<&Env>,
+) -> String {
     let text = blank_odd_whitespace(&w.text);
     let outer_env = w.assignment_env.as_deref().unwrap_or(outer_env);
-    outer_expand_source(&text, outer_env, &w.escaped_dollars, child_env)
+    outer_expand_source(&text, outer_env, unknown, &w.escaped_dollars, child_env)
 }
 
 /// Replaces whitespace characters other than space, tab, CR and LF (vertical
@@ -722,7 +743,12 @@ impl Recognizer for ShellScript {
                 let source = match known {
                     Some(value) => std::borrow::Cow::Borrowed(value.as_str()),
                     None if outer_interpolation => {
-                        std::borrow::Cow::Owned(recover_word_source(w, outer_env, Some(&child_env)))
+                        std::borrow::Cow::Owned(recover_word_source_unknown(
+                            w,
+                            outer_env,
+                            &cmd.shell_unknown,
+                            Some(&child_env),
+                        ))
                     }
                     None => blank_odd_whitespace(&w.text),
                 };
@@ -1100,6 +1126,15 @@ mod tests {
         );
 
         let out = run(r#"OUT=dist sh -c "node gen.js > $OUT/out.js""#);
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out = run(r#"OUT=$(printf generated); sh -c "node gen.js > ${OUT:-dist}/out.js""#);
         assert!(
             !out.outputs
                 .iter()

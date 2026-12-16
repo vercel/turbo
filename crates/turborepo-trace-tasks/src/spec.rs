@@ -1390,6 +1390,10 @@ pub struct Command {
     /// for exported names whose current value is unknown.
     #[serde(skip)]
     pub shell_exports: Option<BTreeMap<String, Option<String>>>,
+    /// Names assigned a dynamic value (and not since reassigned a known one),
+    /// so recovery does not treat their absence from `shell_env` as unset.
+    #[serde(skip)]
+    pub shell_unknown: BTreeSet<String>,
 }
 
 impl Command {
