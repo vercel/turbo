@@ -7,8 +7,9 @@
 //! `npm`, `bun`, `uv`), `additionalTools`, locked dependency installation, and
 //! strict managed-run validation.
 //!
-//! Missing or incompatible host tools always fail fast: never silently fall
-//! back to downloading.
+//! Setup prefers compatible host tools and provisions the others. Once setup
+//! records a host tool, managed runs require that exact tool until setup runs
+//! again.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -89,7 +90,7 @@ pub enum Error {
     UnknownTool { id: String },
     #[error(
         "host tool `{tool}` was requested via {HOST_TOOLS_ENV}, but `{binary}` was not found on \
-         PATH; install a compatible `{tool}` or unset {HOST_TOOLS_ENV}"
+         PATH"
     )]
     Missing {
         tool: HostTool,
@@ -101,10 +102,7 @@ pub enum Error {
         path: PathBuf,
         reason: String,
     },
-    #[error(
-        "host `{tool}` {actual} at {path} is incompatible with this repository ({expected}); \
-         install a compatible `{tool}` on PATH or unset {HOST_TOOLS_ENV}"
-    )]
+    #[error("host `{tool}` {actual} at {path} is incompatible with this repository ({expected})")]
     Incompatible {
         tool: HostTool,
         actual: String,
@@ -128,7 +126,7 @@ pub enum Error {
     },
     #[error(
         "host `node` at {path} did not report a bundled npm version, but this repository requires \
-         npm {expected} (turbo.lock {locked}); install a compatible Node or unset {HOST_TOOLS_ENV}"
+         npm {expected} (turbo.lock {locked})"
     )]
     MissingBundledNpm {
         expected: String,
@@ -137,7 +135,7 @@ pub enum Error {
     },
     #[error(
         "host `node`'s npm at {path} reports {actual}, but this repository requires npm \
-         {expected} (turbo.lock {locked}); install a compatible Node or unset {HOST_TOOLS_ENV}"
+         {expected} (turbo.lock {locked})"
     )]
     BundledNpmMismatch {
         actual: String,
@@ -416,8 +414,7 @@ impl HostTools {
 
 /// Probe and validate every tool requested in `config.requested` that is active
 /// in `lock`. Tools listed in `TURBO_SETUP_HOST_TOOLS` that are not active for
-/// this repository are ignored; active tools that are missing or incompatible
-/// fail fast.
+/// this repository are ignored. Only validated tools replace managed installs.
 pub fn probe_active_for_lock(
     sources: &Snapshot,
     lock: &Lock,
@@ -432,9 +429,26 @@ pub fn probe_active_for_lock(
         if !lock.tools().contains_key(tool.id()) {
             continue;
         }
-        let record = probe_tool(tool, lock, sources, config.path.as_deref(), exclude_dirs)?;
-        validate_compatibility(tool, &record, sources, lock)?;
-        map.insert(tool.id().to_owned(), record);
+        let candidate = probe_tool(tool, lock, sources, config.path.as_deref(), exclude_dirs)
+            .and_then(|record| {
+                validate_compatibility(tool, &record, sources, lock)?;
+                Ok(record)
+            });
+        match candidate {
+            Ok(record) => {
+                map.insert(tool.id().to_owned(), record);
+            }
+            Err(
+                err @ (Error::Missing { .. }
+                | Error::ProbeFailed { .. }
+                | Error::Incompatible { .. }
+                | Error::MissingBundledNpm { .. }
+                | Error::BundledNpmMismatch { .. }),
+            ) => {
+                turborepo_stdio::stderrln!("Using managed {tool}: {err}");
+            }
+            Err(err) => return Err(err),
+        }
     }
     Ok(HostTools(map))
 }
