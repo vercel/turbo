@@ -274,11 +274,23 @@ Filters can be combined to create combinations of packages, directories, and git
 
 | Target type | Description                                                                                                                | Example                             |
 | ----------- | -------------------------------------------------------------------------------------------------------------------------- | ----------------------------------- |
-| Package     | Select a package by its name in `package.json`.                                                                            | `turbo run build --filter=ui`       |
+| Package     | Select packages by name or by toolchain and name.                                                                          | `turbo run build --filter=ui`       |
 | Directory   | Specify directories to capture a list of packages to run tasks. **When used with other filters, must be wrapped in `{}`**. | `turbo run build --filter=./apps/*` |
 | Git commits | Using Git specifiers, specify packages with source control changes. **Must be wrapped in `[]`**.                           | `turbo run build --filter=[HEAD^1]` |
 
 <Callout type="info">`-F` is an alias for `--filter`.</Callout>
+
+#### Filtering by toolchain
+
+A package name matches every enabled toolchain. If Rust and Python both have a package named `vercel-blob`, `turbo run build --filter=vercel-blob` and `turbo run vercel-blob#build` select both builds.
+
+Use `javascript:`, `rust:`, `python:`, or `go:` to select one toolchain. These prefixes work even when the package name is unique.
+
+```bash title="Terminal"
+turbo run build --filter=rust:vercel-blob
+turbo run python:vercel-blob#build
+turbo run build --filter='go:*'
+```
 
 #### Microsyntaxes for filtering
 

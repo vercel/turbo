@@ -77,18 +77,6 @@ pub(crate) const REMOTE_CACHING_INFO: &str =
 pub(crate) const REMOTE_CACHING_URL: &str =
     "https://turborepo.dev/docs/core-concepts/remote-caching";
 
-fn is_auth_rejection_error(error: &turborepo_api_client::Error) -> bool {
-    match error {
-        turborepo_api_client::Error::InvalidToken { .. }
-        | turborepo_api_client::Error::ForbiddenToken { .. } => true,
-        turborepo_api_client::Error::UnknownStatus { code, .. } => code == "forbidden",
-        turborepo_api_client::Error::ReqwestError(err) => {
-            err.status() == Some(reqwest::StatusCode::FORBIDDEN)
-        }
-        _ => false,
-    }
-}
-
 async fn retry_with_recovered_token<T, F, Fut>(
     token: &mut Credential,
     operation: F,
@@ -99,7 +87,7 @@ where
 {
     match operation(token.clone()).await {
         Ok(result) => Ok(result),
-        Err(err) if is_auth_rejection_error(&err) => {
+        Err(err) if err.is_auth_rejection() => {
             match turborepo_auth::recover_token_after_forbidden(token).await {
                 Ok(Some(recovered_token)) => {
                     *token = recovered_token;
@@ -505,6 +493,74 @@ mod test {
         assert!(err.to_string().contains("`remoteCache.teamSlug`"), "{err}");
 
         Ok(())
+    }
+
+    /// A 403 the API answered without a body, which arrives as a transport
+    /// error rather than an error code.
+    fn rejected_response() -> turborepo_api_client::Error {
+        let response = reqwest::Response::from(
+            http::Response::builder()
+                .status(reqwest::StatusCode::FORBIDDEN)
+                .body("")
+                .unwrap(),
+        );
+        turborepo_api_client::Error::ReqwestError(response.error_for_status().unwrap_err())
+    }
+
+    fn unavailable_response() -> turborepo_api_client::Error {
+        let response = reqwest::Response::from(
+            http::Response::builder()
+                .status(reqwest::StatusCode::SERVICE_UNAVAILABLE)
+                .body("")
+                .unwrap(),
+        );
+        turborepo_api_client::Error::ReqwestError(response.error_for_status().unwrap_err())
+    }
+
+    /// A token `--token` or `TURBO_TOKEN` supplied is never the stored Vercel
+    /// credential, so there is nothing to recover and the failure comes back
+    /// unchanged after a single attempt.
+    #[tokio::test]
+    async fn test_link_returns_a_rejected_token_unchanged_without_a_replacement() {
+        let mut token = turborepo_types::Credential::from("expired-token");
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let operation_attempts = attempts.clone();
+
+        let error = super::retry_with_recovered_token(&mut token, move |_| {
+            let operation_attempts = operation_attempts.clone();
+            async move {
+                operation_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err::<(), _>(rejected_response())
+            }
+        })
+        .await
+        .unwrap_err();
+
+        assert!(error.is_auth_rejection(), "{error}");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(token.expose(), "expired-token");
+    }
+
+    /// A failing service is not a rejected credential, so `link` hands the
+    /// failure back unchanged.
+    #[tokio::test]
+    async fn test_link_does_not_recover_after_an_unavailable_response() {
+        let mut token = turborepo_types::Credential::from("expired-token");
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let operation_attempts = attempts.clone();
+
+        let error = super::retry_with_recovered_token(&mut token, move |_| {
+            let operation_attempts = operation_attempts.clone();
+            async move {
+                operation_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err::<(), _>(unavailable_response())
+            }
+        })
+        .await
+        .unwrap_err();
+
+        assert!(!error.is_auth_rejection(), "{error}");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

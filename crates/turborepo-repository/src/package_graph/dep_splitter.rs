@@ -59,10 +59,18 @@ impl<'a> WorkspaceNameIndex<'a> {
         knowledge: &RepositoryKnowledge,
         workspaces: &'a HashMap<PackageName, PackageJson>,
     ) -> Self {
-        Self::from_entries(
+        Self(
             knowledge
                 .package_json_packages()
-                .filter_map(|(identity, _)| workspaces.get_key_value(&PackageName::from(identity))),
+                .filter_map(|(identity, _)| {
+                    let (name, descriptor) =
+                        workspaces.get_key_value(&PackageName::from(identity))?;
+                    if *name == PackageName::Root {
+                        return None;
+                    }
+                    Some((knowledge.manifest_name(name.as_str()), (name, descriptor)))
+                })
+                .collect(),
         )
     }
 

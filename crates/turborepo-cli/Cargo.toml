@@ -28,6 +28,7 @@ pprof = ["turborepo-tracing/pprof"]
 [dev-dependencies]
 anyhow = { workspace = true, features = ["backtrace"] }
 flate2 = "1.1.9"
+http = "1.1.0"
 insta = { workspace = true }
 itertools = { workspace = true }
 pretty_assertions = { workspace = true }

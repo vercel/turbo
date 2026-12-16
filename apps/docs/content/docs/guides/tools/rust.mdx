@@ -68,6 +68,8 @@ Cargo packages come in three types:
 
 All three package types can be used as targets for [`--filter`](/docs/reference/run#--filter-string) and [`affected`](/docs/reference/run#--affected) calculations.
 
+If other languages share the name `vercel-blob`, `vercel-blob#test` selects all matching tasks. Use [`--filter=rust:vercel-blob`](/docs/reference/run#filtering-by-toolchain) or `rust:vercel-blob#test` to select only the Rust crate.
+
 ## Built-in tasks
 
 Turborepo natively registers tasks that are common to all Cargo workspaces.

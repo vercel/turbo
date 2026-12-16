@@ -52,8 +52,7 @@ pub struct PackageGraphBuilder<'a, T> {
     package_manager: Option<PackageManager>,
     /// Toolchains registered in addition to JavaScript (e.g. Cargo when
     /// `futureFlags.experimentalCargoWorkspaces` is enabled). Their packages
-    /// are discovered alongside JavaScript packages; name collisions across
-    /// toolchains are a hard error.
+    /// are discovered alongside JavaScript packages.
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
     /// Resolve registry contributors at construction, after all builder options
     /// are known. Only adapters recognizing this repository root participate.
@@ -343,8 +342,8 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
     }
 
     /// Register a contributor in addition to JavaScript. Its packages are
-    /// discovered alongside JavaScript packages; a package name collision
-    /// across ecosystems are a hard error, like any duplicate package name.
+    /// discovered alongside JavaScript packages. Shared names are qualified
+    /// by toolchain before graph assembly.
     pub fn with_contributor(mut self, contributor: Arc<dyn RepositoryContributor>) -> Self {
         self.extra_contributors.push(contributor);
         self
@@ -680,7 +679,62 @@ enum ContributorObservation {
     Inventory(DiscoveredPackageScopes),
 }
 
+// Compute names from the entire inventory, not just the loaded contributors.
+// Same-toolchain duplicates still reach the normal duplicate-scope diagnostic.
+fn qualify_shared_names(
+    outputs: &mut [(ToolchainId, ContributorObservation)],
+) -> HashMap<String, Vec<String>> {
+    let mut qualified = HashMap::<String, Vec<String>>::new();
+    if outputs.len() < 2 {
+        return qualified;
+    }
+    let mut owners = HashMap::new();
+    let mut shared = HashSet::new();
+    for (id, output) in outputs.iter() {
+        for name in output.names() {
+            if name != "//" && owners.insert(name, id).is_some_and(|first| first != id) {
+                shared.insert(name.to_owned());
+            }
+        }
+    }
+    if shared.is_empty() {
+        return qualified;
+    }
+    for (id, output) in outputs {
+        let names: HashMap<_, _> = output
+            .names()
+            .filter(|name| shared.contains(*name))
+            .map(|name| (name.to_owned(), format!("{id}:{name}")))
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        for (native, identity) in &names {
+            qualified
+                .entry(native.clone())
+                .or_default()
+                .push(identity.clone());
+        }
+        match output {
+            ContributorObservation::Full(output) => output.qualify_names(&names),
+            ContributorObservation::Inventory(output) => output.qualify_names(&names),
+        }
+    }
+    qualified
+}
+
 impl ContributorObservation {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        match self {
+            Self::Full(output) => {
+                itertools::Either::Left(output.packages().iter().filter_map(|p| p.name()))
+            }
+            Self::Inventory(output) => {
+                itertools::Either::Right(output.scopes().iter().filter_map(|p| p.name()))
+            }
+        }
+    }
+
     fn is_full(&self) -> bool {
         matches!(self, ContributorObservation::Full(_))
     }
@@ -1324,7 +1378,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
         let mut inventory_descriptors: Vec<(String, PackageJson)> = Vec::new();
         // Lazy assembly injects precomputed observations; eager assembly
         // discovers from the contributors now.
-        let contributor_outputs = match self.contributions.take() {
+        let mut contributor_outputs = match self.contributions.take() {
             Some(outputs) => outputs,
             None => {
                 // A pre-supplied set of parsed package.json files (used by the
@@ -1353,6 +1407,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
                 contributor_outputs
             }
         };
+        let qualified_scopes = qualify_shared_names(&mut contributor_outputs);
         for (id, observation) in contributor_outputs {
             match observation {
                 ContributorObservation::Full(output) => {
@@ -1438,12 +1493,10 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
                 .as_ref()
                 .map(|name| name.as_inner().clone())
         });
-        let knowledge = Arc::new(RepositoryKnowledge::build(
-            self.repo_root,
-            root_name,
-            &observations,
-            &workspace_roots,
-        )?);
+        let mut knowledge =
+            RepositoryKnowledge::build(self.repo_root, root_name, &observations, &workspace_roots)?;
+        knowledge.qualified_scopes = qualified_scopes;
+        let knowledge = Arc::new(knowledge);
         for root in knowledge.workspace_roots() {
             tracing::debug!(
                 kind = root.kind(),
@@ -2789,6 +2842,38 @@ mod test {
         assert_eq!(graph.package_toolchain(&native), Some(&id));
         assert!(!graph.has_unloaded_scopes());
         assert_eq!(contributor.full_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn shared_names_survive_partial_and_full_loading() {
+        let root =
+            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
+        let mut builder = PackageGraphBuilder::new(&root, PackageJson::default())
+            .with_package_discovery(MockDiscovery);
+        let owners = [ToolchainId::GO, ToolchainId::PYTHON, ToolchainId::RUST];
+        for id in &owners {
+            let dir = root.join_components(&[id.as_str()]);
+            builder = builder.with_contributor(Arc::new(LazyContributor::new(
+                id.clone(),
+                &dir,
+                &["vercel-blob"],
+                vec![LazyContributor::native_package(&dir, "vercel-blob")],
+            )));
+        }
+        let (mut graph, mut plan) = builder.build_lazy().await.unwrap().into_parts();
+        for id in &owners {
+            let name = PackageName::from(format!("{id}:vercel-blob"));
+            assert_eq!(graph.unloaded_scope_owner(&name), Some(id));
+            graph = Arc::new(plan.load(&HashSet::from([id.clone()])).await.unwrap());
+            assert!(
+                graph
+                    .package_task_context(&name)
+                    .unwrap()
+                    .native_tasks()
+                    .registers("vercel-blob-check")
+            );
+        }
+        assert!(!graph.has_unloaded_scopes());
     }
 
     #[tokio::test]

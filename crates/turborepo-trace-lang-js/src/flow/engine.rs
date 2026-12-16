@@ -13,7 +13,7 @@ use super::{
     value::{ArrV, Builtin, FnRef, ImportRef, MAX_ITEMS, ObjV, Trust, V, join},
 };
 use crate::extract::{
-    evaluator::{self, Anchor, Func, JsVal, Obj, Scope},
+    evaluator::{self, Anchor, Func, JsVal, MAX_STR, Obj, Scope},
     origin::{self, Tag},
 };
 
@@ -121,6 +121,7 @@ pub(crate) struct Engine<'a, 's> {
     no_consts: HashMap<&'a str, (JsVal, bool)>,
     site_steps: u32,
     file_steps: u32,
+    total_steps: u64,
     depth: u32,
     memo: HashMap<SymbolId, V<'a>>,
     busy: Vec<Busy<'a>>,
@@ -163,6 +164,7 @@ impl<'a, 's> Engine<'a, 's> {
             no_consts: HashMap::new(),
             site_steps: 0,
             file_steps: FILE_STEPS,
+            total_steps: 0,
             depth: 0,
             memo: HashMap::new(),
             busy: Vec::new(),
@@ -203,6 +205,7 @@ impl<'a, 's> Engine<'a, 's> {
     pub(super) fn end(&mut self, budget: u32) {
         let used = budget.saturating_sub(self.site_steps);
         self.file_steps = self.file_steps.saturating_sub(used);
+        self.total_steps = self.total_steps.saturating_add(used as u64);
     }
 
     /// The value of the expression `e` of a site.
@@ -309,6 +312,12 @@ impl<'a, 's> Engine<'a, 's> {
     /// Evaluation steps used so far (of the file budget).
     pub(super) fn steps_used(&self) -> u32 {
         FILE_STEPS - self.file_steps
+    }
+
+    /// Total evaluation steps spent across all sites in this file, including
+    /// sites evaluated after `file_steps` reached zero.
+    pub(super) fn total_steps(&self) -> u64 {
+        self.total_steps
     }
 
     // ---- helpers ----
@@ -2718,11 +2727,20 @@ impl<'a, 's> Engine<'a, 's> {
                         V::Js(JsVal::Str(Value::Str(from))),
                         V::Js(JsVal::Str(Value::Str(to))),
                         // `$&`, `$1`, `$$` in the replacement are patterns.
-                    ) if !from.is_empty() && !to.contains('$') => V::str(if name == "replace" {
-                        s.replacen(&from, &to, 1)
-                    } else {
-                        s.replace(&from, &to)
-                    }),
+                    ) if !from.is_empty() && !to.contains('$') => {
+                        if replacement_fits(&s, &from, &to, name == "replaceAll") {
+                            V::str(if name == "replace" {
+                                s.replacen(&from, &to, 1)
+                            } else {
+                                s.replace(&from, &to)
+                            })
+                        } else {
+                            // A chain of replacements grows the string at every step
+                            // (`'a'.replaceAll('a', 'aa')` doubles it), and a step is one
+                            // eval: the result is unknown once it passes [`MAX_STR`].
+                            self.derived(&j, span)
+                        }
+                    }
                     _ => self.derived(&j, span),
                 }
             }
@@ -3203,6 +3221,27 @@ fn always_truthy(v: &V<'_>) -> bool {
         V::Object(_) | V::Array(_) | V::Func(_) => true,
         _ => false,
     })
+}
+
+/// Whether the string `s` stays within [`MAX_STR`] once `replace` (`all`:
+/// `replaceAll`) rewrites its `from` occurrences by `to`. Decided before
+/// anything is allocated, so that an expansion that would not fit never
+/// happens.
+fn replacement_fits(s: &str, from: &str, to: &str, all: bool) -> bool {
+    let hits = match all {
+        true => s.matches(from).count(),
+        false => usize::from(s.contains(from)),
+    };
+    let Some(gone) = hits.checked_mul(from.len()) else {
+        return false;
+    };
+    let Some(added) = hits.checked_mul(to.len()) else {
+        return false;
+    };
+    s.len()
+        .checked_sub(gone)
+        .and_then(|n| n.checked_add(added))
+        .is_some_and(|n| n <= MAX_STR)
 }
 
 /// What `String.prototype.trim` removes: ECMAScript white space and line

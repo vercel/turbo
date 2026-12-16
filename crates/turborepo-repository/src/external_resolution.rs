@@ -584,6 +584,20 @@ pub struct ExternalResolutionDomain {
 }
 
 impl ExternalResolutionDomain {
+    pub(crate) fn qualify_members(&mut self, names: &HashMap<String, String>) {
+        let qualify = |name: &mut String| {
+            if let Some(identity) = names.get(name) {
+                name.clone_from(identity);
+            }
+        };
+        self.members.iter_mut().for_each(qualify);
+        if let ExternalResolutionData::Resolved { packages, .. } = &mut self.data {
+            for row in packages {
+                qualify(&mut row.package);
+            }
+        }
+    }
+
     /// Creates a domain with explicit identity, provenance, root, and exclusive
     /// package membership. Complete resolved data must contain exactly one row
     /// for every member; member names use authoritative repository identities.

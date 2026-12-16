@@ -316,6 +316,27 @@ fn templates_concat_and_string_methods() {
     );
 }
 
+/// A step is one eval, so the step budget does not bound the text one call
+/// builds: a replacement past the string cap leaves the value unknown.
+#[test]
+fn replacements_stay_within_the_string_cap() {
+    let long = "b".repeat(5000);
+    assert_eq!(
+        show(&format!(
+            "readFileSync(join(__dirname, 'a'.replaceAll('a', '{long}')));\n"
+        )),
+        "fs_read dir:./* !partial_specifier/unknown"
+    );
+    // 24 doublings are 16 MiB of text out of a 600 byte source line.
+    assert_eq!(
+        show(&format!(
+            "const p = 'a'{};\nreadFileSync(p);\n",
+            ".replaceAll('a', 'aa')".repeat(24)
+        )),
+        "fs_read dir:<unknown> !computed_specifier/unknown"
+    );
+}
+
 #[test]
 fn plus_assign() {
     assert_eq!(

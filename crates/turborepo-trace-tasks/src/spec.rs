@@ -12,6 +12,7 @@
 //! deterministic.
 
 use std::{
+    collections::BTreeSet,
     fmt,
     path::{Path, PathBuf},
 };
@@ -922,7 +923,7 @@ pub struct TaskSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub definition: Vec<PathBuf>,
     /// Absolute paths that a command of the task writes out
-    /// ([`Command::writes`]), normalized, and that are not below the root
+    /// ([`Word::written_path`]), normalized, and that are not below the root
     /// of this checkout. An input, entry or config that is one of them is
     /// not looked up on the machine that builds the graph: it
     /// names the repository's files that its trailing components name
@@ -935,8 +936,8 @@ pub struct TaskSpec {
     /// path of one checkout is read that way at that one place too: there the
     /// task has the edge to the file, and not the probes of the path's
     /// other readings.)
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub written: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub written: BTreeSet<PathBuf>,
     /// A long-running task (turbo `persistent: true`: a dev server, `tsc -w`).
     /// No task may depend on it and builds never run it, so its outputs
     /// become [`OutputKind::Persistent`] (recorded, not linked).
@@ -1177,7 +1178,6 @@ impl TaskSpec {
         sd(&mut self.uncertainties);
         sd(&mut self.runs);
         sd(&mut self.definition);
-        sd(&mut self.written);
     }
 
     /// Whether nothing at all is recorded.
@@ -1221,6 +1221,12 @@ pub struct Word {
     /// `text` keeps the unexpanded source for that part.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dynamic: bool,
+    /// The word was written in the command's source rather than produced by
+    /// expanding a variable, a tilde or a command substitution. Only such a
+    /// word names an absolute path the command itself writes out
+    /// ([`Word::written_path`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit: bool,
 }
 
 impl Word {
@@ -1230,12 +1236,32 @@ impl Word {
             text: s.into(),
             glob: false,
             dynamic: false,
+            explicit: true,
         }
     }
 
     /// Whether the word is fully known (not dynamic).
     pub fn is_static(&self) -> bool {
         !self.dynamic
+    }
+
+    /// The absolute path this word writes out, when it is written in the
+    /// command's own source (`explicit`), is static and is not a glob:
+    /// `--flag=/path` names `/path`. None for one a tool produced while it
+    /// evaluated the command (`"$PWD/x"`, a path below a `cd` to an absolute
+    /// directory), so where it lands on this machine says nothing about what
+    /// it names ([`TaskSpec::written`]).
+    pub fn written_path(&self) -> Option<&str> {
+        if !self.explicit || self.dynamic || self.glob {
+            return None;
+        }
+        let text = match self.text.split_once("=/") {
+            Some((flag, rest)) if flag.starts_with('-') => {
+                &self.text[self.text.len() - rest.len() - 1..]
+            }
+            _ => self.text.as_str(),
+        };
+        text.starts_with('/').then_some(text)
     }
 }
 
@@ -1316,15 +1342,6 @@ impl Command {
     /// the checkout is ([`turborepo_trace_frameworks::fsx::join_written`]).
     pub fn path(&self, p: &str) -> PathBuf {
         turborepo_trace_frameworks::fsx::join_written(&self.cwd, p)
-    }
-
-    /// Whether the command's own text writes out the absolute path `p`: it is
-    /// the code's (`cat /app/fixtures/x.json`), not one the tool made while
-    /// it evaluated the command (`"$PWD/x"`, a path below a `cd` to an
-    /// absolute directory), so where it lands on this machine says nothing
-    /// about what it names ([`TaskSpec::written`]).
-    pub fn writes(&self, p: &str) -> bool {
-        p.starts_with('/') && self.text.contains(p)
     }
 }
 

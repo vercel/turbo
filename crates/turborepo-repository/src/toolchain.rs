@@ -36,7 +36,9 @@
 //!   workspace-file rewriting, patches) remains on its native path rather than
 //!   the immutable prune-knowledge path.
 
-use std::{borrow::Cow, ffi::OsString, fmt, future::Future, pin::Pin, sync::Arc};
+use std::{
+    borrow::Cow, collections::HashMap, ffi::OsString, fmt, future::Future, pin::Pin, sync::Arc,
+};
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_errors::Spanned;
@@ -221,6 +223,28 @@ pub type DiscoveredPackagesParts = (
 );
 
 impl DiscoveredPackages {
+    /// Translate repository references only. Native command arguments, external
+    /// dependency identities and lockfile contents keep their original names.
+    pub(crate) fn qualify_names(&mut self, names: &HashMap<String, String>) {
+        for package in &mut self.packages {
+            if let Some(name) = package.name.as_mut()
+                && let Some(identity) = names.get(name)
+            {
+                name.clone_from(identity);
+                package.descriptor.name = Some(Spanned::new(identity.clone()));
+            }
+            for edge in package.native_relationships.iter_mut().flatten() {
+                edge.qualify_target(names);
+            }
+        }
+        for domain in &mut self.external_resolutions {
+            domain.qualify_members(names);
+        }
+        for domain in &mut self.prune_domains {
+            *domain = crate::prune_knowledge::qualified_domain(domain.clone(), names);
+        }
+    }
+
     pub fn new(packages: Vec<DiscoveredPackage>, workspace_roots: Vec<WorkspaceRoot>) -> Self {
         Self {
             packages,
@@ -458,6 +482,16 @@ pub struct DiscoveredPackageScopes {
 pub type DiscoveredPackageScopesParts = (Vec<DiscoveredPackageScope>, Vec<WorkspaceRoot>);
 
 impl DiscoveredPackageScopes {
+    pub(crate) fn qualify_names(&mut self, names: &HashMap<String, String>) {
+        for scope in &mut self.scopes {
+            if let Some(name) = scope.name.as_mut()
+                && let Some(identity) = names.get(name)
+            {
+                name.clone_from(identity);
+            }
+        }
+    }
+
     pub fn new(scopes: Vec<DiscoveredPackageScope>, workspace_roots: Vec<WorkspaceRoot>) -> Self {
         Self {
             scopes,

@@ -1,5 +1,4 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
-#![allow(dead_code)]
 
 pub mod process;
 pub mod process_launcher;
@@ -29,6 +28,8 @@ pub fn windows_arm64_host() -> bool {
         .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("ARM64"))
 }
 
+/// Prefer the runtime env var, which cargo sets when it runs the tests. Fall
+/// back to the compile-time value for a test binary that is started directly.
 pub fn manifest_dir() -> PathBuf {
     match std::env::var("CARGO_MANIFEST_DIR") {
         Ok(dir) => PathBuf::from(dir),
@@ -181,18 +182,11 @@ pub fn combined_output(output: &Output) -> String {
     )
 }
 
-pub fn turbo_configs_dir() -> std::path::PathBuf {
-    manifest_dir().join("../../turborepo-tests/integration/fixtures/turbo-configs")
-}
-
 /// Copy a turbo-config JSON into the test directory as `turbo.json` and commit.
 pub fn replace_turbo_json(dir: &Path, config_name: &str) {
-    replace_turbo_json_from(dir, &turbo_configs_dir(), config_name);
-}
-
-/// Copy a config JSON from `configs_dir` into `dir` as `turbo.json` and commit.
-pub fn replace_turbo_json_from(dir: &Path, configs_dir: &Path, config_name: &str) {
-    let src = configs_dir.join(config_name);
+    let src = manifest_dir()
+        .join("../../turborepo-tests/integration/fixtures/turbo-configs")
+        .join(config_name);
     fs::copy(&src, dir.join("turbo.json"))
         .unwrap_or_else(|e| panic!("copy {} failed: {e}", src.display()));
     let normalized = fs::read_to_string(dir.join("turbo.json"))
@@ -332,6 +326,7 @@ pub fn setup_find_turbo(dir: &Path, fixture_name: &str) {
     }
 }
 
+#[cfg(unix)]
 fn find_files_by_name(dir: &Path, name: &str) -> Vec<std::path::PathBuf> {
     let mut results = Vec::new();
     if let Ok(entries) = fs::read_dir(dir) {

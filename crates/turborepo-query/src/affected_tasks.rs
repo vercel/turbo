@@ -48,12 +48,16 @@ pub struct AffectedTask {
 ///    change (lockfile, global dep, missing git ref), every task in the engine
 ///    is returned immediately with the corresponding reason.
 ///
-/// 2. **Direct input matching**: Each task's `inputs` globs are checked against
+/// 2. **Resolution fallback**: A changed file the global hash covers as a
+///    conservative external-resolution fallback — the root manifest of a
+///    workspace without a readable lockfile — affects every task.
+///
+/// 3. **Direct input matching**: Each task's `inputs` globs are checked against
 ///    the changed files. Packages whose lockfile-derived external dependency
 ///    closure changed seed their own tasks directly, even when no package-local
 ///    file changed.
 ///
-/// 3. **Graph propagation**: BFS from directly affected tasks through the task
+/// 4. **Graph propagation**: BFS from directly affected tasks through the task
 ///    dependency graph in O(V + E). If task A depends on task B and B is
 ///    affected, A is marked affected with a `DependencyTaskChanged` reason.
 pub fn calculate_affected_tasks(
@@ -137,6 +141,27 @@ pub(crate) fn calculate_affected_tasks_with_packages(
 
     // Get the raw changed files for input-level matching
     let changed_files = run.changed_files(base.as_deref(), head.as_deref())?;
+
+    // A resolution fallback input is a global hash input: without a readable
+    // lockfile the root manifest stands in for external resolution, so its
+    // change moves every task hash even though no lockfile path changed.
+    if let Some(fallback) = run
+        .repo_context()
+        .pkg_dep_graph()
+        .changed_external_resolution_fallback(&changed_files.files)
+    {
+        let file_path = fallback.to_string();
+        return Ok(run
+            .task_ids()
+            .into_iter()
+            .map(|task_id| AffectedTask {
+                task_id,
+                reason: TaskChangeReason::GlobalFileChanged {
+                    file_path: file_path.clone(),
+                },
+            })
+            .collect());
+    }
 
     // Phase 1: Direct task affectedness — check each task's inputs against
     // changed files. The run side owns the engine-specific matching and returns
@@ -248,9 +273,12 @@ mod tests {
     use turborepo_microfrontends_config::UnifiedTurboJsonLoader;
     use turborepo_query_api::{AffectedPackagesError, BoundariesFuture};
     use turborepo_repository::{
-        change_mapper::{AllPackageChangeReason, PackageInclusionReason},
+        change_mapper::{
+            AllPackageChangeReason, ChangeMapper, GlobalDepsPackageChangeMapper, LockfileContents,
+            PackageChanges, PackageInclusionReason,
+        },
         discovery::{DiscoveryResponse, PackageDiscovery},
-        package_graph::{PackageGraph, PackageName},
+        package_graph::{ExternalDependencyChange, PackageGraph, PackageName, WorkspacePackage},
         package_json::PackageJson,
         package_manager::PackageManager,
     };
@@ -293,6 +321,13 @@ mod tests {
             };
             pkgs.insert(path, pkg);
         }
+        // A lockfile that parses keeps external resolution exact, so the root
+        // manifest is not a global-hash fallback.
+        std::fs::write(
+            repo_root.join_component("package-lock.json"),
+            r#"{"lockfileVersion":3,"packages":{"":{}}}"#,
+        )
+        .unwrap();
         PackageGraph::builder(repo_root, PackageJson::default())
             .with_package_discovery(MockDiscovery)
             .with_package_jsons(Some(pkgs))
@@ -2220,6 +2255,103 @@ mod tests {
             ),
             "expected package dependency reason, got {:?}",
             b_task.reason
+        );
+    }
+
+    /// A lockfile invalidation must survive a file change in the same package.
+    /// A package carries one inclusion reason, and task-level affectedness
+    /// seeds a package's tasks from the lockfile reason, so a file outside the
+    /// task's inputs must not swallow the dependency invalidation.
+    #[tokio::test]
+    async fn lockfile_change_survives_a_file_change_in_the_same_package() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph(root, &["lib-a", "lib-b"]).await;
+
+        let a_typecheck = TaskId::new("lib-a", "typecheck");
+        let b_typecheck = TaskId::new("lib-b", "typecheck");
+
+        let engine = make_engine(&[
+            (a_typecheck.clone(), TaskDefinition::default()),
+            (
+                b_typecheck.clone(),
+                TaskDefinition {
+                    inputs: TaskInputs {
+                        globs: vec!["src/**".to_string()],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            ),
+        ]);
+
+        // lib-b's only changed file is outside lib-b#typecheck's inputs, so only
+        // the lockfile invalidation can select the task.
+        let changed_files: HashSet<AnchoredSystemPathBuf> =
+            ["packages/lib-b/README.md", "pnpm-lock.yaml"]
+                .iter()
+                .map(|file| AnchoredSystemPathBuf::from_raw(*file).unwrap())
+                .collect();
+
+        let package_changes = ChangeMapper::new(
+            &pkg_graph,
+            vec![],
+            GlobalDepsPackageChangeMapper::new(&pkg_graph, std::iter::empty::<&str>()).unwrap(),
+        )
+        .changed_packages(
+            changed_files.clone(),
+            LockfileContents::Resolved(vec![ExternalDependencyChange {
+                package: WorkspacePackage {
+                    name: PackageName::from("lib-b"),
+                    path: AnchoredSystemPathBuf::from_raw("packages/lib-b").unwrap(),
+                },
+                added: Vec::new(),
+                removed: Vec::new(),
+            }]),
+        )
+        .unwrap();
+        let PackageChanges::Some(changed_packages) = package_changes else {
+            panic!("expected a scoped change set, got {package_changes:?}");
+        };
+        let affected_packages: HashMap<PackageName, PackageInclusionReason> = changed_packages
+            .into_iter()
+            .map(|(package, reason)| (package.name, reason))
+            .collect();
+        assert!(
+            matches!(
+                affected_packages.get(&PackageName::from("lib-b")),
+                Some(PackageInclusionReason::LockfileChanged { .. })
+            ),
+            "lib-b must keep the lockfile reason: {affected_packages:?}"
+        );
+
+        let mock: Arc<dyn QueryRun> = Arc::new(MockQueryRun {
+            recorded_calls: Default::default(),
+            engine,
+            repo_context: make_repo_context(root, pkg_graph, TurboJson::default()),
+            affected_packages,
+            changed_files,
+        });
+
+        let result = calculate_affected_tasks(&mock, None, None).unwrap();
+        let affected: HashMap<_, _> = result
+            .into_iter()
+            .map(|task| (task.task_id, task.reason))
+            .collect();
+
+        assert_eq!(
+            affected.keys().cloned().collect::<HashSet<_>>(),
+            HashSet::from([query_task_id(&b_typecheck)]),
+            "lib-b#typecheck must stay affected by the lockfile change alone"
+        );
+        assert!(
+            matches!(
+                affected.get(&query_task_id(&b_typecheck)),
+                Some(TaskChangeReason::PackageDependencyChanged { package_name })
+                    if package_name == "lib-b"
+            ),
+            "expected package dependency reason, got {:?}",
+            affected.get(&query_task_id(&b_typecheck))
         );
     }
 

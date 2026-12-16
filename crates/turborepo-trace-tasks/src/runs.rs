@@ -394,6 +394,7 @@ pub fn observe(
         .iter()
         .map(|d| d.target.clone())
         .collect();
+    let mut computed_recorded = false;
     for target in deps {
         let (package, name) = match &target {
             TaskRef::Local { name } | TaskRef::Upstream { name } | TaskRef::All { name } => {
@@ -419,12 +420,17 @@ pub fn observe(
         }
         if computed(&name) {
             // Which task runs is decided at run time: a test task if the command says so,
-            // else only for a task that is otherwise known to run tests.
-            let reason = format!("`{}` runs a computed task", rep.text.trim());
-            if rep.text.contains("test") {
-                out.runs_unknown(reason);
-            } else {
-                out.runs_computed(reason);
+            // else only for a task that is otherwise known to run tests. One command has
+            // one classification, so record it once instead of copying its text per
+            // computed reference.
+            if !computed_recorded {
+                computed_recorded = true;
+                let reason = format!("`{}` runs a computed task", rep.text.trim());
+                if rep.text.contains("test") {
+                    out.runs_unknown(reason);
+                } else {
+                    out.runs_computed(reason);
+                }
             }
             continue;
         }

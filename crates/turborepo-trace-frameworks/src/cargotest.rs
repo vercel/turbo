@@ -80,8 +80,6 @@ pub struct CrateInputs {
     /// `autotests = false`: only the `[[test]]` targets are integration tests;
     /// other files in `tests/` are modules of those.
     pub explicit_tests: bool,
-    /// Dev-dependency crate roots (first-party and third-party).
-    pub dev_dependency_roots: Vec<PathBuf>,
     /// Third-party dev-dependency identities from `Cargo.lock`.
     pub dev_dependencies: Vec<CrateIdentity>,
     /// Problems.
@@ -177,18 +175,11 @@ impl CargoTest {
             if d.kind != turborepo_trace_lang_rust::manifest::DepKind::Dev {
                 continue;
             }
-            match &d.target {
-                Ok(p) => {
-                    out.dev_dependency_roots
-                        .extend(p.lib().map(|l| l.root.clone()));
-                    out.dev_dependencies.extend(d.identity.clone());
-                }
-                // Locked or required but not downloaded: the lock entry (or the requirement)
-                // identifies the crate, and the test's files link it by that identity.
-                Err(_) if d.identity.is_some() => {
-                    out.dev_dependencies.extend(d.identity.clone());
-                }
-                Err(why) => out.uncertainties.push(FrameworkUncertainty {
+            // A locked dependency has an identity even if Cargo has not downloaded it.
+            if let Some(identity) = d.identity {
+                out.dev_dependencies.push(identity);
+            } else if let Err(why) = d.target {
+                out.uncertainties.push(FrameworkUncertainty {
                     kind: UncertaintyKind::UnresolvedSpecifier,
                     file: pkg.manifest_path(),
                     line: fsx::line_of_field(
@@ -196,8 +187,8 @@ impl CargoTest {
                         &d.key,
                     ),
                     field: Some("dev-dependencies".into()),
-                    detail: why.clone(),
-                }),
+                    detail: why,
+                });
             }
         }
         Some(out)

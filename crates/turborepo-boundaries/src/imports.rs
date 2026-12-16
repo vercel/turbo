@@ -237,10 +237,10 @@ impl AmbientModules {
 #[derive(Clone, Copy)]
 pub struct DependencyLocations<'a> {
     // The containing package's name. We allow a package to import itself per JavaScript convention
-    pub(crate) package: &'a PackageName,
+    pub(crate) package: &'a str,
     pub(crate) workspace_packages: &'a HashSet<PackageName>,
     pub(crate) ambient_modules: &'a AmbientModules,
-    pub(crate) internal_dependencies: &'a HashSet<&'a PackageNode>,
+    pub(crate) internal_dependencies: &'a HashSet<&'a str>,
     pub(crate) external_declarations: PackageExternalDeclarations<'a>,
     pub(crate) implicit_dependencies: &'a HashMap<String, Spanned<()>>,
     pub(crate) global_implicit_dependencies: &'a HashMap<String, Spanned<()>>,
@@ -253,19 +253,14 @@ impl<'a> DependencyLocations<'a> {
     fn is_dependency(&self, package_name: &PackageNode) -> bool {
         // The containing package's name. We allow a package to import itself per
         // JavaScript convention
-        self.package == package_name.as_package_name()
-            || self.internal_dependencies.contains(package_name)
+        let name = package_name.as_package_name().as_str();
+        self.package == name
+            || self.internal_dependencies.contains(name)
             || self.external_declarations.iter().any(|declaration| {
-                let package_name = package_name.as_package_name().as_str();
-                declaration.declaration_name() == package_name
-                    || declaration.package_name() == package_name
+                declaration.declaration_name() == name || declaration.package_name() == name
             })
-            || self
-                .implicit_dependencies
-                .contains_key(package_name.as_package_name().as_str())
-            || self
-                .global_implicit_dependencies
-                .contains_key(package_name.as_package_name().as_str())
+            || self.implicit_dependencies.contains_key(name)
+            || self.global_implicit_dependencies.contains_key(name)
     }
 }
 
@@ -840,7 +835,7 @@ mod test {
             ),
         ];
         let locations = DependencyLocations {
-            package: &package,
+            package: package.as_str(),
             workspace_packages: &HashSet::new(),
             ambient_modules: &AmbientModules::default(),
             internal_dependencies: &HashSet::new(),
@@ -997,7 +992,7 @@ mod test {
         let declarations = declarations(&package_json);
 
         let dependency_locations = DependencyLocations {
-            package: &package_name,
+            package: package_name.as_str(),
             workspace_packages: &HashSet::new(),
             ambient_modules: &AmbientModules::default(),
             internal_dependencies: &internal_deps,
@@ -1048,7 +1043,7 @@ mod test {
         let declarations = declarations(&package_json);
 
         let dependency_locations = DependencyLocations {
-            package: &package_name,
+            package: package_name.as_str(),
             workspace_packages: &HashSet::new(),
             ambient_modules: &AmbientModules::default(),
             internal_dependencies: &internal_deps,
@@ -1103,7 +1098,7 @@ mod test {
         let mut ambient_modules = AmbientModules::default();
         ambient_modules.collect_from(r#"declare module "@types/ship";"#);
         let dependency_locations = DependencyLocations {
-            package: &package_name,
+            package: package_name.as_str(),
             workspace_packages: &HashSet::new(),
             ambient_modules: &ambient_modules,
             internal_dependencies: &internal_deps,
@@ -1245,7 +1240,6 @@ mod test {
         let target = target_dir.join(format!("Button.{extension}"));
 
         let package = PackageName::from("host");
-        let remote = PackageNode::Workspace(PackageName::from("remote"));
         for warm in [false, true] {
             if warm {
                 std::fs::create_dir_all(&target_dir).unwrap();
@@ -1259,10 +1253,10 @@ mod test {
             );
             for (declared, implicit) in [(false, false), (true, false), (false, true)] {
                 let locations = DependencyLocations {
-                    package: &package,
+                    package: package.as_str(),
                     workspace_packages: &HashSet::new(),
                     ambient_modules: &AmbientModules::default(),
-                    internal_dependencies: &declared.then_some(&remote).into_iter().collect(),
+                    internal_dependencies: &declared.then_some("remote").into_iter().collect(),
                     external_declarations: PackageExternalDeclarations::new(&[], "host"),
                     implicit_dependencies: &implicit
                         .then(|| ("remote".into(), Spanned::new(())))
@@ -1777,7 +1771,7 @@ mod test {
         let global_implicit_deps = HashMap::new();
         let declarations = declarations(&package_json);
         let dependency_locations = DependencyLocations {
-            package: &package_name,
+            package: package_name.as_str(),
             workspace_packages: &HashSet::new(),
             ambient_modules: &AmbientModules::default(),
             internal_dependencies: &internal_deps,
