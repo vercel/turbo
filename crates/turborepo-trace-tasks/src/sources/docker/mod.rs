@@ -50,7 +50,9 @@ use turborepo_trace_core::UncertaintyKind;
 use turborepo_trace_frameworks::fsx;
 
 use self::{
-    dockerfile::{Args as DArgs, BuildVars, Instruction, MAX_EXPANSION, VarBudget, substitute},
+    dockerfile::{
+        Args as DArgs, BuildVars, Instruction, MAX_EXPANSION, Substitution, VarBudget, substitute,
+    },
     ignore::{Ignore, clean},
 };
 use crate::{
@@ -395,17 +397,7 @@ pub fn analyze(
             {
                 stage.alias = Some(n.to_ascii_lowercase());
             }
-            let e = if args.is_empty() {
-                substitute(&image_raw, &global, df.escape)
-            } else {
-                let mut gvars = cx.copy_vars(&global);
-                for (k, v) in args {
-                    if gvars.contains_key(k) {
-                        cx.store(&mut gvars, k.clone(), v.clone());
-                    }
-                }
-                substitute(&image_raw, &gvars, df.escape)
-            };
+            let e = cx.base_image(&image_raw, &global, args);
             let computed = !e.known();
             let image = e.text;
             let mut state = State {
@@ -414,11 +406,16 @@ pub fn analyze(
                 ..Default::default()
             };
             let lower = image.to_ascii_lowercase();
-            if let Some(j) = a
-                .stages
-                .iter()
-                .position(|s| s.alias.as_deref() == Some(lower.as_str()))
-            {
+            // A computed image that happens to read as an alias (an expansion
+            // past the cap leaves its prefix) names no stage for certain.
+            let alias = if computed {
+                None
+            } else {
+                a.stages
+                    .iter()
+                    .position(|s| s.alias.as_deref() == Some(lower.as_str()))
+            };
+            if let Some(j) = alias {
                 stage.deps.insert(j);
                 state = cx.copy_state(&states[j]);
             } else if computed {
@@ -473,14 +470,49 @@ struct Cx<'a> {
     vars: VarBudget,
 }
 
+/// What a substitution whose text is not its argument's value is missing.
+fn unknown_reason(e: &Substitution) -> String {
+    if e.unknown.is_empty() {
+        format!("an expansion past {MAX_EXPANSION} bytes")
+    } else {
+        format!("unknown {}", e.unknown.join(", "))
+    }
+}
+
 impl Cx<'_> {
     /// Records `value` for `name`, or holds it unknown when the value is not
-    /// known or its bytes pass what build variables may hold.
+    /// known or its bytes pass what build variables may hold. The value it
+    /// replaces is released first, so a smaller value still fits.
     fn store(&mut self, vars: &mut BuildVars, name: String, value: Option<String>) {
-        let value = value.filter(|v| self.vars.take(v.len()));
-        if let Some(old) = vars.insert(name, value).flatten() {
+        if let Some(old) = vars.remove(&name).flatten() {
             self.vars.refund(old.len());
         }
+        let value = value.filter(|v| self.vars.take(v.len()));
+        vars.insert(name, value);
+    }
+
+    /// Gives back the bytes of a map of values that is dropped.
+    fn release(&mut self, vars: &BuildVars) {
+        for value in vars.values().flatten() {
+            self.vars.refund(value.len());
+        }
+    }
+
+    /// The image of a `FROM`: supplied arguments overlay the globals only while
+    /// the image is read.
+    fn base_image(&mut self, raw: &str, global: &BuildVars, args: &BuildVars) -> Substitution {
+        if args.is_empty() {
+            return substitute(raw, global, self.escape);
+        }
+        let mut gvars = self.copy_vars(global);
+        for (k, v) in args {
+            if gvars.contains_key(k) {
+                self.store(&mut gvars, k.clone(), v.clone());
+            }
+        }
+        let e = substitute(raw, &gvars, self.escape);
+        self.release(&gvars);
+        e
     }
 
     /// A copy of `vars` whose known values fit the remaining budget: a stage
@@ -575,22 +607,27 @@ impl Cx<'_> {
         let e = substitute(from, &state.vars, self.escape);
         let computed = !e.known();
         let f = e.text;
-        let lower = f.to_ascii_lowercase();
-        if let Some(j) = earlier
-            .iter()
-            .position(|s| s.alias.as_deref() == Some(lower.as_str()))
-        {
-            stage.deps.insert(j);
-        } else if let Ok(n) = f.parse::<usize>()
-            && n < earlier.len()
-        {
-            stage.deps.insert(n);
-        } else {
-            if computed {
-                stage.deps.extend(0..earlier.len());
+        // A computed reference that happens to read as an alias (an expansion
+        // past the cap leaves its prefix) names no stage for certain.
+        if !computed {
+            let lower = f.to_ascii_lowercase();
+            if let Some(j) = earlier
+                .iter()
+                .position(|s| s.alias.as_deref() == Some(lower.as_str()))
+            {
+                stage.deps.insert(j);
+                return;
             }
-            stage.spec.tool("docker", f);
+            if let Ok(n) = f.parse::<usize>()
+                && n < earlier.len()
+            {
+                stage.deps.insert(n);
+                return;
+            }
+        } else {
+            stage.deps.extend(0..earlier.len());
         }
+        stage.spec.tool("docker", f);
     }
 
     fn whole_context(&self, spec: &mut TaskSpec, reason: &str) {
@@ -609,25 +646,36 @@ impl Cx<'_> {
         };
         let dest = substitute(&dest_raw, &state.vars, self.escape).text;
         let dest_abs = image_join(&state.workdir, &dest);
-        let excludes: Vec<String> = ins
-            .flags_named("exclude")
-            .into_iter()
-            .map(|e| substitute(e, &state.vars, self.escape).text)
-            .collect();
+        let mut excludes = Vec::new();
+        for pattern in ins.flags_named("exclude") {
+            let e = substitute(pattern, &state.vars, self.escape);
+            if e.known() {
+                excludes.push(e.text);
+            } else {
+                // An exclusion taken from partial text could match anything:
+                // drop it and keep the whole source.
+                stage.spec.uncertain(
+                    UncertaintyKind::ComputedSpecifier,
+                    format!(
+                        "{} exclusion `{pattern}` uses {} (line {})",
+                        ins.keyword,
+                        unknown_reason(&e),
+                        ins.line
+                    ),
+                );
+            }
+        }
         let many = words.len() > 1;
         for raw in &words {
             let e = substitute(raw, &state.vars, self.escape);
             if !e.known() {
-                let unknown = if e.unknown.is_empty() {
-                    format!("an expansion past {MAX_EXPANSION} bytes")
-                } else {
-                    format!("unknown {}", e.unknown.join(", "))
-                };
                 stage.spec.uncertain(
                     UncertaintyKind::ComputedSpecifier,
                     format!(
-                        "{} source `{raw}` uses {unknown} (line {})",
-                        ins.keyword, ins.line
+                        "{} source `{raw}` uses {} (line {})",
+                        ins.keyword,
+                        unknown_reason(&e),
+                        ins.line
                     ),
                 );
                 self.whole_context(&mut stage.spec, "computed COPY source");
@@ -1739,5 +1787,191 @@ mod tests {
             !details.iter().any(|d| d.starts_with("COPY source `$V0`")),
             "{details:?}"
         );
+    }
+
+    /// A value the budget dropped stays unknown through `${A:+x}`: the
+    /// instruction may read either branch, so the whole context is kept.
+    #[test]
+    fn a_dropped_value_is_unknown_in_a_modifier() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let mut src = String::from("FROM alpine\nENV A=x\n");
+        // 17 doublings pass the 64 KiB cap on the value itself.
+        for _ in 0..17 {
+            src.push_str("ENV A=$A$A\n");
+        }
+        src.push_str("COPY ${A:+src}/file /out\n");
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let details: Vec<String> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.chars().take(64).collect())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("COPY source `${A:+src}/file` uses unknown A")),
+            "{details:?}"
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "**"),
+            "{:?}",
+            a.stages[0].spec.memberships
+        );
+    }
+
+    /// An exclusion whose expansion overflows is dropped instead of applied as
+    /// its prefix (`**$H` leaves `**`, which excludes everything).
+    #[test]
+    fn an_overflowing_exclude_excludes_nothing() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let mut src = String::from("FROM alpine\nENV H=x\n");
+        // 16 doublings reach exactly MAX_EXPANSION.
+        for _ in 0..16 {
+            src.push_str("ENV H=$H$H\n");
+        }
+        src.push_str("COPY --exclude=**$H . /out\n");
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let details: Vec<String> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.chars().take(64).collect())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("COPY exclusion `**$H` uses an expansion past")),
+            "{details:?}"
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .all(|m| m.exclude.is_empty()),
+            "{:?}",
+            a.stages[0].spec.memberships
+        );
+    }
+
+    /// A `FROM` overlay of supplied arguments is charged only while the image
+    /// is read, so repeated stages do not exhaust the budget.
+    #[test]
+    fn from_overlays_give_their_bytes_back() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let mut src = format!("ARG BIG={}\n", "x".repeat(MAX_EXPANSION));
+        for i in 0..16 {
+            src.push_str(&format!("FROM alpine AS s{i}\n"));
+        }
+        src.push_str("FROM s15\nENV SOURCE=src\nCOPY $SOURCE /out\n");
+        let mut args = BuildVars::new();
+        args.insert("UNRELATED".into(), Some("1".into()));
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/nonexistent-docker")),
+            &args,
+        );
+        let last = a.stages.last().expect("stages");
+        assert!(
+            last.spec.uncertainties.is_empty(),
+            "{:?}",
+            last.spec.uncertainties
+        );
+        assert!(
+            last.spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern.starts_with("{src,src/**}")),
+            "{:?}",
+            last.spec.memberships
+        );
+    }
+
+    /// A value replaced by a smaller one frees the bytes it held first.
+    #[test]
+    fn replacing_a_value_releases_its_bytes() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let big = "x".repeat(MAX_EXPANSION);
+        let mut src = String::from("FROM alpine\n");
+        for i in 0..16 {
+            src.push_str(&format!("ENV V{i}={big}\n"));
+        }
+        src.push_str("ENV V0=src\nCOPY $V0 /out\n");
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let details: Vec<String> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.chars().take(64).collect())
+            .collect();
+        assert!(details.is_empty(), "{details:?}");
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern.starts_with("{src,src/**}")),
+            "{:?}",
+            a.stages[0].spec.memberships
+        );
+    }
+
+    /// An overflow leaves a prefix that reads like a stage name: it names no
+    /// stage for certain, in `--from` or in `FROM`.
+    #[test]
+    fn an_overflowing_stage_reference_names_no_stage() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let mut copy = String::from("FROM alpine AS b\nFROM alpine AS c\nFROM alpine\nENV H=x\n");
+        for _ in 0..16 {
+            copy.push_str("ENV H=$H$H\n");
+        }
+        copy.push_str("COPY --from=b${H} /x /y\n");
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&copy),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        assert_eq!(a.stages[2].deps, BTreeSet::from([0, 1]));
+
+        let mut from = String::from("ARG H=x\n");
+        for _ in 0..16 {
+            from.push_str("ARG H=$H$H\n");
+        }
+        from.push_str("FROM alpine AS b\nFROM alpine AS c\nFROM b${H}\n");
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&from),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        assert_eq!(a.stages[2].deps, BTreeSet::from([0, 1]));
     }
 }

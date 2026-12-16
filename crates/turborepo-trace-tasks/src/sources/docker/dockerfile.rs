@@ -456,10 +456,16 @@ fn subst_into(
                     .count();
                 let name = &inner[..name_len];
                 let modifier = &inner[name_len..];
-                let val = vars.get(name).and_then(|v| v.as_deref());
+                let declared = vars.get(name);
+                let val = declared.and_then(|v| v.as_deref());
                 let set = val.is_some();
                 let nonempty = val.is_some_and(|v| !v.is_empty());
-                let fit = if let Some(w) = modifier.strip_prefix(":-") {
+                // A variable held unknown may be any text, so an operator that
+                // tests it (`:-`, `:+`) cannot pick a branch.
+                let fit = if declared.is_some_and(|v| v.is_none()) {
+                    unknown.push(name.to_string());
+                    out.push(&format!("${{{inner}}}"))
+                } else if let Some(w) = modifier.strip_prefix(":-") {
                     if nonempty {
                         out.push(val.unwrap_or_default())
                     } else {
@@ -690,6 +696,21 @@ mod tests {
         let e = substitute("${UNSET:-$HALF$HALF$HALF}", &v, '\\');
         assert!(e.overflow);
         assert!(e.text.len() <= MAX_EXPANSION);
+    }
+
+    #[test]
+    fn a_modifier_of_an_unknown_value_is_unknown() {
+        let mut v = BuildVars::new();
+        v.insert("HIDDEN".into(), None);
+        for src in ["${HIDDEN:-d}", "${HIDDEN-d}", "${HIDDEN:+a}", "${HIDDEN+a}"] {
+            let e = substitute(src, &v, '\\');
+            assert!(!e.known(), "{src}");
+            assert_eq!(e.unknown, ["HIDDEN"], "{src}");
+        }
+        // A variable nowhere declared is empty in Docker: its default applies.
+        let e = substitute("${UNSET:-d}", &v, '\\');
+        assert!(e.known());
+        assert_eq!(e.text, "d");
     }
 
     #[test]
