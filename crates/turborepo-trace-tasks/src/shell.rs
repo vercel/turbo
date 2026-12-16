@@ -1018,7 +1018,7 @@ impl Lexer {
         let used_bytes = used.get();
         if fits_word && used_bytes.saturating_add(v.len()) <= limit {
             used.set(used_bytes + v.len());
-            w.text.push_str(v);
+            push_expanded(w, v);
             w.explicit = false;
             return;
         }
@@ -1037,7 +1037,7 @@ impl Lexer {
         let fits_allowed_word = fits_word || (preserves_output && fits_recovery_word);
         if fits_allowed_word && (preserves_output || v.len() <= MAX_POST_BUDGET_VALUE) {
             self.budget.exhausted.set(true);
-            w.text.push_str(v);
+            push_expanded(w, v);
             w.explicit = false;
             return;
         }
@@ -1054,6 +1054,19 @@ impl Lexer {
         w.dynamic = true;
         w.explicit = false;
     }
+}
+
+/// Appends an expanded value to `w`, recording the `$` characters it
+/// introduces: the outer shell does not expand them again, so inline shell
+/// recovery leaves them for the child shell.
+fn push_expanded(w: &mut Word, v: &str) {
+    let base = w.text.len();
+    for (i, b) in v.bytes().enumerate() {
+        if b == b'$' {
+            w.escaped_dollars.push(base + i);
+        }
+    }
+    w.text.push_str(v);
 }
 
 struct Parser {

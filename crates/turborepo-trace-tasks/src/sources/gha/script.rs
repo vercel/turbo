@@ -1190,6 +1190,25 @@ mod tests {
             out.outputs
         );
         let out = run(&format!(
+            "TPL='$OUT'; OUT=outer; PAD={}; OUT=inner bash -c \"node gen.js > $TPL/out.js \
+             --pad=$PAD\"",
+            "x".repeat(4200)
+        ));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("inner/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("outer/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(&format!(
             "PAD={}; OUT=dist bash -c \"node gen.js --pad=$PAD > \\$OUT/out.js\"",
             "x".repeat(4200)
         ));
