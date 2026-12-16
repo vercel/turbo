@@ -240,12 +240,23 @@ impl<'a, T: GitChangeDetector> FilterResolver<'a, T> {
         });
 
         if let Some(affected_sel) = affected_selector {
+            // Resolve `--affected` without PackageInference so upstream changes
+            // outside the inferred directory propagate to their dependents before
+            // scoping to the inferred package/directory or explicit `--filter`.
+            let affected_pkgs = self.filter_graph(vec![affected_sel])?;
+
             if selectors.is_empty() {
-                let packages = self.get_filtered_packages(vec![affected_sel])?;
+                let packages = if self.inference.is_some() {
+                    let inferred_pkgs = self.get_filtered_packages(Vec::new())?;
+                    affected_pkgs
+                        .into_iter()
+                        .filter(|(name, _)| inferred_pkgs.contains_key(name))
+                        .collect()
+                } else {
+                    affected_pkgs
+                };
                 return Ok((packages, mode));
             }
-
-            let affected_pkgs = self.get_filtered_packages(vec![affected_sel])?;
 
             // Explicit include/exclude ordering that mirrors task_filter.rs:
             //   (filter_includes ∩ affected) - filter_excludes
@@ -2253,6 +2264,9 @@ mod test {
             },
         );
 
+        // `!@repo/js` is an explicit-name exclusion so it bypasses inference,
+        // and `--affected` preserves upstream changes (`unrelated` as well as
+        // `rust-pkg` -> `consumer`) before applying the exclusion.
         let (selected, _) = resolver
             .resolve(
                 &Some((Some("main".to_string()), None)),
@@ -2261,9 +2275,25 @@ mod test {
             .unwrap();
         assert_eq!(
             selected.into_keys().collect::<HashSet<_>>(),
-            [PackageName::from("rust-pkg"), PackageName::from("consumer")].into()
+            [
+                PackageName::from("rust-pkg"),
+                PackageName::from("consumer"),
+                PackageName::from("unrelated"),
+            ]
+            .into()
         );
         assert_eq!(resolver.change_detector.calls.get(), 1);
+
+        // `--affected` without `--filter` from `apps/shared` scopes to the
+        // colocated packages while still picking up `@repo/js` via `unrelated`.
+        let (selected, _) = resolver
+            .resolve(&Some((Some("main".to_string()), None)), &[])
+            .unwrap();
+        assert_eq!(
+            selected.into_keys().collect::<HashSet<_>>(),
+            [PackageName::from("@repo/js"), PackageName::from("rust-pkg")].into()
+        );
+        assert_eq!(resolver.change_detector.calls.get(), 2);
 
         // Includes and exclusions of the same range share a snapshot. A new
         // filter pass must observe changes again rather than retain stale data.
@@ -2276,7 +2306,7 @@ mod test {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(resolver.change_detector.calls.get(), 2);
+        assert_eq!(resolver.change_detector.calls.get(), 3);
 
         // The key includes every range option, not just the ref names.
         for option in ["include_uncommitted", "allow_unknown_objects", "merge_base"] {
@@ -2881,6 +2911,106 @@ mod test {
                 PackageName::from("project-5"),
                 PackageName::from("project-0"),
             ])
+        );
+    }
+
+    fn resolve_affected_from_dir(
+        cwd: &str,
+        patterns: &[&str],
+        changed: &[&str],
+    ) -> HashSet<PackageName> {
+        let (_tempdir, base) = make_project(
+            &[
+                ("packages/project-0", "packages/project-1"),
+                ("packages/project-0", "project-5"),
+                ("packages/project-1", "project-2"),
+            ],
+            &["project-3"],
+            None,
+            TestChangeDetector::new(&[]),
+        );
+        let inference = PackageInference::calculate(
+            base.turbo_root,
+            &AnchoredSystemPathBuf::from_raw(cwd).unwrap(),
+            base.pkg_graph,
+        );
+        let resolver = FilterResolver::new_with_change_detector(
+            base.pkg_graph,
+            base.turbo_root,
+            Some(inference),
+            TestChangeDetector::new(&[("main", None, changed)]),
+        );
+        let affected = Some((Some("main".to_string()), None));
+        let patterns: Vec<String> = patterns.iter().map(|s| s.to_string()).collect();
+        let (pkgs, _) = resolver.resolve(&affected, &patterns).unwrap();
+        pkgs.into_keys().collect()
+    }
+
+    #[test]
+    fn affected_from_package_selects_package_when_upstream_dependency_changed() {
+        // project-0 depends on project-5; running --affected from packages/project-0
+        // must preserve project-5's dependent traversal before scoping to project-0.
+        let pkgs = resolve_affected_from_dir("packages/project-0", &[], &["project-5"]);
+        assert_eq!(pkgs, HashSet::from([PackageName::from("project-0")]));
+    }
+
+    #[test]
+    fn affected_from_package_subdirectory_selects_package_when_upstream_changed() {
+        let pkgs = resolve_affected_from_dir("packages/project-0/src", &[], &["project-5"]);
+        assert_eq!(pkgs, HashSet::from([PackageName::from("project-0")]));
+    }
+
+    #[test]
+    fn affected_from_package_does_not_leak_external_dependents() {
+        // project-0 depends on project-1; running --affected from packages/project-1
+        // scopes to project-1 even though project-0 is also affected.
+        let pkgs = resolve_affected_from_dir("packages/project-1", &[], &["project-1"]);
+        assert_eq!(pkgs, HashSet::from([PackageName::from("project-1")]));
+    }
+
+    #[test]
+    fn affected_from_non_package_subdirectory_selects_affected_children() {
+        // packages/ contains project-0 and project-1; project-5 is outside packages/.
+        let pkgs = resolve_affected_from_dir("packages", &[], &["project-5"]);
+        assert_eq!(pkgs, HashSet::from([PackageName::from("project-0")]));
+
+        let transitive = resolve_affected_from_dir("packages", &[], &["project-2"]);
+        assert_eq!(
+            transitive,
+            HashSet::from([
+                PackageName::from("project-0"),
+                PackageName::from("project-1"),
+            ])
+        );
+
+        let unrelated = resolve_affected_from_dir("packages", &[], &["project-3"]);
+        assert!(unrelated.is_empty(), "expected empty, got {unrelated:?}");
+    }
+
+    #[test]
+    fn affected_with_explicit_filter_from_package_bypasses_inference() {
+        let pkgs = resolve_affected_from_dir("packages/project-0", &["project-3"], &["project-3"]);
+        assert_eq!(pkgs, HashSet::from([PackageName::from("project-3")]));
+    }
+
+    #[test]
+    fn affected_with_inferred_filter_from_package_or_subdirectory() {
+        let deps = resolve_affected_from_dir("packages/project-0", &["..."], &["project-5"]);
+        assert_eq!(
+            deps,
+            HashSet::from([
+                PackageName::from("project-0"),
+                PackageName::from("project-5"),
+            ])
+        );
+
+        let children = resolve_affected_from_dir("packages", &["./*"], &["project-5"]);
+        assert_eq!(children, HashSet::from([PackageName::from("project-0")]));
+
+        let excluded_children = resolve_affected_from_dir("packages", &["!./*"], &["project-5"]);
+        assert_eq!(
+            excluded_children,
+            HashSet::from([PackageName::from("project-5")])
         );
     }
 }
