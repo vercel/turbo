@@ -210,9 +210,10 @@ struct State {
 
 /// The local sources and `--from` of each `COPY`/`ADD`, with global `ARG`
 /// defaults applied (for context inference).
-fn local_sources(df: &dockerfile::Dockerfile) -> Vec<String> {
+fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
     let mut vars = BuildVars::new();
     let mut out = Vec::new();
+    let mut uncertain = false;
     for ins in &df.instructions {
         match ins.keyword.as_str() {
             "ARG" => {
@@ -229,18 +230,26 @@ fn local_sources(df: &dockerfile::Dockerfile) -> Vec<String> {
                 w.pop();
                 for s in w {
                     let e = substitute(&s, &vars, df.escape);
-                    if e.known() && !is_url(&e.text) {
-                        let c = clean(&e.text);
-                        if !c.is_empty() {
-                            out.push(c);
+                    if e.known() {
+                        if !is_url(&e.text) {
+                            let c = clean(&e.text);
+                            if !c.is_empty() {
+                                out.push(c);
+                            }
                         }
+                    } else {
+                        uncertain = true;
                     }
                 }
             }
             _ => {}
         }
     }
-    out
+    (out, uncertain)
+}
+
+fn local_sources(df: &dockerfile::Dockerfile) -> Vec<String> {
+    local_sources_scanned(df).0
 }
 
 /// The words of a `COPY`/`ADD` (sources and destination), without heredoc
@@ -266,7 +275,12 @@ pub fn infer_context(ws: &Workspace, dockerfile: &Path, df: &dockerfile::Dockerf
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default();
-    let srcs = local_sources(df);
+    let (srcs, uncertain) = local_sources_scanned(df);
+    if uncertain {
+        // A source whose expansion overflowed or read an unknown variable can
+        // name any path in the repository; do not infer below the root.
+        return ws.root.clone();
+    }
     if srcs.is_empty() {
         return own;
     }
@@ -517,6 +531,38 @@ impl Cx<'_> {
                 dockerfile::VarValue::Known(v)
             }
             dockerfile::VarValue::Known(v) if v.is_empty() => dockerfile::VarValue::Unknown,
+            dockerfile::VarValue::Known(v)
+                if v.len() <= dockerfile::MAX_SMALL_VAR_BYTES && !v.is_empty() =>
+            {
+                // Keep short values (task names, flags) when the small pool
+                // fills: evict another short known value within the same cap.
+                let mut fitted = false;
+                while let Some(victim) = vars
+                    .iter()
+                    .filter_map(|(k, value)| {
+                        let old = value.known()?;
+                        (!old.is_empty() && old.len() <= dockerfile::MAX_SMALL_VAR_BYTES)
+                            .then(|| (k.clone(), old.len()))
+                    })
+                    .max_by_key(|(_, len)| *len)
+                    .map(|(k, _)| k)
+                {
+                    let Some(dockerfile::VarValue::Known(old)) = vars.remove(&victim) else {
+                        break;
+                    };
+                    self.vars.refund(old.len());
+                    vars.insert(victim, dockerfile::VarValue::UnknownNonEmpty);
+                    if self.vars.take(v.len()) {
+                        fitted = true;
+                        break;
+                    }
+                }
+                if fitted {
+                    dockerfile::VarValue::Known(v)
+                } else {
+                    dockerfile::VarValue::UnknownNonEmpty
+                }
+            }
             dockerfile::VarValue::Known(_) => dockerfile::VarValue::UnknownNonEmpty,
             dockerfile::VarValue::Unset => dockerfile::VarValue::Unset,
             dockerfile::VarValue::Unknown => dockerfile::VarValue::Unknown,
@@ -1860,6 +1906,68 @@ mod tests {
             }),
             "{deps:?}"
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_small_task_variable_survives_a_full_small_pool() {
+        let root =
+            std::env::temp_dir().join(format!("turbo-docker-small-pool-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let pad = "y".repeat(1024);
+        let mut src = format!("FROM alpine\nCOPY . /repo\nWORKDIR /repo\nENV PAD={pad}\n");
+        for i in 0..63 {
+            src.push_str(&format!("ENV V{i}=$PAD\n"));
+        }
+        src.push_str("ENV TASK=build\nRUN pnpm run $TASK\n");
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[0].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_overflowing_copy_source_infers_the_repository_root() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-overflow-context-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web/docker")).unwrap();
+        std::fs::create_dir_all(root.join("packages/shared")).unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let mut src = String::from("ARG P=");
+        for _ in 0..256 {
+            src.push_str("./");
+        }
+        src.push_str("\nFROM alpine\nCOPY ");
+        for _ in 0..129 {
+            src.push_str("${P}");
+        }
+        src.push_str("packages/shared /app/shared\n");
+        let df = dockerfile::parse(&src);
+        let dockerfile = root.join("apps/web/docker/Dockerfile");
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
         std::fs::remove_dir_all(&root).ok();
     }
 
