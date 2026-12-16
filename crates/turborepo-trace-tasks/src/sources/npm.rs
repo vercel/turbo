@@ -223,14 +223,6 @@ impl Recognizer for PackageManager {
         let Some(script) = script else {
             return Recognition::Ignored;
         };
-        if cmd.argv.iter().any(|w| w.text == script && w.dynamic) {
-            out.uncertain(
-                UncertaintyKind::ShellUnsupported,
-                format!("{pm} script `{script}` is computed"),
-            );
-            cx.whole_package(out, "computed script");
-            return Recognition::Partial;
-        }
         if pm == "bun"
             && crate::recognizers::util::is_pathish(&script)
             && !cx.scripts.contains(&script)

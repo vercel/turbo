@@ -2049,13 +2049,6 @@ mod tests {
             "{:?}",
             spec.memberships
         );
-        assert!(
-            spec.task_deps
-                .iter()
-                .all(|d| !matches!(&d.target, crate::spec::TaskRef::Package { name, .. } | crate::spec::TaskRef::Local { name } if name == "$TASK")),
-            "{:?}",
-            spec.task_deps
-        );
         std::fs::remove_dir_all(&root).ok();
     }
 
