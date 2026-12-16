@@ -738,6 +738,30 @@ impl Cx<'_> {
         }
     }
 
+    /// Adds the memberships of the files the source `src` copies, minus
+    /// `extra` excludes, drawn from the analysis's membership budget.
+    ///
+    /// Past [`MAX_MEMBERSHIP_BYTES`] the memberships cover the whole source and
+    /// the task records that its `COPY` inputs are broader than the build's.
+    fn memberships(&self, spec: &mut TaskSpec, src: Option<&str>, extra: &[String], reason: &str) {
+        let mut budget = self.membership_bytes.get();
+        let e = self
+            .ig
+            .memberships(self.ctx, src, extra, reason, &mut budget);
+        self.membership_bytes.set(budget);
+        spec.memberships.extend(e.memberships);
+        if e.truncated {
+            spec.uncertain(
+                UncertaintyKind::PatternTooBroad,
+                format!(
+                    "`.dockerignore` expands past {MAX_MEMBERSHIP_BYTES} bytes of exclusions for \
+                     this Dockerfile; `{reason}` covers the whole source, so files the build does \
+                     not copy are inputs too"
+                ),
+            );
+        }
+    }
+
     fn whole_context(&self, spec: &mut TaskSpec, reason: &str) {
         self.memberships(spec, None, &[], reason);
     }
