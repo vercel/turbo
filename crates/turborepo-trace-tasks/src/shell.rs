@@ -750,6 +750,9 @@ impl Lexer {
                                 break;
                             }
                             Some(c) => {
+                                if c == '$' {
+                                    w.escaped_dollars.push(w.text.len());
+                                }
                                 w.text.push(c);
                                 self.i += 1;
                             }
