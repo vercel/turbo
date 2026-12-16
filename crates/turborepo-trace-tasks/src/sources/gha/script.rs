@@ -575,19 +575,27 @@ impl Recognizer for ShellScript {
                     );
                     return Recognition::Partial;
                 }
-                let env = cmd.shell_env.as_ref().unwrap_or(cx.env);
-                let known = simple_var_ref(&w.text).and_then(|name| env.get(name));
+                let outer_env = cmd.shell_env.as_ref().unwrap_or(cx.env);
+                let known = if w.dynamic {
+                    simple_var_ref(&w.text).and_then(|name| outer_env.get(name))
+                } else {
+                    None
+                };
                 if w.dynamic && known.is_none() {
                     out.uncertain(
                         UncertaintyKind::ShellUnsupported,
                         format!("`{shell_name} -c` with a computed command"),
                     );
                 }
+                let mut child_env = cx.env.clone();
+                if let Some(exports) = &cmd.shell_exports {
+                    child_env.extend(exports.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
                 let source = match known {
                     Some(value) => std::borrow::Cow::Borrowed(value.as_str()),
                     None => blank_odd_whitespace(&w.text),
                 };
-                let parsed = shell::parse(&source, &cmd.cwd, env);
+                let parsed = shell::parse(&source, &cmd.cwd, &child_env);
                 if parsed.expansion_budget_exhausted {
                     out.membership(
                         cx.repo_root.to_path_buf(),
@@ -603,8 +611,12 @@ impl Recognizer for ShellScript {
                 } else {
                     Recognition::Partial
                 };
+                let child_cx = RecognizeCx {
+                    env: &child_env,
+                    ..*cx
+                };
                 for c in &parsed.commands {
-                    r = worse(r, registry().recognize(c, cx, out).recognition);
+                    r = worse(r, registry().recognize(c, &child_cx, out).recognition);
                 }
                 STACK.with(|s| {
                     s.borrow_mut().pop();
@@ -879,6 +891,58 @@ mod tests {
             Some("python3")
         );
         assert_eq!(shebang_interpreter("echo"), None);
+    }
+
+    #[test]
+    fn inline_shell_environment_scope() {
+        let root = Path::new("/repo");
+        let env = std::collections::BTreeMap::new();
+        let cx = RecognizeCx {
+            repo_root: root,
+            package_root: root,
+            env: &env,
+            task_name: None,
+            scripts: &[],
+            depth: 0,
+            budget: &Budget::default(),
+        };
+        let run = |script: &str| {
+            let parsed = shell::parse(script, root, &env);
+            let mut out = TaskSpec::default();
+            for c in &parsed.commands {
+                registry().recognize(c, &cx, &mut out);
+            }
+            out
+        };
+
+        let out = run(r#"OUT=dist sh -c 'node gen.js > "$OUT/out.js"' _ "$@""#);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out = run(r#"CMD='node gen.js > dist/out.js' sh -c '$CMD'"#);
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out = run(
+            r#"OUT=dist; sh -c 'cat ../fixtures/data.json > "${OUT:-fallback}/out.js"' _ "$@""#,
+        );
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
     }
 
     #[test]

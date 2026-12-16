@@ -26,7 +26,7 @@
 
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
@@ -74,8 +74,10 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
             budget: Rc::new(ExpansionBudget::default()),
             redirect_target: false,
             assignment_value: false,
+            output_option_value: false,
         },
         env: env.clone(),
+        exported: BTreeSet::new(),
         out: Vec::new(),
         cwd_unknown: false,
     };
@@ -150,6 +152,8 @@ struct Lexer {
     /// [`ExpansionBudget::recovery_used`] so output variables derived after
     /// exhausted command arguments stay known.
     assignment_value: bool,
+    /// Whether the current word is the argument of an output option.
+    output_option_value: bool,
 }
 
 #[derive(Debug, Default)]
@@ -493,6 +497,7 @@ impl Lexer {
             budget: Rc::clone(&self.budget),
             redirect_target: false,
             assignment_value: false,
+            output_option_value: false,
         };
         let mut words = Vec::new();
         let result = loop {
@@ -566,8 +571,10 @@ impl Lexer {
                 budget: Rc::clone(&self.budget),
                 redirect_target: false,
                 assignment_value: false,
+                output_option_value: false,
             },
             env: env.clone(),
+            exported: BTreeSet::new(),
             out: Vec::new(),
             cwd_unknown: false,
         };
@@ -1004,8 +1011,11 @@ impl Lexer {
             })
             && v.bytes().any(|b| matches!(b, b'/' | b'\\' | b'.' | b':'));
         let option_output = w.text.starts_with('-') && w.text.contains('=');
-        let preserves_output =
-            self.redirect_target || self.assignment_value || option_output || is_plain_path;
+        let preserves_output = self.redirect_target
+            || self.assignment_value
+            || self.output_option_value
+            || option_output
+            || is_plain_path;
         let fits_allowed_word = fits_word || (preserves_output && fits_recovery_word);
         if fits_allowed_word && (preserves_output || v.len() <= MAX_POST_BUDGET_VALUE) {
             self.budget.exhausted.set(true);
@@ -1031,10 +1041,16 @@ impl Lexer {
 struct Parser {
     lx: Lexer,
     env: Env,
+    exported: BTreeSet<String>,
     out: Vec<Command>,
     /// The working directory is not known: a `cd` to a computed directory came
     /// before.
     cwd_unknown: bool,
+}
+
+/// Whether a word is an option whose next argument names an output path.
+fn is_output_option(s: &str) -> bool {
+    s.starts_with('-') && (s.eq_ignore_ascii_case("-o") || s.to_ascii_lowercase().contains("out"))
 }
 
 const KEYWORDS_SKIP: &[&str] = &[
@@ -1060,6 +1076,8 @@ impl Parser {
         let mut after_op = false;
         loop {
             self.lx.redirect_target = pending_redir.is_some();
+            self.lx.output_option_value =
+                cur.argv.last().is_some_and(|w| is_output_option(&w.text));
             let tok = self.lx.next(&self.env);
             if in_test {
                 let was_op = std::mem::replace(&mut after_op, matches!(tok, Tok::Op(..)));
@@ -1287,6 +1305,18 @@ impl Parser {
         c.text = start.map(|s| self.lx.text(s, end)).unwrap_or_default();
         if c.argv.iter().any(|w| w.dynamic) {
             c.shell_env = Some(self.env.clone());
+            let exports: BTreeMap<_, _> = self
+                .exported
+                .iter()
+                .filter_map(|name| {
+                    self.env
+                        .get(name)
+                        .map(|value| (name.clone(), value.clone()))
+                })
+                .collect();
+            if !exports.is_empty() {
+                c.shell_exports = Some(exports);
+            }
         }
         let prog = c.program().unwrap_or("").to_string();
         match prog.as_str() {
@@ -1326,6 +1356,9 @@ impl Parser {
                         } else {
                             self.env.insert(k.to_string(), v.to_string());
                         }
+                        self.exported.insert(k.to_string());
+                    } else if w.is_static() && !w.text.starts_with('-') {
+                        self.exported.insert(w.text.clone());
                     }
                 }
             }
@@ -1821,6 +1854,18 @@ mod tests {
         assert_eq!(c.program(), Some("bash"));
         assert_eq!(c.argv[2].text, "node gen.js --pad=$A > dist/out.js");
         assert!(c.argv[2].dynamic);
+
+        // A separate output-option argument keeps its path after exhaustion.
+        let mut src = format!("A={}", "x".repeat(4096));
+        for _ in 0..17 {
+            src.push_str("; echo $A");
+        }
+        src.push_str("; O=\"dist/some dir/out.js\"; esbuild in.js --outfile $O");
+        let r = p(&src);
+        assert!(r.expansion_budget_exhausted);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.argv[3].text, "dist/some dir/out.js");
+        assert!(!c.argv[3].dynamic);
     }
 
     /// Array elements run in nested lexers, but they spend the same per-parse

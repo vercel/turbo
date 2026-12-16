@@ -969,6 +969,7 @@ impl<'a> Gen<'a> {
                 next: Default::default(),
                 text,
                 shell_env: None,
+                shell_exports: None,
             },
             package_root,
             mode,
