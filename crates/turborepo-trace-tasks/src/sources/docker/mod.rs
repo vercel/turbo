@@ -225,6 +225,21 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
                     }
                 }
             }
+            "ENV" => {
+                if let DArgs::Shell(s) = &ins.args {
+                    for (k, v) in dockerfile::env_pairs(s) {
+                        let e = substitute(&v, &vars, df.escape);
+                        let value = if e.known() {
+                            dockerfile::VarValue::Known(e.text)
+                        } else if e.nonempty {
+                            dockerfile::VarValue::UnknownNonEmpty
+                        } else {
+                            dockerfile::VarValue::Unknown
+                        };
+                        vars.insert(k, value);
+                    }
+                }
+            }
             "COPY" | "ADD" if ins.flag("from").is_none() => {
                 let mut w = source_words(ins);
                 w.pop();
@@ -248,6 +263,7 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
     (out, uncertain)
 }
 
+#[cfg(test)]
 fn local_sources(df: &dockerfile::Dockerfile) -> Vec<String> {
     local_sources_scanned(df).0
 }
@@ -1944,6 +1960,22 @@ mod tests {
             }),
             "{deps:?}"
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_env_expanded_copy_source_infers_the_package_root() {
+        let root =
+            std::env::temp_dir().join(format!("turbo-docker-env-context-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("apps/web/src")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src =
+            "FROM alpine\nENV SRC=src\nCOPY package.json /app/package.json\nCOPY $SRC /app/src\n";
+        let df = dockerfile::parse(src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
         std::fs::remove_dir_all(&root).ok();
     }
 
