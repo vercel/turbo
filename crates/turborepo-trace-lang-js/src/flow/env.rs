@@ -62,9 +62,12 @@ use super::{
     engine::{Args, Engine},
     value::{FnRef, V},
 };
-use crate::extract::{
-    evaluator::{self, Anchor, JsVal},
-    origin::{self, Tag},
+use crate::{
+    extract::{
+        evaluator::{self, Anchor, JsVal},
+        origin::{self, Tag},
+    },
+    lexer::{Dialect, Lexer, TokKind, Token},
 };
 
 /// Maximum imported calls recorded per file.
@@ -1164,176 +1167,64 @@ pub(super) fn collect<'a>(engine: &mut Engine<'a, '_>, nodes: &AstNodes<'a>) -> 
 }
 
 /// The last significant byte before a position, tracked in one forward pass
-/// over the source. Whitespace, comments and the inside of strings and template
-/// literals are skipped, so answering the queries of a file in increasing order
-/// costs the bytes between them, not the text before each one.
+/// over the source. Whitespace and comments are skipped, and literals are
+/// consumed as single tokens by the same lexer the extraction pass uses, so
+/// quotes inside regex literals cannot open an apparent string.
 struct Significant<'s> {
     src: &'s [u8],
-    /// The next byte to read.
-    pos: usize,
-    /// The contexts inside the current one; [`Ctx::Code`] when empty.
-    stack: Vec<Ctx>,
-    /// The last byte that is syntax: not whitespace, a comment or string text.
+    lexer: Lexer<'s>,
+    /// The token the lexer returned but has not been consumed yet.
+    current: Option<Token>,
+    /// The last byte that is syntax: not whitespace, a comment or literal text.
     last: Option<u8>,
-    /// Only spaces and tabs so far on the current line.
-    blank_line: bool,
-    /// No `*/` opens at or after this offset.
-    no_block_end: usize,
-}
-
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum Ctx {
-    /// The top level of the file.
-    Code,
-    /// A `{ ... }` block inside a template expression: its `}` closes it.
-    Brace,
-    /// A `${ ... }` template expression: its `}` returns to the template.
-    TemplateExpr,
-    /// The text of a template literal.
-    Template,
-    /// A string literal opened with this quote.
-    Str(u8),
-    /// A `//` comment, to the end of the line.
-    Line,
 }
 
 impl<'s> Significant<'s> {
-    fn new(src: &'s [u8]) -> Self {
+    fn new(src: &'s [u8], dialect: Dialect) -> Self {
         Self {
             src,
-            pos: 0,
-            stack: Vec::new(),
+            lexer: Lexer::new(src, dialect),
+            current: None,
             last: None,
-            blank_line: true,
-            no_block_end: src.len(),
         }
     }
 
     /// The last significant byte before `up_to`.
     fn before(&mut self, up_to: usize) -> Option<u8> {
-        self.advance(up_to.min(self.src.len()));
+        let up_to = up_to.min(self.src.len());
+        loop {
+            let token = match self.current {
+                Some(token) => token,
+                None => {
+                    let token = self.lexer.next_token();
+                    self.current = Some(token);
+                    token
+                }
+            };
+            if token.kind == TokKind::Eof || token.start as usize >= up_to {
+                break;
+            }
+            if token.end as usize > up_to {
+                // A query inside a token is inside a literal or comment: its
+                // contents are not syntax.
+                break;
+            }
+            self.current = None;
+            if token.kind == TokKind::TripleSlash {
+                continue;
+            }
+            self.last = token
+                .end
+                .checked_sub(1)
+                .and_then(|end| self.src.get(end as usize).copied());
+        }
         self.last
     }
 
-    fn advance(&mut self, up_to: usize) {
-        let src = self.src;
-        while self.pos < up_to {
-            let p = self.pos;
-            let b = src[p];
-            match self.stack.last().copied().unwrap_or(Ctx::Code) {
-                Ctx::Line => {
-                    self.pos += 1;
-                    if b == b'\n' {
-                        self.stack.pop();
-                        self.blank_line = true;
-                    }
-                }
-                Ctx::Str(q) => {
-                    if b == b'\\' {
-                        self.pos += 2;
-                    } else if b == q {
-                        self.pos += 1;
-                        self.stack.pop();
-                        self.last = Some(q);
-                    } else {
-                        if b == b'\n' {
-                            // A string ends at the end of its line: a quote in
-                            // a comment or a JSX text does not open one.
-                            self.stack.pop();
-                            self.blank_line = true;
-                        }
-                        self.pos += 1;
-                    }
-                }
-                Ctx::Template => {
-                    if b == b'\\' {
-                        self.pos += 2;
-                    } else if b == b'`' {
-                        self.pos += 1;
-                        self.stack.pop();
-                        self.last = Some(b'`');
-                    } else if b == b'$' && src.get(p + 1) == Some(&b'{') {
-                        self.pos += 2;
-                        self.stack.push(Ctx::TemplateExpr);
-                        self.last = Some(b'{');
-                        self.blank_line = false;
-                    } else {
-                        if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                            self.last = Some(b);
-                        } else if b == b'\n' {
-                            self.blank_line = true;
-                        }
-                        self.pos += 1;
-                    }
-                }
-                Ctx::Code | Ctx::Brace | Ctx::TemplateExpr => match b {
-                    b' ' | b'\t' | b'\r' => self.pos += 1,
-                    b'\n' => {
-                        self.pos += 1;
-                        self.blank_line = true;
-                    }
-                    b'/' if src.get(p + 1) == Some(&b'/') => {
-                        self.pos += 2;
-                        self.stack.push(Ctx::Line);
-                        self.blank_line = false;
-                    }
-                    b'/' if src.get(p + 1) == Some(&b'*') => {
-                        let close = (p + 2 < self.no_block_end)
-                            .then(|| memchr::memmem::find(&src[p + 2..self.no_block_end], b"*/"))
-                            .flatten();
-                        match close {
-                            Some(end) => {
-                                self.pos = p + 2 + end + 2;
-                                self.blank_line = false;
-                            }
-                            None => {
-                                // No `*/` follows, here or after any later `/*`.
-                                self.no_block_end = p + 2;
-                                self.pos += 1;
-                                self.last = Some(b);
-                                self.blank_line = false;
-                            }
-                        }
-                    }
-                    b'\'' | b'"' => {
-                        self.pos += 1;
-                        self.stack.push(Ctx::Str(b));
-                        self.blank_line = false;
-                    }
-                    b'`' => {
-                        self.pos += 1;
-                        self.stack.push(Ctx::Template);
-                        self.blank_line = false;
-                    }
-                    b'{' => {
-                        if !self.stack.is_empty() {
-                            self.stack.push(Ctx::Brace);
-                        }
-                        self.mark(b);
-                    }
-                    b'}' => {
-                        if matches!(self.stack.last(), Some(Ctx::Brace | Ctx::TemplateExpr)) {
-                            self.stack.pop();
-                        }
-                        self.mark(b);
-                    }
-                    b'*' if self.blank_line => {
-                        // A line that starts with `*` continues a comment.
-                        self.pos += 1;
-                        self.stack.push(Ctx::Line);
-                        self.blank_line = false;
-                    }
-                    _ => self.mark(b),
-                },
-            }
-        }
-    }
-
-    /// Records `b` at the current position as syntax and steps over it.
-    fn mark(&mut self, b: u8) {
-        self.pos += 1;
-        self.last = Some(b);
-        self.blank_line = false;
+    /// Whether the lexer could not classify the source exactly. The prefilter
+    /// then conservatively asks for the full pass.
+    fn uncertain(&mut self) -> bool {
+        self.lexer.jsx_failed() || self.lexer.take_error().is_some()
     }
 }
 
@@ -1351,7 +1242,7 @@ impl<'s> Significant<'s> {
 ///
 /// One forward pass: every byte is read a bounded number of times whatever its
 /// shape, including a single line with a candidate at every token.
-pub(crate) fn may_have_facts(src: &[u8]) -> bool {
+pub(crate) fn may_have_facts(src: &[u8], dialect: Dialect) -> bool {
     if src.len() > super::MAX_BYTES {
         // A file the flow pass refuses to parse has no facts to collect: say
         // maybe rather than scan it.
@@ -1395,7 +1286,7 @@ pub(crate) fn may_have_facts(src: &[u8]) -> bool {
             }
         }
     }
-    let mut sig = Significant::new(src);
+    let mut sig = Significant::new(src, dialect);
     let mut spread = None;
     let mut i = 0;
     while i < n {
@@ -1456,7 +1347,7 @@ pub(crate) fn may_have_facts(src: &[u8]) -> bool {
             _ => {}
         }
     }
-    false
+    sig.uncertain()
 }
 
 /// Turns the byte offsets in the `line` fields of `facts` into 1-based lines.

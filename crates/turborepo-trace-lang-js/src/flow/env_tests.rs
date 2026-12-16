@@ -312,7 +312,8 @@ fn files_without_references() {
           export const a = MAX_SIZE + 1;\nfoo(a == B_C, MAX_SIZE);\n\
           switch (a) { case FOO_BAR: break; }\nconst m = { method: 'POST', other: [AAA] };\n\
           // NOTE: see DATA_FILE: docs\nconst t = a ? AAA : BBB;\n\
-          const s = 'AAA: BBB // CCC';\n"
+          const s = 'AAA: BBB // CCC';\n",
+        Dialect::JS,
     ));
     for src in [
         "x = { DATA_FILE: 1 }",
@@ -332,9 +333,40 @@ fn files_without_references() {
         "const u = 'http://x'; set('DATA_FILE', v)",
         "const s = `${ { DATA_FILE: 1 } }`",
         "const re = a / b; set('DATA_FILE', v)",
+        "const re = /'/; const cfg = { DATA_FILE: '/srv/data.json' };",
     ] {
-        assert!(super::env::may_have_facts(src.as_bytes()), "{src}");
+        assert!(
+            super::env::may_have_facts(src.as_bytes(), Dialect::JS),
+            "{src}"
+        );
     }
+}
+
+/// A quote inside a regex literal is not a string delimiter: the prefilter has
+/// to find an object key, or a string argument, later on the same line.
+#[test]
+fn regex_literal_quotes_do_not_hide_environment_facts() {
+    let src = "const re = /'/; const cfg = { DATA_FILE: '/srv/data.json' };\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+    let fs = facts("regex.js", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("/srv/data.json")])]
+    );
+
+    let src = "const re = /\"/; vi.stubEnv('DATA_FILE', '/srv/data.json');\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+    let fs = facts("regex.js", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("/srv/data.json")])]
+    );
 }
 
 /// Facts are off without the scan option, and for declaration files.
@@ -485,10 +517,10 @@ fn single_line_of_candidates_is_prefiltered_once() {
         src.push_str("AAAA;");
     }
     let start = std::time::Instant::now();
-    assert!(!super::env::may_have_facts(src.as_bytes()));
+    assert!(!super::env::may_have_facts(src.as_bytes(), Dialect::JS));
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     src.push_str("x = { DATA_FILE: v };");
-    assert!(super::env::may_have_facts(src.as_bytes()));
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
 }
 
 /// A file past the flow pass's size bound is not scanned: the prefilter reports
@@ -496,7 +528,7 @@ fn single_line_of_candidates_is_prefiltered_once() {
 #[test]
 fn file_past_the_flow_size_bound_is_not_scanned() {
     let src = vec![b' '; super::MAX_BYTES + 1];
-    assert!(super::env::may_have_facts(&src));
+    assert!(super::env::may_have_facts(&src, Dialect::JS));
 }
 
 /// A file of candidates on one line still gives the assignment at its end.
