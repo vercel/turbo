@@ -776,8 +776,7 @@ fn walk(
                     alias,
                 } => {
                     if alias {
-                        truncated |=
-                            replay(&e.path, depth + 1, false, &mut entered.replay_links, f);
+                        truncated |= replay(&e.path, depth + 1, false, f);
                     }
                     truncated |= short;
                 }
@@ -803,17 +802,11 @@ struct Walked {
 struct Entered {
     plain: HashMap<PathBuf, Walked>,
     links: HashMap<PathBuf, Walked>,
-    /// Nested links still allowed to be followed while replaying skipped
-    /// aliases.
-    replay_links: usize,
 }
 
 impl Entered {
     fn new() -> Self {
-        Self {
-            replay_links: MAX_REPLAYED_LINKS,
-            ..Default::default()
-        }
+        Self::default()
     }
 
     fn mark_truncated(&mut self, key: &WalkKey) {
@@ -952,20 +945,15 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
 /// consumer that matches its path (a workspace glob, a project's `testDir`)
 /// still sees it. Replay also follows nested links to spell their descendants:
 /// a lexical exclusion can reject the route the walk kept while still matching
-/// the skipped alias path. A walk follows at most [`MAX_REPLAYED_LINKS`]
-/// nested links across all its replays, so alias graphs cannot multiply routes
-/// exponentially while shallow alias trees keep every spelling.
-const MAX_REPLAYED_LINKS: usize = MAX_DEPTH;
+/// the skipped alias path. Each replay follows at most
+/// [`MAX_REPLAYED_LINKS_PER_REPLAY`] nested links, so every skipped alias keeps
+/// its short alias tree while one replay cannot multiply routes exponentially.
+const MAX_REPLAYED_LINKS_PER_REPLAY: usize = 3;
 
-fn replay(
-    dir: &Path,
-    depth: usize,
-    dirs: bool,
-    links: &mut usize,
-    f: &mut dyn FnMut(&Path),
-) -> bool {
+fn replay(dir: &Path, depth: usize, dirs: bool, f: &mut dyn FnMut(&Path)) -> bool {
     let mut ancestors = HashSet::new();
-    replay_inner(dir, depth, dirs, links, &mut ancestors, f)
+    let mut links = MAX_REPLAYED_LINKS_PER_REPLAY;
+    replay_inner(dir, depth, dirs, &mut links, &mut ancestors, f)
 }
 
 fn replay_inner(
@@ -1075,7 +1063,7 @@ fn walk_dirs_inner(
                     // (`packages/ui` -> `packages/_shared/ui`).
                     if alias {
                         f(&e.path);
-                        truncated |= replay(&e.path, depth + 1, true, &mut entered.replay_links, f);
+                        truncated |= replay(&e.path, depth + 1, true, f);
                     }
                     truncated |= short;
                 }
@@ -1749,7 +1737,8 @@ mod tests {
             })
         });
         assert!(css.contains(&level(DEPTH).join("a.css")), "{css:?}");
-        assert!(css.len() <= MAX_DEPTH + 1, "{}", css.len());
+        let max_css = (MAX_DEPTH + 1) * (1 + MAX_REPLAYED_LINKS_PER_REPLAY);
+        assert!(css.len() <= max_css, "{}", css.len());
         // Every real directory is a directory of the walk, and none is walked
         // more than once per depth of the walk.
         let mut dirs = Vec::new();

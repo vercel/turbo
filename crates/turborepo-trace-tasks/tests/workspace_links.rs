@@ -239,3 +239,28 @@ fn discover_keeps_a_package_behind_a_second_nested_sibling_link() {
     let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
     assert!(ws.package("deep-sibling").is_some(), "{found:?}");
 }
+
+#[test]
+fn discover_keeps_a_package_behind_many_excluded_aliases() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let mut patterns = vec!["packages/**".to_string()];
+    patterns.extend((0..68).map(|i| format!("!packages/a{i}/**")));
+    write(
+        &root,
+        "package.json",
+        &serde_json::to_string(&serde_json::json!({ "workspaces": patterns })).unwrap(),
+    );
+    package(&root, "actual/pkg", "many-alias");
+    std::fs::create_dir_all(root.join("shared")).unwrap();
+    turborepo_trace_core::os::symlink("../actual", root.join("shared/nested")).unwrap();
+    std::fs::create_dir_all(root.join("packages")).unwrap();
+    for i in 0..70 {
+        turborepo_trace_core::os::symlink("../shared", root.join(format!("packages/a{i}")))
+            .unwrap();
+    }
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(ws.package("many-alias").is_some(), "{found:?}");
+}
