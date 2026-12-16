@@ -467,8 +467,9 @@ fn compare_kinds(fixture: &str, places: &[&Place], seen: &[&Seen]) -> Vec<(Strin
             // line in which the runner's own location is expanded
             // (`{{justfile_directory()}}`, `${{ github.workspace }}`). `graph
             // pack` lists such shards and `unpack` at another root traces them
-            // again (`crates/turborepo-trace-store/tests/artifact.rs`). They are compared
-            // by key and through the export; every other shard byte for byte.
+            // again (`crates/turborepo-trace-store/tests/store/artifact.rs`). They are
+            // compared by key and through the export; every other shard byte
+            // for byte.
             let names = |bytes: &[u8], p: &Place| {
                 let root = p.dir.as_os_str().as_encoded_bytes();
                 bytes.windows(root.len()).any(|w| w == root)

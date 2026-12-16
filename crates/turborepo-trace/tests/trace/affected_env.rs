@@ -296,7 +296,7 @@ fn assignment_from_a_constructor_parameter_needs_a_cross_file_evaluator() {
     // argument is bound by callers in other files), so the reader keeps its
     // record: `--strict` counts it. A cross-file evaluator behind
     // `Graph::env_patch_with` closes it
-    // (`crates/turborepo-trace-store/tests/env_registry.rs`).
+    // (`crates/turborepo-trace-store/tests/store/env_registry.rs`).
     assert!(strict(r, &["unrelated.txt"]).contains(&client));
     // The assigning file is an input of the reader either way.
     assert!(affected(r, &["server/prices.ts"]).contains(&client));

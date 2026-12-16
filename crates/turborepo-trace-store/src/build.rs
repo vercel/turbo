@@ -44,7 +44,7 @@
 //!
 //! A reused shard is byte-identical to what a fresh trace of the same tree
 //! would produce, as long as the observations are complete; the property test
-//! in `tests/compose.rs` checks this across random edits.
+//! in `tests/store/compose.rs` checks this across random edits.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
