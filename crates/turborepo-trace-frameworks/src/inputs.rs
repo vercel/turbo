@@ -773,7 +773,7 @@ impl TestDiscovery {
                 }
             };
             if !crate::fsx::walk_files(r, &mut visit) {
-                crate::fsx::walk_real_files(r, &mut visit);
+                crate::fsx::walk_files_dedup(r, &mut |d| m.excludes_below(d), &mut visit);
             }
         }
         out.sort();
@@ -802,6 +802,19 @@ impl DiscoveryMatcher<'_> {
     /// `path` (absolute) as text and the path from the glob base on, when the
     /// file can be a test of this project at all: it is below a root, not
     /// in an installed package, and has one of the extensions.
+    /// Whether a file below `dir` is excluded by a pattern that rejects all
+    /// of its descendants, so a fallback walk can prune it.
+    fn excludes_below(&self, dir: &Path) -> bool {
+        let probe = dir.join("x");
+        let Some((abs, rel)) = self.candidate(&probe) else {
+            return false;
+        };
+        self.exclude.iter().any(|p| match (p.is_glob(), &rel) {
+            (true, Some(r)) => p.matches(r),
+            _ => p.matches(&abs),
+        })
+    }
+
     fn candidate(&self, path: &Path) -> Option<(String, Option<String>)> {
         if !self.d.roots.iter().any(|r| path.starts_with(r)) {
             return None;
@@ -923,7 +936,7 @@ mod tests {
             turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
                 .unwrap();
         }
-        for sibling in ["first", "second", "third"] {
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
             turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
         }
         for i in 0..5 {
@@ -939,8 +952,12 @@ mod tests {
             include: vec![TestPattern::Glob("**/*.test.ts".into())],
             exclude: vec![
                 TestPattern::Glob("**/a/**".into()),
-                TestPattern::Glob("**/b/first/**".into()),
-                TestPattern::Glob("**/b/second/**".into()),
+                TestPattern::Glob("**/b/a0/**".into()),
+                TestPattern::Glob("**/b/a1/**".into()),
+                TestPattern::Glob("**/b/a2/**".into()),
+                TestPattern::Glob("**/b/a3/**".into()),
+                TestPattern::Glob("**/b/a4/**".into()),
+                TestPattern::Glob("**/b/a5/**".into()),
             ],
             ..TestDiscovery::default()
         };
