@@ -776,7 +776,8 @@ fn walk(
                     alias,
                 } => {
                     if alias {
-                        truncated |= replay(&e.path, depth + 1, false, &mut entered.replayed, f);
+                        truncated |=
+                            replay(&e.path, depth + 1, false, &mut entered.replay_links, f);
                     }
                     truncated |= short;
                 }
@@ -802,14 +803,17 @@ struct Walked {
 struct Entered {
     plain: HashMap<PathBuf, Walked>,
     links: HashMap<PathBuf, Walked>,
-    /// Nested link targets followed while replaying skipped aliases, keyed by
-    /// target and depth, with the number of replayed routes taken to them.
-    replayed: HashMap<(PathBuf, usize), u8>,
+    /// Nested links still allowed to be followed while replaying skipped
+    /// aliases.
+    replay_links: usize,
 }
 
 impl Entered {
     fn new() -> Self {
-        Self::default()
+        Self {
+            replay_links: MAX_REPLAYED_LINKS,
+            ..Default::default()
+        }
     }
 
     fn mark_truncated(&mut self, key: &WalkKey) {
@@ -948,30 +952,27 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
 /// consumer that matches its path (a workspace glob, a project's `testDir`)
 /// still sees it. Replay also follows nested links to spell their descendants:
 /// a lexical exclusion can reject the route the walk kept while still matching
-/// the skipped alias path. Each skipped alias independently follows its first
-/// nested link, so every alias spelling a consumer could match keeps its
-/// descendants. Links deeper than that are replayed at most
-/// [`MAX_REPLAYED_ROUTES_PER_TARGET`] times per target and depth across the
-/// walk, so alias graphs cannot multiply routes exponentially.
-const MAX_REPLAYED_ROUTES_PER_TARGET: u8 = 3;
+/// the skipped alias path. A walk follows at most [`MAX_REPLAYED_LINKS`]
+/// nested links across all its replays, so alias graphs cannot multiply routes
+/// exponentially while shallow alias trees keep every spelling.
+const MAX_REPLAYED_LINKS: usize = MAX_DEPTH;
 
 fn replay(
     dir: &Path,
     depth: usize,
     dirs: bool,
-    links: &mut HashMap<(PathBuf, usize), u8>,
+    links: &mut usize,
     f: &mut dyn FnMut(&Path),
 ) -> bool {
     let mut ancestors = HashSet::new();
-    replay_inner(dir, depth, dirs, 0, links, &mut ancestors, f)
+    replay_inner(dir, depth, dirs, links, &mut ancestors, f)
 }
 
 fn replay_inner(
     dir: &Path,
     depth: usize,
     dirs: bool,
-    nested_links: usize,
-    links: &mut HashMap<(PathBuf, usize), u8>,
+    links: &mut usize,
     ancestors: &mut HashSet<PathBuf>,
     f: &mut dyn FnMut(&Path),
 ) -> bool {
@@ -995,6 +996,9 @@ fn replay_inner(
                 f(&e.path);
             }
             if e.link {
+                if *links == 0 {
+                    continue;
+                }
                 let real = match active_for(&e.path) {
                     Ok(Some(fs)) => {
                         turborepo_trace_core::record::pause(|| fs.canonicalize(&e.path).path)
@@ -1002,28 +1006,14 @@ fn replay_inner(
                     _ => std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone()),
                 };
                 let mut branch = ancestors.clone();
-                if !branch.insert(real.clone()) {
+                if !branch.insert(real) {
                     continue;
                 }
-                if nested_links >= 1 {
-                    let count = links.entry((real, depth + 1)).or_insert(0);
-                    if *count >= MAX_REPLAYED_ROUTES_PER_TARGET {
-                        continue;
-                    }
-                    *count += 1;
-                }
-                truncated |= replay_inner(
-                    &e.path,
-                    depth + 1,
-                    dirs,
-                    nested_links + 1,
-                    links,
-                    &mut branch,
-                    f,
-                );
+                *links -= 1;
+                truncated |= replay_inner(&e.path, depth + 1, dirs, links, &mut branch, f);
                 continue;
             }
-            truncated |= replay_inner(&e.path, depth + 1, dirs, nested_links, links, ancestors, f);
+            truncated |= replay_inner(&e.path, depth + 1, dirs, links, ancestors, f);
         } else if !dirs {
             f(&e.path);
         }
@@ -1085,7 +1075,7 @@ fn walk_dirs_inner(
                     // (`packages/ui` -> `packages/_shared/ui`).
                     if alias {
                         f(&e.path);
-                        truncated |= replay(&e.path, depth + 1, true, &mut entered.replayed, f);
+                        truncated |= replay(&e.path, depth + 1, true, &mut entered.replay_links, f);
                     }
                     truncated |= short;
                 }
@@ -1729,10 +1719,9 @@ mod tests {
 
     /// Two aliases per level make a compact acyclic graph whose route count
     /// doubles per level. A real directory is walked once per depth it appears
-    /// at, and the depths a target is walked at only go down, so the tree's
-    /// own path reaches the CSS file once per depth rather than once per route
-    /// to it. Skipped aliases replay at most [`MAX_REPLAYED_ROUTES_PER_TARGET`]
-    /// additional nested-link routes per target and depth.
+    /// at, and the depths a target is walked at only go down, so the CSS file
+    /// at the end is reached once per depth rather than once per route to it,
+    /// and the tree's own path to it is one of them.
     #[test]
     fn a_walk_costs_one_route_per_real_directory_per_depth() {
         const DEPTH: usize = 12;
@@ -1760,8 +1749,7 @@ mod tests {
             })
         });
         assert!(css.contains(&level(DEPTH).join("a.css")), "{css:?}");
-        let max_css = (MAX_DEPTH + 1) * (1 + usize::from(MAX_REPLAYED_ROUTES_PER_TARGET));
-        assert!(css.len() <= max_css, "{}", css.len());
+        assert!(css.len() <= MAX_DEPTH + 1, "{}", css.len());
         // Every real directory is a directory of the walk, and none is walked
         // more than once per depth of the walk.
         let mut dirs = Vec::new();
