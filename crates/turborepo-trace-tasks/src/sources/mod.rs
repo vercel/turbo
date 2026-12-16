@@ -383,25 +383,47 @@ impl Workspace {
             });
         }
         if truncated {
-            // A bounded walk could not finish replaying alias paths. Keep the real
-            // package directories that the workspace patterns still select: a
-            // missing package would lose its tasks, while an excluded fixture
-            // must not shadow a real workspace package of the same name.
-            fsx::walk_real_dirs(root, &mut |d| {
-                let Ok(rel) = d.strip_prefix(root) else {
-                    return;
+            // A bounded walk could not finish replaying alias paths. Walk again
+            // with one canonical directory visit per link, pruning universally
+            // excluded prefixes, so the workspace patterns still select
+            // alias-only packages without admitting excluded fixtures.
+            for pat in &include {
+                let (prefix, _) = crate::glob::split_static_prefix(pat);
+                let base = if prefix.is_empty() {
+                    root.to_path_buf()
+                } else {
+                    root.join(prefix)
                 };
-                let rel = rel.to_string_lossy().replace('\\', "/");
-                if rel.is_empty()
-                    || !include.iter().any(|p| crate::glob::matches(p, &rel))
-                    || exclude.iter().any(|e| crate::glob::matches(e, &rel))
-                {
-                    return;
-                }
-                if fsx::is_file(&d.join("package.json")) {
-                    rels.push(rel);
-                }
-            });
+                let mut visit = |d: &Path| {
+                    let Ok(rel) = d.strip_prefix(root) else {
+                        return;
+                    };
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    if rel.is_empty()
+                        || !crate::glob::matches(pat, &rel)
+                        || exclude.iter().any(|e| crate::glob::matches(e, &rel))
+                    {
+                        return;
+                    }
+                    if fsx::is_file(&d.join("package.json")) {
+                        rels.push(rel);
+                    }
+                };
+                let mut prune = |d: &Path| {
+                    let Ok(rel) = d.strip_prefix(root) else {
+                        return false;
+                    };
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    if rel.is_empty() {
+                        return false;
+                    }
+                    let probe = format!("{rel}/x");
+                    exclude.iter().any(|e| {
+                        (e == "**" || e.ends_with("/**")) && crate::glob::matches(e, &probe)
+                    })
+                };
+                fsx::walk_dirs_dedup(&base, &mut prune, &mut visit);
+            }
         }
         Workspace::from_roots(root, rels)
     }

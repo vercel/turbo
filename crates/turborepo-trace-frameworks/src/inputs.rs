@@ -802,17 +802,30 @@ impl DiscoveryMatcher<'_> {
     /// `path` (absolute) as text and the path from the glob base on, when the
     /// file can be a test of this project at all: it is below a root, not
     /// in an installed package, and has one of the extensions.
-    /// Whether a file below `dir` is excluded by a pattern that rejects all
-    /// of its descendants, so a fallback walk can prune it.
+    /// Whether a file below `dir` is excluded by a universal suffix pattern
+    /// (`.../**`) that rejects all of its descendants, so a fallback walk can
+    /// safely prune it.
     fn excludes_below(&self, dir: &Path) -> bool {
-        let probe = dir.join("x");
+        let probe = dir.join(match self.d.extensions.first() {
+            Some(ext) => format!("x.{ext}"),
+            None => "x".to_string(),
+        });
         let Some((abs, rel)) = self.candidate(&probe) else {
             return false;
         };
-        self.exclude.iter().any(|p| match (p.is_glob(), &rel) {
-            (true, Some(r)) => p.matches(r),
-            _ => p.matches(&abs),
-        })
+        self.d
+            .exclude
+            .iter()
+            .zip(&self.exclude)
+            .any(|(raw, p)| match raw {
+                TestPattern::Glob(s) if s == "**" || s.ends_with("/**") => {
+                    match (p.is_glob(), &rel) {
+                        (true, Some(r)) => p.matches(r),
+                        _ => p.matches(&abs),
+                    }
+                }
+                _ => false,
+            })
     }
 
     fn candidate(&self, path: &Path) -> Option<(String, Option<String>)> {
@@ -949,8 +962,10 @@ mod tests {
         let d = TestDiscovery {
             roots: vec![root.join("src")],
             glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
             include: vec![TestPattern::Glob("**/*.test.ts".into())],
             exclude: vec![
+                TestPattern::Glob("**/third/*".into()),
                 TestPattern::Glob("**/a/**".into()),
                 TestPattern::Glob("**/b/a0/**".into()),
                 TestPattern::Glob("**/b/a1/**".into()),

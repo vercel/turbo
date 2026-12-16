@@ -1175,6 +1175,43 @@ pub fn walk_files_dedup(
     go(root, 0, &mut seen, prune, f);
 }
 
+/// Calls `f` for every directory under `root` (including `root`), following
+/// directory links once per canonical directory, skipping [`skip_dir`]s and
+/// directories `prune` rejects. Bounded by the real tree; used as a
+/// conservative fallback when a bounded walk exhausts its replay budget.
+pub fn walk_dirs_dedup(
+    root: &Path,
+    prune: &mut dyn FnMut(&Path) -> bool,
+    f: &mut dyn FnMut(&Path),
+) {
+    fn go(
+        dir: &Path,
+        depth: usize,
+        seen: &mut std::collections::HashSet<PathBuf>,
+        prune: &mut dyn FnMut(&Path) -> bool,
+        f: &mut dyn FnMut(&Path),
+    ) {
+        if depth > MAX_DEPTH || !seen.insert(real_dir(dir)) {
+            return;
+        }
+        f(dir);
+        let Some(entries) = entries(dir) else {
+            return;
+        };
+        for e in entries {
+            if e.dir && !skip_dir(&name_of(&e.path)) && !prune(&e.path) {
+                go(&e.path, depth + 1, seen, prune, f);
+            }
+        }
+    }
+    if !is_dir(root) {
+        return;
+    }
+    listed(root, "**");
+    let mut seen = std::collections::HashSet::new();
+    go(root, 0, &mut seen, prune, f);
+}
+
 /// Calls `f` for every real file under `root` without following symbolic links
 /// to directories, skipping [`skip_dir`]s. Bounded by the real tree; a
 /// conservative fallback when a bounded walk is incomplete.

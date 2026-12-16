@@ -496,3 +496,43 @@ fn discover_fallback_does_not_admit_an_excluded_package_shadowing_a_workspace() 
         "{found:?}"
     );
 }
+
+#[test]
+fn discover_recovers_an_alias_only_package_after_seven_excluded_routes() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    let mut patterns = vec!["packages/**".to_string(), "!packages/a/**".to_string()];
+    patterns.extend((0..6).map(|i| format!("!packages/b/a{i}/**")));
+    write(
+        &root,
+        "package.json",
+        &serde_json::to_string(&serde_json::json!({ "workspaces": patterns })).unwrap(),
+    );
+    for d in ["shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    write(
+        &root,
+        "d5/package.json",
+        r#"{"name":"seven-alias","version":"1.0.0"}"#,
+    );
+    for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+        turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+    }
+    for i in 0..5 {
+        turborepo_trace_core::os::symlink(
+            format!("../d{}", i + 1),
+            root.join(format!("d{i}/next")),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(root.join("packages")).unwrap();
+    for alias in ["a", "b"] {
+        turborepo_trace_core::os::symlink("../shared", root.join(format!("packages/{alias}")))
+            .unwrap();
+    }
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(ws.package("seven-alias").is_some(), "{found:?}");
+}
