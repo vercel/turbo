@@ -934,6 +934,11 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
     Enter::Walk(WalkKey::Link(real.path))
 }
 
+struct ReplayBudget {
+    counted: HashSet<PathBuf>,
+    budget: usize,
+}
+
 /// Reports the entries a route the walk skipped ([`Enter::Skip`]) leads to,
 /// spelled the way that route spells them: the files of the directory it names
 /// and of the directories below them, and, with `dirs` (a walk of directories),
@@ -945,22 +950,25 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
 /// consumer that matches its path (a workspace glob, a project's `testDir`)
 /// still sees it. Replay also follows nested links to spell their descendants:
 /// a lexical exclusion can reject the route the walk kept while still matching
-/// the skipped alias path. Each replay follows at most
-/// [`MAX_REPLAYED_LINKS_PER_REPLAY`] nested link levels, so every sibling alias
-/// at a level keeps its descendants while routes cannot multiply without bound.
-const MAX_REPLAYED_LINKS_PER_REPLAY: usize = 8;
-
+/// the skipped alias path. Each distinct real directory contributes its entries
+/// to the replay's budget and every followed link spends one, so sibling fanout
+/// costs no more than the input it spells while repeated routes cannot build up
+/// an exponential traversal.
 fn replay(dir: &Path, depth: usize, dirs: bool, f: &mut dyn FnMut(&Path)) -> bool {
     let mut ancestors = HashSet::new();
-    let mut links = MAX_REPLAYED_LINKS_PER_REPLAY;
-    replay_inner(dir, depth, dirs, &mut links, &mut ancestors, f)
+    let mut budget = ReplayBudget {
+        counted: HashSet::new(),
+        budget: 0,
+    };
+    replay_inner(dir, depth, dirs, dir, &mut budget, &mut ancestors, f)
 }
 
 fn replay_inner(
     dir: &Path,
     depth: usize,
     dirs: bool,
-    links: &mut usize,
+    key: &Path,
+    budget: &mut ReplayBudget,
     ancestors: &mut HashSet<PathBuf>,
     f: &mut dyn FnMut(&Path),
 ) -> bool {
@@ -971,6 +979,9 @@ fn replay_inner(
     let Some(entries) = entries(dir) else {
         return false;
     };
+    if budget.counted.insert(key.to_path_buf()) {
+        budget.budget += entries.len();
+    }
     let mut truncated = false;
     for e in entries {
         if e.link {
@@ -984,7 +995,7 @@ fn replay_inner(
                 f(&e.path);
             }
             if e.link {
-                if *links == 0 {
+                if budget.budget == 0 {
                     continue;
                 }
                 let real = match active_for(&e.path) {
@@ -994,14 +1005,14 @@ fn replay_inner(
                     _ => std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone()),
                 };
                 let mut branch = ancestors.clone();
-                if !branch.insert(real) {
+                if !branch.insert(real.clone()) {
                     continue;
                 }
-                *links -= 1;
-                truncated |= replay_inner(&e.path, depth + 1, dirs, links, &mut branch, f);
+                budget.budget -= 1;
+                truncated |= replay_inner(&e.path, depth + 1, dirs, &real, budget, &mut branch, f);
                 continue;
             }
-            truncated |= replay_inner(&e.path, depth + 1, dirs, links, ancestors, f);
+            truncated |= replay_inner(&e.path, depth + 1, dirs, key, budget, ancestors, f);
         } else if !dirs {
             f(&e.path);
         }
@@ -1737,8 +1748,7 @@ mod tests {
             })
         });
         assert!(css.contains(&level(DEPTH).join("a.css")), "{css:?}");
-        eprintln!("CSS_LEN={}", css.len());
-        let max_css = (MAX_DEPTH + 1) * (1 + MAX_REPLAYED_LINKS_PER_REPLAY);
+        let max_css = (MAX_DEPTH + 1) * (DEPTH + 1);
         assert!(css.len() <= max_css, "{}", css.len());
         // Every real directory is a directory of the walk, and none is walked
         // more than once per depth of the walk.
@@ -1750,11 +1760,7 @@ mod tests {
             assert!(dirs.contains(&level(i)), "{dirs:?}");
         }
         assert!(
-            {
-                eprintln!("DIRS_LEN={}", dirs.len());
-                dirs.len()
-                    <= (MAX_DEPTH + 1) * (DEPTH + 1) * (1 + MAX_REPLAYED_LINKS_PER_REPLAY) + 1
-            },
+            dirs.len() <= 2 * (MAX_DEPTH + 1) * (DEPTH + 1) + 1,
             "{}",
             dirs.len()
         );
