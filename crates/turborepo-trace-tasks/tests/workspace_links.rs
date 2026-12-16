@@ -264,3 +264,30 @@ fn discover_keeps_a_package_behind_many_excluded_aliases() {
     let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
     assert!(ws.package("many-alias").is_some(), "{found:?}");
 }
+
+#[test]
+fn discover_keeps_a_package_after_empty_sibling_aliases() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    write(
+        &root,
+        "package.json",
+        r#"{"workspaces":["packages/**","!packages/a/**"]}"#,
+    );
+    package(&root, "actual/pkg", "after-siblings");
+    std::fs::create_dir_all(root.join("empty")).unwrap();
+    std::fs::create_dir_all(root.join("shared")).unwrap();
+    for alias in ["a", "b", "c"] {
+        turborepo_trace_core::os::symlink("../empty", root.join("shared").join(alias)).unwrap();
+    }
+    turborepo_trace_core::os::symlink("../actual", root.join("shared/z")).unwrap();
+    std::fs::create_dir_all(root.join("packages")).unwrap();
+    for alias in ["a", "b"] {
+        turborepo_trace_core::os::symlink("../shared", root.join(format!("packages/{alias}")))
+            .unwrap();
+    }
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(ws.package("after-siblings").is_some(), "{found:?}");
+}
