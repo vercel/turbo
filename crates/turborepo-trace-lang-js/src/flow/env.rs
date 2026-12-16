@@ -44,7 +44,7 @@
 //! result is such a template, the function is recorded as a helper; otherwise
 //! calls to it stay unknown.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use oxc_ast::{AstKind, ast::*};
 use oxc_semantic::AstNodes;
@@ -76,6 +76,10 @@ const MAX_ALTS: usize = 64;
 /// Maximum assignment facts per file. A file with more gets one unknown
 /// assignment per further name, so nothing is silently dropped.
 const MAX_SETS: usize = 4096;
+/// Maximum assignment expression evaluations per file in [`collect`].
+const MAX_ASSIGN_EVALS: usize = 8192;
+/// Maximum evaluator steps spent collecting assignments in one file.
+const MAX_ASSIGN_STEPS: u64 = 400_000;
 /// Arguments a helper with a rest parameter is summarized for.
 const REST_ARGS: usize = 4;
 /// Maximum top-level functions of a file whose bodies helper discovery scans.
@@ -316,10 +320,11 @@ impl EnvState {
         for a in alts {
             if !out.contains(&a) {
                 out.push(a);
+                if out.len() > MAX_ALTS {
+                    out = vec![EnvAlt::Unknown("too many alternatives".into())];
+                    break;
+                }
             }
-        }
-        if out.len() > MAX_ALTS {
-            out = vec![EnvAlt::Unknown("too many alternatives".into())];
         }
         let mut map: Vec<(u32, u32)> = Vec::new();
         let mut calls: Vec<EnvCall> = Vec::new();
@@ -801,7 +806,7 @@ fn called(b: &str, mut f: impl FnMut(&str)) {
 }
 
 fn is_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '$'
+    oxc_syntax::identifier::is_identifier_part(c)
 }
 
 fn is_ident_byte(b: u8) -> bool {
@@ -824,15 +829,99 @@ fn name_literal<'a>(e: &'a Expression<'a>) -> Option<&'a str> {
     }
 }
 
+/// A candidate variable name seen as a string-literal argument of one call.
+struct CallName<'a> {
+    name: &'a str,
+    first: usize,
+    repeated: bool,
+}
+
+/// Deduplicated alternatives across one call's arguments, capped once every
+/// candidate name in the call must overflow `MAX_ALTS`.
+#[derive(Default)]
+struct CallAlts {
+    /// Each unique alternative and either the single argument index that
+    /// produced it (`Some(j)`) or `None` when two or more arguments did.
+    items: Vec<(EnvAlt, Option<usize>)>,
+    index: HashMap<EnvAlt, usize>,
+    /// True once more than `MAX_ALTS + 1` distinct alternatives exist across
+    /// the call's arguments; because every candidate name is a single string
+    /// literal, excluding its own slot still leaves more than `MAX_ALTS`.
+    overflow: bool,
+}
+
+impl CallAlts {
+    fn insert(&mut self, owner: Option<usize>, alt: EnvAlt) -> bool {
+        if let Some(&pos) = self.index.get(&alt) {
+            if owner.is_none() || self.items[pos].1 != owner {
+                self.items[pos].1 = None;
+            }
+            return true;
+        }
+        if self.items.len() > MAX_ALTS {
+            self.overflow = true;
+            return false;
+        }
+        let pos = self.items.len();
+        self.index.insert(alt.clone(), pos);
+        self.items.push((alt, owner));
+        true
+    }
+
+    fn alts_excluding(&self, only_at: Option<usize>) -> Vec<EnvAlt> {
+        self.items
+            .iter()
+            .filter(|(_, owner)| only_at.is_none() || *owner != only_at)
+            .map(|(alt, _)| alt.clone())
+            .collect()
+    }
+}
+
 /// Collects assignment facts.
 struct Sets {
     facts: Vec<EnvFact>,
     /// `(name, value)` already recorded.
-    seen: std::collections::HashSet<(String, EnvValue)>,
+    seen: HashSet<(String, EnvValue)>,
     count: usize,
+    evals: usize,
+    start_steps: u64,
 }
 
 impl Sets {
+    fn exhausted(&self, engine: &Engine<'_, '_>) -> bool {
+        self.count >= MAX_SETS
+            || self.evals >= MAX_ASSIGN_EVALS
+            || engine.total_steps().saturating_sub(self.start_steps) >= MAX_ASSIGN_STEPS
+    }
+
+    fn eval_assigned<'a>(
+        &mut self,
+        engine: &mut Engine<'a, '_>,
+        e: &'a Expression<'a>,
+        deep: bool,
+        out: &mut Vec<EnvAlt>,
+    ) {
+        self.evals += 1;
+        engine.assigned(e, deep, out);
+    }
+
+    fn push_exhausted(&mut self, name: &str, at: u32, expr: Option<Span>) {
+        let value = EnvValue {
+            alts: vec![EnvAlt::Unknown("too many assignments in one file".into())],
+            calls: Vec::new(),
+        };
+        if !self.seen.insert((name.to_owned(), value.clone())) {
+            return;
+        }
+        self.count += 1;
+        self.facts.push(EnvFact::Set {
+            name: name.to_owned(),
+            line: at,
+            value,
+            at: expr.map(|s| [s.start, s.end]),
+        });
+    }
+
     /// Records `name = alts` found at offset `at`; `expr` is the assigned
     /// expression when there is exactly one.
     fn push(
@@ -869,6 +958,112 @@ impl Sets {
     }
 }
 
+/// Evaluates each argument of `c` at most once and records an assignment fact
+/// for each distinct candidate variable name in `c.arguments`.
+fn collect_call<'a>(engine: &mut Engine<'a, '_>, sets: &mut Sets, c: &'a CallExpression<'a>) {
+    if c.arguments.len() < 2 || not_an_assignment(&c.callee) {
+        return;
+    }
+    let mut names: Vec<CallName<'a>> = Vec::new();
+    let mut name_pos: HashMap<&'a str, usize> = HashMap::new();
+    for (i, a) in c.arguments.iter().enumerate() {
+        let Some(name) = a.as_expression().and_then(name_literal) else {
+            continue;
+        };
+        match name_pos.entry(name) {
+            Entry::Vacant(e) => {
+                e.insert(names.len());
+                names.push(CallName {
+                    name,
+                    first: i,
+                    repeated: false,
+                });
+            }
+            Entry::Occupied(e) => {
+                names[*e.get()].repeated = true;
+            }
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    if sets.exhausted(engine) {
+        for entry in names {
+            sets.push_exhausted(entry.name, c.span.start, None);
+        }
+        return;
+    }
+    let mut pool = CallAlts::default();
+    let mut arg_alts = Vec::new();
+    let mut budget_hit = false;
+    for (j, arg) in c.arguments.iter().enumerate() {
+        if let Some(name) = arg.as_expression().and_then(name_literal) {
+            let entry = &names[name_pos[name]];
+            if j != entry.first {
+                continue;
+            }
+            let owner = (!entry.repeated).then_some(j);
+            if !pool.insert(owner, EnvAlt::Term(EnvTerm::str(name))) {
+                break;
+            }
+            continue;
+        }
+        if sets.exhausted(engine) {
+            budget_hit = true;
+            break;
+        }
+        arg_alts.clear();
+        match arg.as_expression() {
+            Some(e) => sets.eval_assigned(engine, e, true, &mut arg_alts),
+            None => {
+                sets.evals += 1;
+                arg_alts.push(EnvAlt::Unknown(engine.text(arg.span())));
+            }
+        }
+        let mut overflow = false;
+        for alt in arg_alts.drain(..) {
+            if !pool.insert(Some(j), alt) {
+                overflow = true;
+                break;
+            }
+        }
+        if overflow {
+            break;
+        }
+    }
+    if budget_hit {
+        for entry in names {
+            sets.push_exhausted(entry.name, c.span.start, None);
+        }
+        return;
+    }
+    if pool.overflow {
+        for entry in names {
+            if sets.count >= MAX_SETS {
+                sets.push_exhausted(entry.name, c.span.start, None);
+            } else {
+                sets.push(
+                    &engine.env,
+                    entry.name,
+                    c.span.start,
+                    vec![EnvAlt::Unknown("too many alternatives".into())],
+                    None,
+                );
+            }
+        }
+        return;
+    }
+    for entry in names {
+        if sets.count >= MAX_SETS {
+            sets.push_exhausted(entry.name, c.span.start, None);
+            continue;
+        }
+        let only_at = (!entry.repeated).then_some(entry.first);
+        let alts = pool.alts_excluding(only_at);
+        sets.push(&engine.env, entry.name, c.span.start, alts, None);
+    }
+}
+
 /// The assignment and helper facts of a file. `line` fields hold byte offsets.
 pub(super) fn collect<'a>(engine: &mut Engine<'a, '_>, nodes: &AstNodes<'a>) -> Vec<EnvFact> {
     let text = engine.src;
@@ -876,6 +1071,8 @@ pub(super) fn collect<'a>(engine: &mut Engine<'a, '_>, nodes: &AstNodes<'a>) -> 
         facts: Vec::new(),
         seen: Default::default(),
         count: 0,
+        evals: 0,
+        start_steps: engine.total_steps(),
     };
     let mut program: Option<&'a Program<'a>> = None;
     for node in nodes.iter() {
@@ -899,12 +1096,18 @@ pub(super) fn collect<'a>(engine: &mut Engine<'a, '_>, nodes: &AstNodes<'a>) -> 
                 if !(is_env_name(name) || is_process_env(obj)) {
                     continue;
                 }
+                if sets.exhausted(engine) {
+                    sets.push_exhausted(name, a.span.start, Some(a.right.span()));
+                    continue;
+                }
                 let mut alts = Vec::new();
                 match a.operator {
                     AssignmentOperator::Assign
                     | AssignmentOperator::LogicalOr
                     | AssignmentOperator::LogicalNullish
-                    | AssignmentOperator::LogicalAnd => engine.assigned(&a.right, false, &mut alts),
+                    | AssignmentOperator::LogicalAnd => {
+                        sets.eval_assigned(engine, &a.right, false, &mut alts)
+                    }
                     _ => alts.push(EnvAlt::Unknown(engine.text(a.span))),
                 }
                 sets.push(&engine.env, name, a.span.start, alts, Some(a.right.span()));
@@ -935,38 +1138,16 @@ pub(super) fn collect<'a>(engine: &mut Engine<'a, '_>, nodes: &AstNodes<'a>) -> 
                     let Some(name) = name.filter(|n| is_env_name(n)) else {
                         continue;
                     };
+                    if sets.exhausted(engine) {
+                        sets.push_exhausted(name, p.span.start, Some(p.value.span()));
+                        continue;
+                    }
                     let mut alts = Vec::new();
-                    engine.assigned(&p.value, false, &mut alts);
+                    sets.eval_assigned(engine, &p.value, false, &mut alts);
                     sets.push(&engine.env, name, p.span.start, alts, Some(p.value.span()));
                 }
             }
-            AstKind::CallExpression(c) => {
-                if c.arguments.len() < 2
-                    || !c
-                        .arguments
-                        .iter()
-                        .any(|a| a.as_expression().and_then(name_literal).is_some())
-                    || not_an_assignment(&c.callee)
-                {
-                    continue;
-                }
-                for (i, a) in c.arguments.iter().enumerate() {
-                    let Some(name) = a.as_expression().and_then(name_literal) else {
-                        continue;
-                    };
-                    let mut alts = Vec::new();
-                    for (j, other) in c.arguments.iter().enumerate() {
-                        if j == i {
-                            continue;
-                        }
-                        match other.as_expression() {
-                            Some(e) => engine.assigned(e, true, &mut alts),
-                            None => alts.push(EnvAlt::Unknown(engine.text(other.span()))),
-                        }
-                    }
-                    sets.push(&engine.env, name, c.span.start, alts, None);
-                }
-            }
+            AstKind::CallExpression(c) => collect_call(engine, &mut sets, c),
             AstKind::StringLiteral(s) => {
                 let Some(v) = s.value.as_str() else { continue };
                 if !v.contains('=') {
@@ -993,7 +1174,11 @@ pub(super) fn collect<'a>(engine: &mut Engine<'a, '_>, nodes: &AstNodes<'a>) -> 
                                         ' ', '\t', '\n', ';', '&', '|', ')', '"', '\'',
                                     ]);
                                 if ends {
-                                    engine.assigned(e, false, &mut alts);
+                                    if sets.exhausted(engine) {
+                                        sets.push_exhausted(name, t.span.start, None);
+                                        continue;
+                                    }
+                                    sets.eval_assigned(engine, e, false, &mut alts);
                                 } else {
                                     alts.push(EnvAlt::Unknown(engine.text(t.span)));
                                 }

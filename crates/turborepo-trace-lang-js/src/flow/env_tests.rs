@@ -455,3 +455,150 @@ fn helper_discovery_follows_a_unicode_name() {
         ])
     );
 }
+
+/// JavaScript identifiers may continue with combining marks and joiners; the
+/// backward callee scan has to keep all of them.
+#[test]
+fn helper_discovery_follows_unicode_marks_and_joiners() {
+    for callee in ["read\u{0301}", "read\u{200c}", "read\u{200d}"] {
+        let src = format!(
+            "function {callee}(k: string): string {{ return process.env[k] ?? 'none'; }}\nexport \
+             function read(k: string): string {{ return {callee}(k); }}\n"
+        );
+        let fs = facts("uni.ts", &src);
+        assert_eq!(
+            helper(&fs, "read").map(|v| v.alts.clone()),
+            Some(vec![
+                term(EnvBase::Str, vec![EnvPart::Var(EnvName::Arg(0))]),
+                lit("none"),
+            ]),
+            "callee {callee:?}"
+        );
+    }
+}
+
+/// Repeated candidate variable names in one call are evaluated once rather than
+/// per argument pair.
+#[test]
+fn call_with_many_repeated_names_stays_linear() {
+    let mut src = String::from("set(");
+    for i in 0..20_000 {
+        if i > 0 {
+            src.push(',');
+        }
+        src.push_str("'FOO_BAR'");
+    }
+    src.push_str(");\n");
+    let start = std::time::Instant::now();
+    let fs = facts("many.js", &src);
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("FOO_BAR".to_owned(), vec![lit("FOO_BAR")])]
+    );
+}
+
+/// Distinct candidate variable names past `MAX_ALTS` stop evaluating once every
+/// name must overflow, instead of building quadratic argument combinations.
+#[test]
+fn call_with_many_distinct_names_stays_linear() {
+    let mut src = String::from("set(");
+    for i in 0..5_000 {
+        if i > 0 {
+            src.push(',');
+        }
+        src.push_str(&format!("'VAR_{i}'"));
+    }
+    src.push_str(");\n");
+    let start = std::time::Instant::now();
+    let fs = facts("distinct.js", &src);
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    let got = sets(&fs);
+    assert_eq!(got.len(), 5_000);
+    assert!(
+        got.iter()
+            .all(|(_, _, v)| matches!(v.alts.as_slice(), [EnvAlt::Unknown(_)])),
+        "{:?}",
+        &got[..got.len().min(5)]
+    );
+}
+
+/// Call-argument collection preserves exact alternatives for single, repeated,
+/// and multiple candidate names, including the `MAX_ALTS` boundary.
+#[test]
+fn call_argument_semantics() {
+    let fs = facts(
+        "calls.js",
+        "const same = 'SAME_VAR';\nset('ONE_VAR', '/srv/a.json');\nset('EMPTY_VAR', \
+         undefined);\nset('DUP_VAR', 'DUP_VAR', '/srv/b.json');\nset('LEFT_VAR', '/srv/c.json', \
+         'RIGHT_VAR');\nset('SAME_VAR', same);\n",
+    );
+    let got: Vec<(String, Vec<EnvAlt>)> =
+        sets(&fs).into_iter().map(|(n, _, v)| (n, v.alts)).collect();
+    let find = |name: &str| -> Vec<&Vec<EnvAlt>> {
+        got.iter().filter(|g| g.0 == name).map(|g| &g.1).collect()
+    };
+    assert_eq!(find("ONE_VAR"), [&vec![lit("/srv/a.json")]]);
+    assert!(find("EMPTY_VAR").is_empty());
+    assert_eq!(find("DUP_VAR"), [&vec![lit("DUP_VAR"), lit("/srv/b.json")]]);
+    assert_eq!(
+        find("LEFT_VAR"),
+        [&vec![lit("/srv/c.json"), lit("RIGHT_VAR")]]
+    );
+    assert_eq!(
+        find("RIGHT_VAR"),
+        [&vec![lit("LEFT_VAR"), lit("/srv/c.json")]]
+    );
+    assert_eq!(find("SAME_VAR"), [&vec![lit("SAME_VAR")]]);
+
+    let mut exact = String::from("set('AT_CAP'");
+    for i in 0..64 {
+        exact.push_str(&format!(",'/p/{i}'"));
+    }
+    exact.push_str(");\n");
+    let exact_sets = sets(&facts("exact.js", &exact));
+    assert_eq!(exact_sets.len(), 1);
+    assert_eq!(exact_sets[0].2.alts.len(), 64);
+
+    let mut over = String::from("set('OVER_CAP'");
+    for i in 0..65 {
+        over.push_str(&format!(",'/p/{i}'"));
+    }
+    over.push_str(");\n");
+    let over_sets = sets(&facts("over.js", &over));
+    assert_eq!(over_sets.len(), 1);
+    assert!(matches!(
+        over_sets[0].2.alts.as_slice(),
+        [EnvAlt::Unknown(_)]
+    ));
+}
+
+/// Exhausting the collector's per-file evaluation budget emits a conservative
+/// unknown rather than evaluating tens of thousands of arguments or dropping
+/// the variable.
+#[test]
+fn collector_budget_emits_conservative_unknown() {
+    let mut src = String::from("set('BUDGET_VAR'");
+    for _ in 0..15_000 {
+        src.push_str(",'same'");
+    }
+    src.push_str(");\nprocess.env.AFTER_BUDGET = '/srv/later.json';\n");
+    let start = std::time::Instant::now();
+    let fs = facts("budget.js", &src);
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    let got = sets(&fs);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[0].0, "BUDGET_VAR");
+    assert!(
+        matches!(got[0].2.alts.as_slice(), [EnvAlt::Unknown(_)]),
+        "{got:?}"
+    );
+    assert_eq!(got[1].0, "AFTER_BUDGET");
+    assert!(
+        matches!(got[1].2.alts.as_slice(), [EnvAlt::Unknown(_)]),
+        "{got:?}"
+    );
+}

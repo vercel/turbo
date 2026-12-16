@@ -348,3 +348,69 @@ fn crafted_cached_specifier_counts_are_reextracted() {
         assert_eq!(keys(&again.manifest), keys(&fresh.manifest));
     }
 }
+
+/// A shard's tables address each other by index, and neither the checksum nor
+/// rkyv's structural access says whether a `u32` in it addresses an entry: a
+/// commit can write one that points past the table it names. Reuse planning
+/// indexes those tables directly, so one crafted index used to panic the build.
+#[test]
+fn crafted_cross_table_indexes_are_traced_again() {
+    let (_t, r) = repo();
+    let fresh = build(&opts(&r), &langs()).unwrap();
+    let out = out(&r);
+    let store = out.join("store");
+
+    let b_idx = fresh
+        .manifest
+        .shards
+        .iter()
+        .position(|s| s.root == "packages/b")
+        .unwrap();
+    let b_key = fresh.manifest.shards[b_idx].key.clone();
+    fn b_file(s: &mut shard::Shard) -> &mut shard::FileRec {
+        let i = s.files.iter().position(|f| f.path == "src/b.ts").unwrap();
+        &mut s.files[i]
+    }
+    fn a_reached_file(s: &mut shard::Shard) {
+        b_file(s).found.push(u32::MAX);
+    }
+    fn a_key_only_config(s: &mut shard::Shard) {
+        b_file(s).key_configs.push(u32::MAX);
+    }
+    fn a_key_observation(s: &mut shard::Shard) {
+        s.key_groups.push(shard::KeyGroupRec {
+            framework: false,
+            probes: vec![u32::MAX],
+            memberships: Vec::new(),
+            configs: Vec::new(),
+            links: Vec::new(),
+        });
+    }
+    type Craft = fn(&mut shard::Shard);
+    let crafters: Vec<(&str, Craft)> = vec![
+        ("a reached file", a_reached_file),
+        ("a key-only config", a_key_only_config),
+        ("a key observation", a_key_observation),
+    ];
+    for (what, craft) in crafters {
+        let mut b_shard = Pack::open(&store).unwrap().get(&b_key).unwrap().to_owned();
+        craft(&mut b_shard);
+        let stale_key = "00000000000000000000000000000000";
+        b_shard.key = stale_key.to_owned();
+        let encoded = shard::encode(&b_shard);
+        for f in ["pack", "pack.log"] {
+            let _ = std::fs::remove_file(store.join(f));
+        }
+        std::fs::write(store.join(stale_key), &encoded).unwrap();
+        tamper(&out, |v| {
+            v["shards"][b_idx]["key"] = serde_json::Value::String(stale_key.to_owned());
+        });
+
+        let again = build(&opts(&r), &langs()).unwrap();
+        assert_eq!(keys(&again.manifest), keys(&fresh.manifest), "{what}");
+        assert!(
+            shard::decode(&encoded, "crafted").is_err(),
+            "{what}: a crafted index reads as a shard"
+        );
+    }
+}

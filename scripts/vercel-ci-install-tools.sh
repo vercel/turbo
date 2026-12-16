@@ -16,4 +16,13 @@ runtime="$(dirname "$(pwd)")/.vercel-ci-runtime"
 # fixtures and are not preinstalled in the Vercel CI image.
 npm install --prefix "$runtime" --no-audit --no-fund turbo@canary bun yarn corepack
 
-"$runtime/node_modules/.bin/turbo" setup --frozen
+turbo="$runtime/node_modules/.bin/turbo"
+"$turbo" setup --frozen
+
+# Bun's installer needs unzip. The Amazon Linux bootstrap image has it, but
+# the Ubuntu task image does not. pnpm exec adds this directory to PATH.
+install -Dm755 "$(command -v unzip)" lockfile-tests/node_modules/.bin/unzip
+
+# Give the Vercel tasks in vercel.json a stable path into the checksum cache.
+ghostty_dir="$("$turbo" exec -- node scripts/setup-ghostty.mjs)"
+ln -sfn "${ghostty_dir##*/}" target/ghostty/ci

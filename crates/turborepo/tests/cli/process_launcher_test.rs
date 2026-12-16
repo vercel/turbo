@@ -56,6 +56,8 @@ if (process.argv.includes('--hold')) {
 "#,
     )
     .unwrap();
+    // Keep the installed debug binary out of the observe task's input hash.
+    fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
     common::git(root, &["init", "--quiet"]);
 }
 
