@@ -56,6 +56,35 @@ impl Choice {
     }
 }
 
+/// Visibly escapes terminal control, line-separator, and bidi override
+/// characters in untrusted repository text so crafted task or package names
+/// cannot inject escape sequences or spoof picker labels and command previews.
+fn escape_terminal_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_unsafe_terminal_char(c) {
+            out.extend(c.escape_debug());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn is_unsafe_terminal_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 fn choices(
     tasks: &BTreeMap<String, Vec<String>>,
     root_tasks: &BTreeSet<String>,
@@ -87,6 +116,7 @@ fn choices(
                 GroupBy::Package => format!("{group}#{child}"),
             })
             .collect();
+        let escaped_group = escape_terminal_controls(group);
         let parent = (children.len() > 1).then_some(rows.len());
         if parent.is_some() {
             let unit = match grouping {
@@ -97,8 +127,8 @@ fn choices(
                 && (!root_tasks.contains(group) || children.contains(&ROOT_PKG_NAME));
             rows.push(Choice {
                 id: group.to_owned(),
-                search: group.to_lowercase(),
-                label: group.to_owned(),
+                search: escaped_group.to_lowercase(),
+                label: escaped_group.clone(),
                 detail: format!("All {unit} ({})", children.len()),
                 parent: None,
                 collapse,
@@ -106,17 +136,23 @@ fn choices(
             });
         }
         for (child, id) in children.into_iter().zip(targets) {
+            let escaped_child = escape_terminal_controls(child);
+            let search = escape_terminal_controls(&id).to_lowercase();
             rows.push(Choice {
-                label: if parent.is_some() { child } else { group }.to_owned(),
+                label: if parent.is_some() {
+                    escaped_child.clone()
+                } else {
+                    escaped_group.clone()
+                },
                 detail: if parent.is_some() {
                     String::new()
                 } else {
-                    child.to_owned()
+                    escaped_child
                 },
                 parent,
                 collapse: false,
                 targets: vec![id.clone()],
-                search: id.to_lowercase(),
+                search,
                 id,
             });
         }
@@ -241,7 +277,7 @@ fn pick_blocking(
         if selected.is_empty() {
             opts.run_opts.tasks = focused_tasks(current);
         }
-        let command = opts.synthesize_command();
+        let command = escape_terminal_controls(&opts.synthesize_command());
         let (height, width) = term.size();
         let width = usize::from(width.saturating_sub(1));
         let spacious = height >= 16;
@@ -436,7 +472,7 @@ fn pick_blocking(
                         query.pop();
                     }
                     Key::Tab => query.clear(),
-                    Key::Char(c) if !c.is_control() => query.push(c),
+                    Key::Char(c) if !is_unsafe_terminal_char(c) => query.push(c),
                     _ => continue,
                 }
                 results = Results::new(choices, &query);
@@ -798,7 +834,43 @@ mod input {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use super::{GroupBy, choices, focused_tasks, selected_tasks};
+    use super::{GroupBy, choices, escape_terminal_controls, focused_tasks, selected_tasks};
+
+    #[test]
+    fn terminal_controls_are_visibly_escaped_while_preserving_execution_ids() {
+        let evil_task = "pwn\x1b[2K\rbuild\n\u{009b}31m\u{202e}safe".to_owned();
+        let evil_pkg = "web\x1b]0;spoof\x07".to_owned();
+        let tasks = BTreeMap::from([(evil_task.clone(), vec![evil_pkg.clone()])]);
+        let task_rows = choices(&tasks, &BTreeSet::new(), GroupBy::Task, false);
+
+        assert_eq!(task_rows.len(), 1);
+        let row = &task_rows[0];
+        let expected_id = format!("{evil_pkg}#{evil_task}");
+        assert_eq!(row.id, expected_id);
+        assert_eq!(row.targets, vec![expected_id.clone()]);
+        assert_eq!(focused_tasks(Some(row)), vec![expected_id]);
+
+        assert!(
+            !row.label.chars().any(super::is_unsafe_terminal_char),
+            "escaped label still contained unsafe chars: {:?}",
+            row.label
+        );
+        assert!(
+            !row.detail.chars().any(super::is_unsafe_terminal_char),
+            "escaped detail still contained unsafe chars: {:?}",
+            row.detail
+        );
+        assert!(row.label.contains(r"\u{1b}"));
+        assert!(row.label.contains(r"\r"));
+        assert!(row.label.contains(r"\n"));
+        assert!(row.label.contains(r"\u{9b}"));
+        assert!(row.label.contains(r"\u{202e}"));
+        assert!(row.detail.contains(r"\u{1b}"));
+
+        let escaped_cmd = escape_terminal_controls(&format!("turbo run {evil_pkg}#{evil_task}"));
+        assert!(!escaped_cmd.chars().any(super::is_unsafe_terminal_char));
+        assert!(escaped_cmd.starts_with("turbo run web\\u{1b}"));
+    }
 
     #[test]
     fn root_task_prevents_collapsing_selected_packages_to_bare_task() {
