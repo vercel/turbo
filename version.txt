@@ -1,2 +1,2 @@
-2.11.16
-latest
+2.11.17-canary.0
+canary
