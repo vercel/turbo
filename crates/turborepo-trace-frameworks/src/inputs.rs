@@ -1161,7 +1161,7 @@ mod tests {
             glob_base: Some(root.clone()),
             extensions: vec!["ts".into()],
             include: vec![TestPattern::Glob(
-                "{src/b/third,unused}/**/*.test.ts".into(),
+                "{unused,src/b/third}/**/*.test.ts".into(),
             )],
             ..TestDiscovery::default()
         };

@@ -427,7 +427,17 @@ impl Workspace {
                         return Some(0);
                     };
                     let rel = rel.to_string_lossy().replace('\\', "/");
-                    crate::glob::prefix_rank(pat, &rel)
+                    crate::glob::prefix_rank(pat, &rel).map(|rank| {
+                        let partial_exclude = exclude.iter().any(|e| {
+                            let (prefix, _) = crate::glob::split_static_prefix(e);
+                            !prefix.is_empty()
+                                && (rel == prefix
+                                    || rel
+                                        .strip_prefix(prefix)
+                                        .is_some_and(|rest| rest.starts_with('/')))
+                        });
+                        rank.saturating_mul(2) + usize::from(!partial_exclude)
+                    })
                 };
                 fsx::walk_dirs_dedup(&base, &mut prune, &mut rank, &mut visit);
             }

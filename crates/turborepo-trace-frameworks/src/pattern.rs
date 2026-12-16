@@ -619,18 +619,19 @@ fn expand_braces(pattern: &str) -> Vec<String> {
     if commas.is_empty() {
         return vec![pattern.to_string()];
     }
-    let mut bounds = Vec::with_capacity(commas.len() + 2);
-    bounds.push(open + 1);
-    bounds.extend(commas);
-    bounds.push(close);
+    let mut starts = Vec::with_capacity(commas.len() + 1);
+    starts.push(open + 1);
+    starts.extend(commas.iter().map(|c| c + 1));
+    let mut ends = commas;
+    ends.push(close);
     let prefix = &pattern[..open];
     let suffix = &pattern[close + 1..];
     let mut out = Vec::new();
-    for w in bounds.windows(2) {
+    for (start, end) in starts.iter().zip(&ends) {
         if out.len() >= 256 {
             break;
         }
-        let alt = &pattern[w[0]..w[1]];
+        let alt = &pattern[*start..*end];
         for expanded in expand_braces(&format!("{prefix}{alt}{suffix}")) {
             if out.len() >= 256 {
                 break;
