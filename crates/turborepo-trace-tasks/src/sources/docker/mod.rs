@@ -199,9 +199,10 @@ pub struct Analysis {
 #[derive(Clone, Debug, Default)]
 struct State {
     vars: BuildVars,
-    /// Image working directory, or `None` when a substitution could not be
-    /// resolved completely.
-    workdir: Option<String>,
+    workdir: String,
+    /// Whether `workdir` is the directory itself rather than the last known
+    /// one before a substitution could not be resolved completely.
+    workdir_known: bool,
     /// Image directory ← repo directory, from `COPY`/`ADD`.
     mounts: Vec<(String, PathBuf)>,
     posix_shell: bool,
@@ -403,7 +404,8 @@ pub fn analyze(
             let computed = !e.known();
             let image = e.text;
             let mut state = State {
-                workdir: Some("/".into()),
+                workdir: "/".into(),
+                workdir_known: true,
                 posix_shell: true,
                 ..Default::default()
             };
@@ -560,6 +562,7 @@ impl Cx<'_> {
         State {
             vars: self.copy_vars(&state.vars),
             workdir: state.workdir.clone(),
+            workdir_known: state.workdir_known,
             mounts: state.mounts.clone(),
             posix_shell: state.posix_shell,
         }
@@ -628,14 +631,15 @@ impl Cx<'_> {
                             ins.line
                         ),
                     );
-                    state.workdir = None;
+                    state.workdir_known = false;
                 } else if e.text.starts_with('/') {
-                    state.workdir = Some(image_join("/", &e.text));
-                } else if let Some(wd) = &state.workdir {
-                    state.workdir = Some(image_join(wd, &e.text));
+                    state.workdir = image_join("/", &e.text);
+                    state.workdir_known = true;
+                } else if state.workdir_known {
+                    state.workdir = image_join(&state.workdir, &e.text);
                 } else {
                     // Relative to a working directory that is not known.
-                    state.workdir = None;
+                    state.workdir_known = false;
                 }
             }
             "SHELL" => {
@@ -723,19 +727,10 @@ impl Cx<'_> {
         };
         let dest_e = substitute(&dest_raw, &state.vars, self.escape);
         let dest_known = dest_e.known();
-        let dest_abs = if dest_known {
-            if dest_e.text.starts_with('/') {
-                Some(image_join("/", &dest_e.text))
-            } else {
-                state
-                    .workdir
-                    .as_ref()
-                    .map(|wd| image_join(wd, &dest_e.text))
-            }
+        let dest_known_workdir = state.workdir_known || dest_e.text.starts_with('/');
+        let dest_abs = if dest_known && dest_known_workdir {
+            image_join(&state.workdir, &dest_e.text)
         } else {
-            None
-        };
-        if dest_abs.is_none() {
             let why = if dest_known {
                 "an unknown WORKDIR".to_string()
             } else {
@@ -748,7 +743,8 @@ impl Cx<'_> {
                     ins.keyword, ins.line
                 ),
             );
-        }
+            UNKNOWN_IMAGE.to_string()
+        };
         let dest = dest_e.text;
         let mut excludes = Vec::new();
         for pattern in ins.flags_named("exclude") {
@@ -794,11 +790,9 @@ impl Cx<'_> {
             let reason = format!("{} {}", ins.keyword, if c.is_empty() { "." } else { &c });
             if c.is_empty() {
                 self.memberships(&mut stage.spec, None, &excludes, &reason);
-                if let Some(dest_abs) = &dest_abs {
-                    state
-                        .mounts
-                        .push((dest_abs.clone(), self.ctx.to_path_buf()));
-                }
+                state
+                    .mounts
+                    .push((dest_abs.clone(), self.ctx.to_path_buf()));
                 continue;
             }
             // `{c,c/**}` covers a file or a directory source without a filesystem check (a
@@ -807,9 +801,7 @@ impl Cx<'_> {
             let path = fsx::join(self.ctx, &c);
             let last = c.rsplit('/').next().unwrap_or(&c);
             if crate::glob::is_glob(&c) {
-                if (dest.ends_with('/') || many)
-                    && let Some(dest_abs) = &dest_abs
-                {
+                if dest.ends_with('/') || many {
                     let (prefix, _) = crate::glob::split_static_prefix(&c);
                     state
                         .mounts
@@ -817,18 +809,14 @@ impl Cx<'_> {
                 }
             } else if !last.contains('.') && !many {
                 // Probably a directory: its contents go to `dest`.
-                if let Some(dest_abs) = &dest_abs {
-                    state.mounts.push((dest_abs.clone(), path));
-                }
+                state.mounts.push((dest_abs.clone(), path));
             } else if dest.ends_with('/') || many {
-                if let (Some(dest_abs), Some(parent)) = (&dest_abs, path.parent()) {
+                if let Some(parent) = path.parent() {
                     state.mounts.push((dest_abs.clone(), parent.to_path_buf()));
                 }
-            } else if let (Some(dest_abs), Some(rp)) = (&dest_abs, path.parent())
-                && let Some((ip, _)) = dest_abs.rsplit_once('/')
-            {
+            } else if let (Some(ip), Some(rp)) = (dest_abs.rsplit_once('/'), path.parent()) {
                 // `COPY package.json /app/package.json`: the directory maps too.
-                let ip = if ip.is_empty() { "/" } else { ip };
+                let ip = if ip.0.is_empty() { "/" } else { ip.0 };
                 state.mounts.push((ip.to_string(), rp.to_path_buf()));
             }
         }
@@ -885,10 +873,8 @@ impl Cx<'_> {
                 &[],
                 &reason,
             );
-            if !target.is_empty()
-                && let Some(wd) = &state.workdir
-            {
-                mounts.push((image_join(wd, target), path));
+            if !target.is_empty() {
+                mounts.push((image_join(&state.workdir, target), path));
             }
         }
         if !state.posix_shell {
@@ -914,15 +900,15 @@ impl Cx<'_> {
             }
             DArgs::Shell(s) => s.clone(),
         };
-        let Some(workdir) = state.workdir.as_deref() else {
+        if !state.workdir_known {
             stage.spec.uncertain(
                 UncertaintyKind::ComputedSpecifier,
                 format!("RUN in an unknown WORKDIR (line {})", ins.line),
             );
             self.whole_context(&mut stage.spec, "RUN in an unknown WORKDIR");
             return;
-        };
-        let repo_cwd = map_image_path(&mounts, workdir);
+        }
+        let repo_cwd = map_image_path(&mounts, &state.workdir);
         let cwd = repo_cwd.clone().unwrap_or_else(|| self.ctx.to_path_buf());
         let env: BTreeMap<String, String> = state
             .vars
@@ -1012,6 +998,9 @@ fn shell_quote(w: &str) -> String {
     }
 }
 
+/// A destination that is not known maps to no image path.
+const UNKNOWN_IMAGE: &str = "\0unknown-image-destination";
+
 /// Joins an image path (POSIX) and normalizes it.
 fn image_join(base: &str, p: &str) -> String {
     let full = if p.starts_with('/') {
@@ -1028,6 +1017,9 @@ fn map_image_path(mounts: &[(String, PathBuf)], dir: &str) -> Option<PathBuf> {
     let dir = image_join("/", dir);
     let mut best: Option<(usize, PathBuf)> = None;
     for (img, repo) in mounts {
+        if img == UNKNOWN_IMAGE {
+            continue;
+        }
         let img = image_join("/", img);
         let rest = if img == "/" {
             Some(dir.trim_start_matches('/'))
@@ -1986,7 +1978,7 @@ mod tests {
         for _ in 0..15 {
             src.push_str("ENV P=$P$P\n");
         }
-        src.push_str("COPY apps/api ${P}../other\n");
+        src.push_str("COPY apps/api ${P}../other\nRUN pnpm run build\n");
         let a = analyze(
             &ws,
             Path::new("/repo/Dockerfile"),
@@ -2005,6 +1997,11 @@ mod tests {
                 d.starts_with("COPY destination `${P}../other` uses an expansion past")
             }),
             "{details:?}"
+        );
+        assert!(
+            a.stages[0].spec.task_deps.is_empty(),
+            "{:?}",
+            a.stages[0].spec.task_deps
         );
     }
 
