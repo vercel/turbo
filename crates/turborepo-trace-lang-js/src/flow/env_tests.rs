@@ -397,6 +397,20 @@ fn division_after_contextual_keyword_does_not_hide_environment_facts() {
             .collect::<Vec<_>>(),
         [("DATA_FILE".to_owned(), vec![lit("data.json")])]
     );
+
+    // Division after a function-expression body can also be mis-lexed as a
+    // regex, with the closing quote of `a/b` starting a string that swallows
+    // the key.
+    let src = "const n = function() {} / 2, y = 'a/b', cfg = { DATA_FILE: 'data.json' };\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::JS));
+    let fs = facts("function-division.js", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("data.json")])]
+    );
 }
 
 /// Facts are off without the scan option, and for declaration files.
