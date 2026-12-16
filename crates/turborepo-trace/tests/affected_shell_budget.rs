@@ -58,11 +58,7 @@ fn an_exhausted_expansion_budget_keeps_a_sibling_fixture_input() {
         "package.json",
         r#"{"name":"root","private":true,"workspaces":["packages/*","apps/*"]}"#,
     );
-    write(
-        r,
-        "turbo.json",
-        r#"{"tasks":{"generate":{"outputs":["dist/**"]},"test":{}}}"#,
-    );
+    write(r, "turbo.json", r#"{"tasks":{"generate":{},"test":{}}}"#);
     write(
         r,
         "packages/fixtures/package.json",
@@ -71,13 +67,13 @@ fn an_exhausted_expansion_budget_keeps_a_sibling_fixture_input() {
     write(r, "packages/fixtures/data.json", "{\"value\":1}\n");
     let mut script = format!("A={}", "x".repeat(4096));
     // The first 16 expansions fill the 64 KiB argument budget; the 17th
-    // exhausts it. Paths in the remaining redirections stay known through
-    // their own budget, including the generated output.
+    // exhausts it. Paths in the remaining redirections and assignments stay
+    // known through their own budget, including the derived generated output.
     script.push_str("; echo");
     for _ in 0..17 {
         script.push_str(" $A");
     }
-    script.push_str("; F=../fixtures/data.json; O=dist/out.js; node gen.js < $F > $O");
+    script.push_str("; F=../fixtures/data.json; D=dist; O=$D/out.js; node gen.js < $F > $O");
     let package = serde_json::json!({
         "name": "@acme/app",
         "version": "1.0.0",
@@ -131,11 +127,7 @@ fn an_exhausted_nested_script_budget_keeps_a_sibling_fixture_input() {
         "package.json",
         r#"{"name":"root","private":true,"workspaces":["packages/*","apps/*"]}"#,
     );
-    write(
-        r,
-        "turbo.json",
-        r#"{"tasks":{"generate":{"outputs":["dist/**"]},"test":{}}}"#,
-    );
+    write(r, "turbo.json", r#"{"tasks":{"generate":{},"test":{}}}"#);
     write(
         r,
         "packages/fixtures/package.json",
@@ -157,7 +149,7 @@ fn an_exhausted_nested_script_budget_keeps_a_sibling_fixture_input() {
     // exhausts it. The command reads a sibling fixture through a dynamic
     // argument, so the nested parse must widen its fallback to the repository.
     script.push_str(&format!("echo {}\n", "$A ".repeat(17)));
-    script.push_str("F=../fixtures/data.json\nO=dist/out.js\ncat $F > $O\n");
+    script.push_str("F=../fixtures/data.json\nD=dist\nO=$D/out.js\ncat $F > $O\n");
     write(r, "packages/app/gen.sh", &script);
     write(
         r,

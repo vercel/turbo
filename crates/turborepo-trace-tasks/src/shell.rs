@@ -54,7 +54,7 @@ pub struct Parsed {
     /// that keep a shell, such as `.ONESHELL`).
     pub final_cwd: PathBuf,
     /// Whether an expansion hit [`MAX_WORD`], [`MAX_EXPANSION`], or
-    /// [`MAX_REDIRECT_EXPANSION`]. Budget exhaustion drops later expansions
+    /// [`MAX_RECOVERY_EXPANSION`]. Budget exhaustion drops later expansions
     /// (including paths), so callers conservatively cover more than the
     /// package directory.
     pub expansion_budget_exhausted: bool,
@@ -73,6 +73,7 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
             arrays: BTreeMap::new(),
             budget: Rc::new(ExpansionBudget::default()),
             redirect_target: false,
+            assignment_value: false,
         },
         env: env.clone(),
         out: Vec::new(),
@@ -142,18 +143,22 @@ struct Lexer {
     /// them.
     budget: Rc<ExpansionBudget>,
     /// Whether the current word is a redirection target, which charges
-    /// [`ExpansionBudget::redirect_used`] instead of the word budget so
+    /// [`ExpansionBudget::recovery_used`] instead of the word budget so
     /// input/output paths survive exhausted command arguments.
     redirect_target: bool,
+    /// Whether the current word is an assignment value, which also charges
+    /// [`ExpansionBudget::recovery_used`] so output variables derived after
+    /// exhausted command arguments stay known.
+    assignment_value: bool,
 }
 
 #[derive(Debug, Default)]
 struct ExpansionBudget {
     /// Bytes of expanded values written into words so far ([`MAX_EXPANSION`]).
     used: Cell<usize>,
-    /// Bytes of expanded values written into redirection targets so far
-    /// ([`MAX_REDIRECT_EXPANSION`]).
-    redirect_used: Cell<usize>,
+    /// Bytes of expanded values written into redirection targets and
+    /// assignment values so far ([`MAX_RECOVERY_EXPANSION`]).
+    recovery_used: Cell<usize>,
     /// Whether any expansion limit was reached.
     exhausted: Cell<bool>,
 }
@@ -173,11 +178,11 @@ const MAX_WORD: usize = 4 * 1024;
 /// [`MAX_WORD`], but the copies still add up, so the parse as a whole is
 /// bounded too. Real scripts expand a few dozen values of a few dozen bytes.
 const MAX_EXPANSION: usize = 64 * 1024;
-/// Most bytes one parse copies into redirection targets. Kept separate from
-/// [`MAX_EXPANSION`] so input and output paths survive a command whose
-/// arguments exhausted the main budget; losing an output path would also lose
-/// the links from importers to the producing task.
-const MAX_REDIRECT_EXPANSION: usize = 64 * 1024;
+/// Most bytes one parse copies into redirection targets and assignment values.
+/// Kept separate from [`MAX_EXPANSION`] so input and output paths survive a
+/// command whose arguments exhausted the main budget; losing an output path
+/// would also lose the links from importers to the producing task.
+const MAX_RECOVERY_EXPANSION: usize = 64 * 1024;
 
 impl Lexer {
     fn peek(&self) -> Option<char> {
@@ -480,6 +485,7 @@ impl Lexer {
             arrays: BTreeMap::new(),
             budget: Rc::clone(&self.budget),
             redirect_target: false,
+            assignment_value: false,
         };
         let mut words = Vec::new();
         let result = loop {
@@ -552,6 +558,7 @@ impl Lexer {
                 arrays: BTreeMap::new(),
                 budget: Rc::clone(&self.budget),
                 redirect_target: false,
+                assignment_value: false,
             },
             env: env.clone(),
             out: Vec::new(),
@@ -700,6 +707,8 @@ impl Lexer {
             };
         }
         let first = self.i;
+        let previous_assignment_value =
+            std::mem::replace(&mut self.assignment_value, assign.is_some());
         while let Some(c) = self.peek() {
             if Self::is_word_end(c) {
                 // `${…}` / `$(…)` are consumed by `dollar`, so a terminator here ends the word.
@@ -808,6 +817,7 @@ impl Lexer {
                 *a = None;
             }
         }
+        self.assignment_value = previous_assignment_value;
         match assign {
             Some(name) => {
                 let mut whole = Word::lit(format!("{name}={}", w.text));
@@ -954,19 +964,20 @@ impl Lexer {
 
     /// Appends the expanded value `v` to `w`, keeping the source text
     /// `self.s[src]` in its place once the word ([`MAX_WORD`]) or this parse
-    /// ([`MAX_EXPANSION`], or [`MAX_REDIRECT_EXPANSION`] for a redirection
-    /// target) is past its budget. The word is then dynamic: the shell may
-    /// expand it to anything, so the parser stops copying the value and
-    /// reports it as a shell uncertainty.
+    /// ([`MAX_EXPANSION`], or [`MAX_RECOVERY_EXPANSION`] for a redirection
+    /// target or assignment value) is past its budget. The word is then
+    /// dynamic: the shell may expand it to anything, so the parser stops
+    /// copying the value and reports it as a shell uncertainty.
     fn expand(&mut self, w: &mut Word, v: &str, src: Range<usize>) {
         let fits_word = w.text.len().saturating_add(v.len()) <= MAX_WORD;
-        let used = if self.redirect_target {
-            &self.budget.redirect_used
+        let recovery = self.redirect_target || self.assignment_value;
+        let used = if recovery {
+            &self.budget.recovery_used
         } else {
             &self.budget.used
         };
-        let limit = if self.redirect_target {
-            MAX_REDIRECT_EXPANSION
+        let limit = if recovery {
+            MAX_RECOVERY_EXPANSION
         } else {
             MAX_EXPANSION
         };
@@ -1692,7 +1703,7 @@ mod tests {
 
         let mut src = format!("A={}", "x".repeat(4096));
         src.push_str(&format!("; echo {}", "$A ".repeat(16)));
-        src.push_str("; echo $A; O=dist/out.js; node gen.js > $O");
+        src.push_str("; echo $A; D=dist; O=$D/out.js; node gen.js > $O");
         let r = p(&src);
         assert!(r.expansion_budget_exhausted);
         let c = r.commands.last().unwrap();
