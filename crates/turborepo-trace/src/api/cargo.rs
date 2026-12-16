@@ -119,6 +119,9 @@ struct TestRoot {
     package: String,
     integration: Option<String>,
     requires_features: bool,
+    /// Whether `cargo test` runs tests of this root (a test harness or
+    /// doctests), as opposed to a target it only compiles, such as an example.
+    tested: bool,
 }
 
 pub(crate) struct TestPlan {
@@ -179,6 +182,7 @@ impl TestPlan {
                 package: name.clone(),
                 integration: binary,
                 requires_features: !unit.target.required_features.is_empty(),
+                tested: matches!(unit.mode.as_str(), "test" | "doctest"),
             });
         }
         for unit in &graph.units {
@@ -203,7 +207,7 @@ impl TestPlan {
     /// Replace only workspace package links. In particular an `include_str!`
     /// of a target's source remains an input regardless of the Cargo graph.
     ///
-    /// `inventory` is the graph's `cargo-test` test files. A target root the
+    /// `inventory` is the graph's `cargo-test` test files. A test root the
     /// inventory does not hold (a target outside its package directory, which
     /// the adapter does not discover) has no traced inputs: the selection
     /// cannot tell whether it is affected, so it fails and every test runs.
@@ -218,13 +222,17 @@ impl TestPlan {
                 .with_context(|| format!("Cargo target missing from trace: {path}"))
         };
         let mut set = NodeSet::new(g.node_count());
-        for path in self.roots.keys() {
+        for (path, owners) in &self.roots {
             let n = node(path)?;
-            ensure!(
-                inventory.contains(n),
-                "Cargo test target {path} is not a test the trace knows; the selection cannot \
-                 decide whether it is affected"
-            );
+            // A build root (`cargo test` compiles examples) is no test: Cargo
+            // runs no test of it, so the inventory need not know it.
+            if owners.iter().any(|root| root.tested) {
+                ensure!(
+                    inventory.contains(n),
+                    "Cargo test target {path} is not a test the trace knows; the selection cannot \
+                     decide whether it is affected"
+                );
+            }
             set.insert(n);
         }
         for (path, deps) in &self.deps {

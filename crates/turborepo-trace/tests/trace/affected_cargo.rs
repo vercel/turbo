@@ -199,40 +199,95 @@ fn in_package_targets_still_narrow() {
 }
 
 #[test]
+fn an_example_does_not_disable_narrowing() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
+    );
+    write(&root, "crates/lib-a/examples/demo.rs", "fn main() {}\n");
+    commit(&root, "base");
+    change(&root, "crates/lib-a/src/lib.rs", "// changed\n");
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([
+            ("app".to_owned(), CargoTests::Package),
+            ("lib-a".to_owned(), CargoTests::Package),
+        ])),
+        "an example Cargo compiles but does not test leaves narrowing in place"
+    );
+}
+
+#[test]
+fn a_library_without_a_test_harness_still_narrows_its_doctests() {
+    let (_tmp, root) = temp_repo();
+    workspace(
+        &root,
+        "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ntest = \
+         false\n",
+    );
+    write(
+        &root,
+        "crates/lib-a/src/lib.rs",
+        "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
+    );
+    commit(&root, "base");
+    change(&root, "crates/lib-a/src/lib.rs", "// changed\n");
+    assert_eq!(
+        selected(&root),
+        Some(BTreeMap::from([
+            ("app".to_owned(), CargoTests::Package),
+            ("lib-a".to_owned(), CargoTests::Package),
+        ])),
+        "a library whose doctests run keeps narrowing"
+    );
+}
+
+#[test]
 fn a_sibling_lib_root_runs_the_whole_workspace_test() {
     for absolute in [false, true] {
-        let (_tmp, root) = temp_repo();
-        let lib_path = sibling_path(&root, "shared/src/lib.rs", absolute);
-        workspace(
-            &root,
-            &format!(
-                "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \
-                 \"2021\"\n\n[lib]\npath = \"{lib_path}\"\n"
-            ),
-        );
-        write(
-            &root,
-            "crates/shared/src/lib.rs",
-            "pub mod helper;\n\npub fn greeting() -> &'static str {\n    helper::greeting()\n}\n",
-        );
-        write(
-            &root,
-            "crates/shared/src/helper.rs",
-            "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
-        );
-        write(&root, "crates/lib-a/build.rs", "fn main() {}\n");
-        commit(&root, "base");
-        for (rel, text) in [
-            (".config/nextest.toml", "# changed\n"),
-            ("crates/shared/src/helper.rs", "// changed\n"),
-        ] {
-            change(&root, rel, text);
-            assert_eq!(
-                selected(&root),
-                None,
-                "sibling lib root (absolute={absolute}), changed {rel}"
+        for test_harness in [true, false] {
+            let (_tmp, root) = temp_repo();
+            let lib_path = sibling_path(&root, "shared/src/lib.rs", absolute);
+            let harness = if test_harness { "" } else { "test = false\n" };
+            workspace(
+                &root,
+                &format!(
+                    "[package]\nname = \"lib-a\"\nversion = \"0.1.0\"\nedition = \
+                     \"2021\"\n\n[lib]\npath = \"{lib_path}\"\n{harness}"
+                ),
             );
-            git(&root, &["checkout", "--", rel]);
+            write(
+                &root,
+                "crates/shared/src/lib.rs",
+                "pub mod helper;\n\npub fn greeting() -> &'static str {\n    \
+                 helper::greeting()\n}\n",
+            );
+            write(
+                &root,
+                "crates/shared/src/helper.rs",
+                "pub fn greeting() -> &'static str {\n    \"hello\"\n}\n",
+            );
+            write(&root, "crates/lib-a/build.rs", "fn main() {}\n");
+            commit(&root, "base");
+            for (rel, text) in [
+                (".config/nextest.toml", "# changed\n"),
+                ("crates/shared/src/helper.rs", "// changed\n"),
+            ] {
+                change(&root, rel, text);
+                assert_eq!(
+                    selected(&root),
+                    None,
+                    "sibling lib root (absolute={absolute}, test_harness={test_harness}), changed \
+                     {rel}"
+                );
+                git(&root, &["checkout", "--", rel]);
+            }
         }
     }
 }

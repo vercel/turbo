@@ -60,6 +60,8 @@ pub struct TargetDecl {
     pub path: Option<String>,
     /// `test = false` disables the libtest harness for unit tests.
     pub test: Option<bool>,
+    /// `doctest = false` disables the doctests of a library target.
+    pub doctest: Option<bool>,
     /// `proc-macro = true` (lib only).
     pub proc_macro: bool,
     /// `required-features`.
@@ -114,7 +116,8 @@ pub struct CrateTarget {
     pub name: String,
     /// The crate root file (absolute, normalized).
     pub root: PathBuf,
-    /// Whether `cargo test` builds a test harness for it.
+    /// Whether `cargo test` runs tests of it: a test harness or, for a
+    /// library, its doctests.
     pub tested: bool,
     /// Features it requires.
     pub required_features: Vec<String>,
@@ -386,7 +389,9 @@ impl Manifest {
                     .unwrap_or_else(|| crate_name.clone())
                     .replace('-', "_"),
                 root,
-                tested: decl.test.unwrap_or(true),
+                // `test` and `doctest` both default to true for a library:
+                // either makes `cargo test` run tests from its crate root.
+                tested: decl.test.unwrap_or(true) || decl.doctest.unwrap_or(true),
                 required_features: Vec::new(),
                 proc_macro: decl.proc_macro,
             });
@@ -499,6 +504,7 @@ fn empty_decl() -> TargetDecl {
         name: None,
         path: None,
         test: None,
+        doctest: None,
         proc_macro: false,
         required_features: Vec::new(),
     }
@@ -509,6 +515,7 @@ fn target_decl(t: &Table) -> TargetDecl {
         name: t.get("name").and_then(Value::as_str).map(str::to_owned),
         path: t.get("path").and_then(Value::as_str).map(str::to_owned),
         test: t.get("test").and_then(Value::as_bool),
+        doctest: t.get("doctest").and_then(Value::as_bool),
         proc_macro: t
             .get("proc-macro")
             .or_else(|| t.get("proc_macro"))
