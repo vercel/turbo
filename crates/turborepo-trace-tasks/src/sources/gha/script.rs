@@ -989,6 +989,53 @@ mod tests {
             out.outputs
         );
 
+        let mut composite = format!("A={}", "x".repeat(4096));
+        for _ in 0..17 {
+            composite.push_str("; echo $A");
+        }
+        composite.push_str("; O=dist/out.js; node gen.js < ../fixtures/data.json > $O");
+        let out = run(&composite);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let inline = format!("bash -c '{composite}'");
+        let out = run(&inline);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(&format!("SCRIPT='{composite}'; bash -c \"$SCRIPT\""));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let mut outer = format!("A={}", "x".repeat(4096));
+        for _ in 0..17 {
+            outer.push_str("; echo $A");
+        }
+        outer.push_str(
+            "; SCRIPT='O=dist/out.js; node gen.js < ../fixtures/data.json > $O'; bash -c \
+             \"$SCRIPT\"",
+        );
+        let out = run(&outer);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
         let out = run(r#"CMD='node gen.js > dist/out.js' sh -c '$CMD'"#);
         assert!(
             !out.outputs
