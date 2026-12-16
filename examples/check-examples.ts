@@ -18,6 +18,8 @@ import { Sandbox } from "@vercel/sandbox";
 import * as fs from "fs";
 import * as path from "path";
 
+import { collectExampleFiles } from "./collect-example-files.ts";
+
 interface ExampleMeta {
   name: string;
   description: string;
@@ -136,46 +138,6 @@ function getTasksToRun(examplePath: string): string[] {
   return tasks;
 }
 
-async function collectFilesRecursively(
-  dir: string,
-  baseDir: string = dir
-): Promise<{ path: string; content: Buffer }[]> {
-  const files: { path: string; content: Buffer }[] = [];
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
-
-  for (const entry of entries) {
-    const fullPath = path.join(dir, entry.name);
-    const relativePath = path.relative(baseDir, fullPath);
-
-    if (
-      entry.name === "node_modules" ||
-      entry.name === ".git" ||
-      entry.name === ".turbo" ||
-      entry.name === ".next" ||
-      entry.name === "dist" ||
-      entry.name === "build" ||
-      entry.name === "pnpm-lock.yaml" ||
-      entry.name === "package-lock.json" ||
-      entry.name === "yarn.lock"
-    ) {
-      continue;
-    }
-
-    if (entry.isDirectory()) {
-      const subFiles = await collectFilesRecursively(fullPath, baseDir);
-      files.push(...subFiles);
-    } else {
-      const content = fs.readFileSync(fullPath);
-      files.push({
-        path: relativePath,
-        content
-      });
-    }
-  }
-
-  return files;
-}
-
 function checkCacheHit(output: string): boolean {
   // Turbo outputs "FULL TURBO" or shows cache hit status
   // When all tasks hit cache, output contains ">>> FULL TURBO"
@@ -249,7 +211,7 @@ async function uploadExampleFiles(
   label: string
 ): Promise<void> {
   console.log(`[${label}] Uploading files...`);
-  const files = await collectFilesRecursively(examplePath);
+  const files = collectExampleFiles(examplePath);
   await sandbox.writeFiles(files);
 }
 
