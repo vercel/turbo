@@ -145,14 +145,42 @@ pub fn resolve_git_dir(worktree_root: &AbsoluteSystemPath) -> Result<AbsoluteSys
 /// requires.
 ///
 /// Git walks past an empty or half-initialized `.git` directory and keeps
-/// looking up the tree.
+/// looking up the tree. A repository may omit `.git/objects` when
+/// `GIT_OBJECT_DIRECTORY` points Git at an external object store.
 fn is_git_repository_entry(dot_git: &AbsoluteSystemPath) -> bool {
+    let objects_dir = std::env::var_os("GIT_OBJECT_DIRECTORY");
+    is_git_repository_entry_with_objects_dir(dot_git, objects_dir.as_deref())
+}
+
+fn is_git_repository_entry_with_objects_dir(
+    dot_git: &AbsoluteSystemPath,
+    objects_dir: Option<&std::ffi::OsStr>,
+) -> bool {
     let dot_git = dot_git.as_std_path();
-    dot_git.is_file()
-        || (dot_git.is_dir()
-            && dot_git.join("HEAD").is_file()
-            && dot_git.join("objects").is_dir()
-            && dot_git.join("refs").is_dir())
+    if dot_git.is_file() {
+        return true;
+    }
+    if !dot_git.is_dir() || !dot_git.join("HEAD").is_file() || !dot_git.join("refs").is_dir() {
+        return false;
+    }
+    if dot_git.join("objects").is_dir() {
+        return true;
+    }
+    objects_dir.is_some_and(|objects_dir| {
+        let objects_dir = std::path::Path::new(objects_dir);
+        if objects_dir.as_os_str().is_empty() {
+            return false;
+        }
+        let objects_dir = if objects_dir.is_absolute() {
+            objects_dir.to_path_buf()
+        } else {
+            dot_git
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join(objects_dir)
+        };
+        objects_dir.is_dir()
+    })
 }
 
 /// Walk up from `path` looking for a directory Git itself treats as a
@@ -370,6 +398,39 @@ mod tests {
         // git_root should resolve to repo_root even when called from subdir
         assert_eq!(info.git_root, repo_root);
         assert!(!info.is_linked_worktree());
+    }
+
+    #[test]
+    fn test_external_git_object_store_is_a_repository_entry() {
+        let (_tmp, repo_root) = tmp_dir();
+        let worktree = repo_root.join_component("workspace");
+        let dot_git = worktree.join_component(".git");
+        dot_git.create_dir_all().unwrap();
+        dot_git
+            .join_component("HEAD")
+            .create_with_contents("ref: refs/heads/main\n")
+            .unwrap();
+        dot_git.join_component("refs").create_dir_all().unwrap();
+        let objects = repo_root.join_component("objects");
+        objects.create_dir_all().unwrap();
+
+        assert!(!is_git_repository_entry_with_objects_dir(&dot_git, None));
+        assert!(is_git_repository_entry_with_objects_dir(
+            &dot_git,
+            Some(objects.as_std_path().as_os_str())
+        ));
+        assert!(is_git_repository_entry_with_objects_dir(
+            &dot_git,
+            Some(std::ffi::OsStr::new("../objects"))
+        ));
+        assert!(!is_git_repository_entry_with_objects_dir(
+            &dot_git,
+            Some(std::ffi::OsStr::new("../missing"))
+        ));
+        assert!(!is_git_repository_entry_with_objects_dir(
+            &dot_git,
+            Some(std::ffi::OsStr::new(""))
+        ));
     }
 
     #[test]
