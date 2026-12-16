@@ -962,8 +962,8 @@ fn replay(
     links: &mut HashMap<(PathBuf, usize), u8>,
     f: &mut dyn FnMut(&Path),
 ) -> bool {
-    let mut local = HashSet::new();
-    replay_inner(dir, depth, dirs, 0, links, &mut local, f)
+    let mut ancestors = HashSet::new();
+    replay_inner(dir, depth, dirs, 0, links, &mut ancestors, f)
 }
 
 fn replay_inner(
@@ -972,7 +972,7 @@ fn replay_inner(
     dirs: bool,
     nested_links: usize,
     links: &mut HashMap<(PathBuf, usize), u8>,
-    local: &mut HashSet<(PathBuf, usize)>,
+    ancestors: &mut HashSet<PathBuf>,
     f: &mut dyn FnMut(&Path),
 ) -> bool {
     if depth > MAX_DEPTH {
@@ -1001,28 +1001,29 @@ fn replay_inner(
                     }
                     _ => std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone()),
                 };
-                if nested_links == 0 {
-                    truncated |= replay_inner(&e.path, depth + 1, dirs, 1, links, local, f);
+                let mut branch = ancestors.clone();
+                if !branch.insert(real.clone()) {
                     continue;
                 }
-                if !local.insert((real.clone(), depth + 1)) {
-                    continue;
+                if nested_links >= 1 {
+                    let count = links.entry((real, depth + 1)).or_insert(0);
+                    if *count >= MAX_REPLAYED_ROUTES_PER_TARGET {
+                        continue;
+                    }
+                    *count += 1;
                 }
-                let count = links.entry((real, depth + 1)).or_insert(0);
-                if *count >= MAX_REPLAYED_ROUTES_PER_TARGET {
-                    continue;
-                }
-                *count += 1;
+                truncated |= replay_inner(
+                    &e.path,
+                    depth + 1,
+                    dirs,
+                    nested_links + 1,
+                    links,
+                    &mut branch,
+                    f,
+                );
+                continue;
             }
-            truncated |= replay_inner(
-                &e.path,
-                depth + 1,
-                dirs,
-                nested_links + usize::from(e.link),
-                links,
-                local,
-                f,
-            );
+            truncated |= replay_inner(&e.path, depth + 1, dirs, nested_links, links, ancestors, f);
         } else if !dirs {
             f(&e.path);
         }
