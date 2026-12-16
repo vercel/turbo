@@ -57,7 +57,7 @@ const getAllMdxFilePaths = async (): Promise<string[]> => {
 };
 
 type JsxTag = {
-  kind: "open" | "close" | "self-closing";
+  kind: "open" | "close" | "self-closing" | "open-and-self-closing";
   start: number;
   end: number;
 };
@@ -126,7 +126,10 @@ const parseJsxTag = (
   }
 
   return {
-    kind: text[end - 1] === "/" ? "self-closing" : "open",
+    // `<Component prop={<Child />} />` ends with `/>`, while
+    // `<Component prop={<Child />}>` does not. Either can open a pair, because
+    // the paired-tag pass only looks for the next closing tag.
+    kind: text[end - 1] === "/" ? "open-and-self-closing" : "open",
     start,
     end: end + 1
   };
@@ -158,58 +161,95 @@ const tokenizeJsxTags = (text: string): JsxTag[] => {
   return tags;
 };
 
-// Strips JSX components from heading text so slugs match the rendered output.
-// The link checker parses raw markdown (not MDX), so JSX tags like
-// <ExperimentalBadge>Experimental</ExperimentalBadge> appear as text.
-const stripJsxComponents = (text: string): string => {
-  const tags = tokenizeJsxTags(text);
+// Finds `</Component>` tags by scanning the text, so a closing tag nested in
+// another tag's props still closes the component it belongs to.
+const findClosingTags = (text: string): JsxTag[] => {
+  const closingTags: JsxTag[] = [];
+  let searchFrom = 0;
 
-  const nextClosingTag: Array<number | undefined> = [];
-  let closestClosingTag: number | undefined;
-  for (let index = tags.length - 1; index >= 0; index--) {
-    nextClosingTag[index] = closestClosingTag;
-    if (tags[index].kind === "close") {
-      closestClosingTag = index;
+  while (searchFrom < text.length) {
+    const start = text.indexOf("</", searchFrom);
+    if (start === -1) {
+      break;
     }
+
+    let cursor = start + 2;
+    if (!isUpper(text[cursor])) {
+      searchFrom = start + 1;
+      continue;
+    }
+    cursor++;
+    while (isWordChar(text[cursor])) {
+      cursor++;
+    }
+    if (text[cursor] !== ">") {
+      searchFrom = start + 1;
+      continue;
+    }
+
+    closingTags.push({ kind: "close", start, end: cursor + 1 });
+    searchFrom = cursor + 1;
   }
+
+  return closingTags;
+};
+
+// Removes `<Component>...</Component>` pairs. Each opening tag is matched to
+// the next closing tag in one forward pass, so unmatched tags cost linear time
+// instead of rescanning the rest of the heading.
+const stripPairedJsxComponents = (text: string): string => {
+  const openingTags = tokenizeJsxTags(text).filter(
+    (tag) => tag.kind === "open" || tag.kind === "open-and-self-closing"
+  );
+  const closingTags = findClosingTags(text);
 
   let stripped = "";
   let cursor = 0;
-  let index = 0;
-  while (index < tags.length) {
-    const tag = tags[index];
-
-    if (tag.start < cursor) {
-      index++;
+  let closingIndex = 0;
+  for (const openingTag of openingTags) {
+    if (openingTag.start < cursor) {
       continue;
     }
-
-    if (tag.kind === "self-closing") {
-      stripped += text.slice(cursor, tag.start);
-      cursor = tag.end;
-      index++;
-      continue;
+    while (
+      closingIndex < closingTags.length &&
+      closingTags[closingIndex].start < openingTag.end
+    ) {
+      closingIndex++;
+    }
+    if (closingIndex === closingTags.length) {
+      break;
     }
 
-    if (tag.kind === "close") {
-      index++;
-      continue;
-    }
-
-    const closingTagIndex = nextClosingTag[index];
-    if (closingTagIndex === undefined) {
-      index++;
-      continue;
-    }
-
-    stripped += text.slice(cursor, tag.start);
-    cursor = tags[closingTagIndex].end;
-    index = closingTagIndex + 1;
+    const closingTag = closingTags[closingIndex];
+    stripped += text.slice(cursor, openingTag.start);
+    cursor = closingTag.end;
+    closingIndex++;
   }
-  stripped += text.slice(cursor);
 
-  return stripped.trim();
+  return stripped + text.slice(cursor);
 };
+
+// Removes the `<Component />` tags that are not part of a pair.
+const stripSelfClosingJsxComponents = (text: string): string => {
+  let stripped = "";
+  let cursor = 0;
+
+  for (const tag of tokenizeJsxTags(text)) {
+    if (tag.kind !== "self-closing" && tag.kind !== "open-and-self-closing") {
+      continue;
+    }
+    stripped += text.slice(cursor, tag.start);
+    cursor = tag.end;
+  }
+
+  return stripped + text.slice(cursor);
+};
+
+// Strips JSX components from heading text so slugs match the rendered output.
+// The link checker parses raw markdown (not MDX), so JSX tags like
+// <ExperimentalBadge>Experimental</ExperimentalBadge> appear as text.
+const stripJsxComponents = (text: string): string =>
+  stripSelfClosingJsxComponents(stripPairedJsxComponents(text)).trim();
 
 // Returns the slugs of all headings in a tree
 const getHeadingsFromMarkdownTree = (
