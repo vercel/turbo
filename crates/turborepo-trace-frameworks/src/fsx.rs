@@ -776,7 +776,7 @@ fn walk(
                     alias,
                 } => {
                     if alias {
-                        truncated |= replay(&e.path, depth + 1, false, f);
+                        truncated |= replay(&e.path, depth + 1, false, true, f);
                     }
                     truncated |= short;
                 }
@@ -939,12 +939,22 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
 /// and of the directories below them, and, with `dirs` (a walk of directories),
 /// those directories themselves. They are what an include or exclude filter of
 /// a consumer can tell from the route the walk kept (`src/a/shared` and
-/// `src/b/shared` are one directory and two spellings). It does not follow a
-/// link: links are where routes to one directory multiply. A link below the
-/// directory is reported as a directory of the walk, so a consumer that matches
-/// its path (a workspace glob, a project's `testDir`) still sees it, and what
-/// is behind it is what the route the walk kept reported.
-fn replay(dir: &Path, depth: usize, dirs: bool, f: &mut dyn FnMut(&Path)) -> bool {
+/// `src/b/shared` are one directory and two spellings).
+///
+/// A link below the directory is reported as a directory of the walk, so a
+/// consumer that matches its path (a workspace glob, a project's `testDir`)
+/// still sees it. When `follow_links` is set, replay also enters the target of
+/// one such link to spell its ordinary descendants: a lexical exclusion can
+/// reject the route the walk kept while still matching the skipped alias path.
+/// Links below that target are not entered, so an alias graph cannot multiply
+/// routes through replay.
+fn replay(
+    dir: &Path,
+    depth: usize,
+    dirs: bool,
+    follow_links: bool,
+    f: &mut dyn FnMut(&Path),
+) -> bool {
     if depth > MAX_DEPTH {
         return true;
     }
@@ -965,7 +975,9 @@ fn replay(dir: &Path, depth: usize, dirs: bool, f: &mut dyn FnMut(&Path)) -> boo
                 f(&e.path);
             }
             if !e.link {
-                truncated |= replay(&e.path, depth + 1, dirs, f);
+                truncated |= replay(&e.path, depth + 1, dirs, follow_links, f);
+            } else if follow_links {
+                truncated |= replay(&e.path, depth + 1, dirs, false, f);
             }
         } else if !dirs {
             f(&e.path);
@@ -1028,7 +1040,7 @@ fn walk_dirs_inner(
                     // (`packages/ui` -> `packages/_shared/ui`).
                     if alias {
                         f(&e.path);
-                        truncated |= replay(&e.path, depth + 1, true, f);
+                        truncated |= replay(&e.path, depth + 1, true, true, f);
                     }
                     truncated |= short;
                 }
@@ -1766,6 +1778,34 @@ mod tests {
             walk_dirs(&t.join("packages"), &mut |d| dirs.push(d.to_path_buf()))
         });
         assert!(dirs.contains(&t.join("packages/y/ui/nested")), "{dirs:?}");
+    }
+
+    /// A file walk through a replayed alias also spells the files behind a
+    /// nested link, so a lexical exclusion of the route the walk kept cannot
+    /// drop them.
+    #[test]
+    fn a_replayed_alias_reports_files_behind_a_nested_link() {
+        let t = tempfile::tempdir().unwrap();
+        let t = t.path().canonicalize().unwrap();
+        touch(&t, "actual/nested/foo.test.ts");
+        touch(&t, "packages/_shared/ui/index.ts");
+        turborepo_trace_core::os::symlink("ui", t.join("packages/_shared/alt")).unwrap();
+        std::fs::create_dir_all(t.join("packages/y")).unwrap();
+        turborepo_trace_core::os::symlink("../_shared/ui", t.join("packages/y/ui")).unwrap();
+        turborepo_trace_core::os::symlink(
+            "../../../actual/nested",
+            t.join("packages/_shared/ui/nested"),
+        )
+        .unwrap();
+        let fs = Arc::new(DirCache::new());
+        let mut files = Vec::new();
+        with_fs(&fs, || {
+            walk_files(&t.join("packages"), &mut |p| files.push(p.to_path_buf()))
+        });
+        assert!(
+            files.contains(&t.join("packages/y/ui/nested/foo.test.ts")),
+            "{files:?}"
+        );
     }
 
     /// A walk of directories reports directories, so the files a replayed alias
