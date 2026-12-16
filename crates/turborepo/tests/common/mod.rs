@@ -75,44 +75,16 @@ pub fn turbo_output_filters() -> Vec<(&'static str, &'static str)> {
 /// per-test overrides (explicit env sets after removal) still win because
 /// later ops on a key replace earlier ones.
 pub fn ambient_turbo_env_keys() -> Vec<std::ffi::OsString> {
-    std::env::vars_os()
-        .map(|(key, _)| key)
-        .filter(|key| {
-            let key = key.to_string_lossy();
-            key.starts_with("TURBO_")
-                || key == "RUSTC_WRAPPER"
-                || key == "VERCEL_ARTIFACTS_OWNER"
-                || key == "VERCEL_ARTIFACTS_TOKEN"
-        })
-        .collect()
+    turborepo_testkit::ambient_turbo_env_keys()
 }
 
 /// Return a pre-configured `Command` for the turbo binary with all standard
 /// env var suppression applied. Callers can chain `.arg()`, `.env()`, etc.
 /// before calling `.output()`.
 pub fn turbo_command(test_dir: &Path) -> assert_cmd::Command {
-    let mut cmd = assert_cmd::Command::cargo_bin("turbo").expect("turbo binary not found");
-    let corepack_dir = setup::corepack_dir_for_test_dir(test_dir);
-    if corepack_dir.exists() {
-        cmd.env("PATH", setup::prepend_to_path(&corepack_dir))
-            .env("COREPACK_HOME", setup::corepack_home());
-    }
-    for key in ambient_turbo_env_keys() {
-        cmd.env_remove(&key);
-    }
-    cmd.env("TURBO_GLOBAL_WARNING_DISABLED", "1")
-        .env("TURBO_PRINT_VERSION_DISABLED", "1")
-        .env("DO_NOT_TRACK", "1")
-        .env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
-        // Corepack intercepts package manager calls (npm, yarn, pnpm) and can
-        // prompt for download confirmation, which hangs in non-interactive CI.
-        // Tests that need Corepack pre-warm its cache during setup. This env
-        // var is a safety net in case the cache is somehow cold.
-        .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
-        .env_remove("CI")
-        .env_remove("GITHUB_ACTIONS")
-        .current_dir(test_dir);
-    cmd
+    assert_cmd::Command::from_std(
+        turborepo_testkit::turbo_command(test_dir).expect("turbo binary not found"),
+    )
 }
 
 /// Run turbo with standard env var suppression. Returns the raw Output.
@@ -122,55 +94,18 @@ pub fn run_turbo(test_dir: &Path, args: &[&str]) -> Output {
 
 /// Run turbo with standard env var suppression plus additional env overrides.
 pub fn run_turbo_with_env(test_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
-    let config_dir = tempfile::tempdir().expect("failed to create config tempdir");
-    let mut cmd = turbo_command(test_dir);
-    cmd.env("TURBO_CONFIG_DIR_PATH", config_dir.path());
-    for (k, v) in env {
-        cmd.env(k, v);
-    }
-    for arg in args {
-        cmd.arg(arg);
-    }
-    cmd.output().expect("failed to execute turbo")
+    turborepo_testkit::run_turbo_with_env(test_dir, args, env).expect("failed to execute turbo")
 }
 
 /// Run a git command in the given directory, failing with its output on error.
 pub fn git(dir: &Path, args: &[&str]) {
-    let output = std::process::Command::new("git")
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .expect("failed to execute git command");
-    assert!(
-        output.status.success(),
-        "git {} failed in {} with status {}\nstdout:\n{}\nstderr:\n{}",
-        args.join(" "),
-        dir.display(),
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr),
-    );
+    turborepo_testkit::git(dir, args).unwrap_or_else(|err| panic!("{err}"));
 }
 
 /// Commit staged changes, or do nothing when the index matches `HEAD`.
 pub fn git_commit_staged_if_changed(dir: &Path, message: &str) {
-    let output = std::process::Command::new("git")
-        .args(["diff", "--cached", "--quiet"])
-        .current_dir(dir)
-        .output()
-        .expect("failed to inspect staged git changes");
-
-    match output.status.code() {
-        Some(0) => {}
-        Some(1) => git(dir, &["commit", "-m", message, "--quiet"]),
-        _ => panic!(
-            "git diff --cached --quiet failed in {} with status {}\nstdout:\n{}\nstderr:\n{}",
-            dir.display(),
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        ),
-    }
+    turborepo_testkit::git_commit_staged_if_changed(dir, message)
+        .unwrap_or_else(|err| panic!("{err}"));
 }
 
 /// Combine stdout and stderr into a single string.
@@ -455,15 +390,6 @@ pub fn set_find_turbo_link(dir: &Path, turbo_path: &Path) {
     }
 }
 
-pub fn setup_fixture(
-    fixture: &str,
-    package_manager: &str,
-    test_dir: &Path,
-    install: bool,
-) -> Result<(), anyhow::Error> {
-    setup::setup_integration_test(test_dir, fixture, package_manager, install)
-}
-
 /// Executes a command and snapshots the output as JSON.
 ///
 /// Takes fixture, package manager, and command, and sets of arguments.
@@ -475,13 +401,14 @@ pub fn setup_fixture(
 macro_rules! check_json_output {
     (@with_install $install:expr, $fixture:expr, $package_manager:expr, $command:expr, $($name:expr => [$($query:expr),*$(,)?] $(; $status:expr)?,)*) => {
         {
-            let tempdir = tempfile::tempdir()?;
-            $crate::common::setup_fixture($fixture, $package_manager, tempdir.path(), $install)?;
+            let repo = turborepo_testkit::TestRepo::builder()
+                .fixture($fixture)
+                .package_manager($package_manager)
+                .install_deps($install)
+                .build()?;
             $(
-                let mut command = $crate::common::turbo_command(tempdir.path());
-                command
-                    .arg($command)
-                    .env("TURBO_CONFIG_DIR_PATH", tempdir.path());
+                let mut command = repo.turbo()?;
+                command.arg($command);
 
                 $(
                     command.arg($query);
@@ -579,13 +506,10 @@ fn run_turbo_with_closed_pipe(
     let (reader, closed) = std::io::pipe().unwrap();
     drop(reader);
     let config_dir = tempfile::tempdir().unwrap();
-    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("turbo"));
+    let mut cmd = turborepo_testkit::turbo_command(dir).expect("turbo binary not found");
     cmd.args(args)
-        .current_dir(dir)
         .env("TURBO_CONFIG_DIR_PATH", config_dir.path())
-        .env("TURBO_TELEMETRY_DISABLED", "1")
-        .env("TURBO_GLOBAL_WARNING_DISABLED", "1")
-        .env("DO_NOT_TRACK", "1");
+        .env("TURBO_TELEMETRY_DISABLED", "1");
     if close_stdout {
         cmd.stdout(closed).stderr(Stdio::piped());
     } else {
