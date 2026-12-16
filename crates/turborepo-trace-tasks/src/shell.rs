@@ -183,6 +183,11 @@ const MAX_EXPANSION: usize = 64 * 1024;
 /// command whose arguments exhausted the main budget; losing an output path
 /// would also lose the links from importers to the producing task.
 const MAX_RECOVERY_EXPANSION: usize = 64 * 1024;
+/// Expanded values at most this long still resolve after both budgets are
+/// exhausted. Paths and output variables are short; keeping them preserves
+/// producer links without allowing a flood of large arguments. Copies stay
+/// bounded by the number of references in the source.
+const MAX_POST_BUDGET_VALUE: usize = 256;
 
 impl Lexer {
     fn peek(&self) -> Option<char> {
@@ -988,6 +993,12 @@ impl Lexer {
             w.explicit = false;
             return;
         }
+        if fits_word && v.len() <= MAX_POST_BUDGET_VALUE {
+            self.budget.exhausted.set(true);
+            w.text.push_str(v);
+            w.explicit = false;
+            return;
+        }
         self.budget.exhausted.set(true);
         if fits_word {
             self.issue(format!(
@@ -1730,6 +1741,24 @@ mod tests {
                 (">", "dist/out.js", false)
             ]
         );
+
+        // Exhaust the recovery budget too, then check short output paths still
+        // resolve as command arguments, assignment values, and redirects.
+        let mut src = format!("A={}", "x".repeat(4096));
+        for _ in 0..17 {
+            src.push_str("; echo $A");
+        }
+        for _ in 0..17 {
+            src.push_str("; B=$A");
+        }
+        src.push_str("; D=dist; O=$D/out.js; esbuild in.js --outfile=$O > $O");
+        let r = p(&src);
+        assert!(r.expansion_budget_exhausted);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.argv[2].text, "--outfile=dist/out.js");
+        assert!(!c.argv[2].dynamic);
+        assert_eq!(c.redirects[0].target.text, "dist/out.js");
+        assert!(!c.redirects[0].target.dynamic);
     }
 
     /// Array elements run in nested lexers, but they spend the same per-parse

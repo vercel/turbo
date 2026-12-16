@@ -177,3 +177,63 @@ fn an_exhausted_nested_script_budget_keeps_a_sibling_fixture_input() {
         ["apps/web/lib/entry.test.js"]
     );
 }
+
+#[test]
+fn an_exhausted_recovery_budget_keeps_output_arguments() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["packages/*","apps/*"]}"#,
+    );
+    write(r, "turbo.json", r#"{"tasks":{"generate":{},"test":{}}}"#);
+    let mut script = format!("A={}", "x".repeat(4096));
+    // Exhaust the main argument budget, then the recovery budget, while the
+    // output path variable remains short enough to resolve.
+    for _ in 0..17 {
+        script.push_str("; echo $A");
+    }
+    for _ in 0..17 {
+        script.push_str("; B=$A");
+    }
+    script.push_str("; D=dist; O=$D/out.js; esbuild src/index.js --outfile=$O");
+    let package = serde_json::json!({
+        "name": "@acme/app",
+        "version": "1.0.0",
+        "scripts": { "generate": script }
+    });
+    write(
+        r,
+        "packages/app/package.json",
+        &serde_json::to_string(&package).unwrap(),
+    );
+    write(r, "packages/app/src/index.js", "export const value = 1;\n");
+    write(
+        r,
+        "packages/app/dist/out.js",
+        "module.exports = { value: 1 };\n",
+    );
+    write(
+        r,
+        "apps/web/package.json",
+        r#"{"name":"web","private":true,"scripts":{"test":"jest"}}"#,
+    );
+    write(r, "apps/web/jest.config.js", "module.exports = {};\n");
+    write(
+        r,
+        "apps/web/lib/entry.test.js",
+        "const { value } = require('../../../packages/app/dist/out.js');\ntest('value', () => \
+         expect(value).toBe(1));\n",
+    );
+    write(
+        r,
+        ".github/workflows/ci.yml",
+        "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pnpm \
+         --filter @acme/app generate\n      - run: pnpm --filter web test\n",
+    );
+    assert_eq!(
+        selected(r, "packages/app/src/index.js"),
+        ["apps/web/lib/entry.test.js"]
+    );
+}
