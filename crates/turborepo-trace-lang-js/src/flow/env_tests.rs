@@ -411,6 +411,20 @@ fn division_after_contextual_keyword_does_not_hide_environment_facts() {
             .collect::<Vec<_>>(),
         [("DATA_FILE".to_owned(), vec![lit("data.json")])]
     );
+
+    // TypeScript generic type arguments end in `>`, which the lexer also
+    // treats as a regex-allowing predecessor.
+    let src = "type box<T> = number; const n = 8 as box<number> / 2, y = \"a/b\", cfg = { \
+               DATA_FILE: \"data.json\" };\n";
+    assert!(super::env::may_have_facts(src.as_bytes(), Dialect::TS));
+    let fs = facts("generic-division.ts", src);
+    assert_eq!(
+        sets(&fs)
+            .into_iter()
+            .map(|(n, _, v)| (n, v.alts))
+            .collect::<Vec<_>>(),
+        [("DATA_FILE".to_owned(), vec![lit("data.json")])]
+    );
 }
 
 /// Facts are off without the scan option, and for declaration files.

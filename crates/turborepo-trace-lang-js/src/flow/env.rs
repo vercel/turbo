@@ -1227,7 +1227,7 @@ impl<'s> Significant<'s> {
                 break;
             }
             if token.kind == TokKind::Regex
-                && (self.last == Some(b'}')
+                && (matches!(self.last, Some(b'}' | b'>'))
                     || matches!(token.prev_kw, Kw::Of | Kw::Await | Kw::Yield))
             {
                 self.after_ambiguous_regex = true;
