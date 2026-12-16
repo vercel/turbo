@@ -128,6 +128,92 @@ fn probes_pin_toolchain_selection_and_forbid_downloads() {
     assert_eq!(fs::read_to_string(cargo_env).unwrap().trim(), "0");
 }
 
+#[test]
+fn rust_commit_dates_do_not_identify_dated_toolchains() {
+    let version = Version::parse("1.98.0-nightly+2026-07-03").unwrap();
+    assert!(matches_rust_prerelease(&version, "nightly", None));
+    assert!(!matches_rust_prerelease(
+        &version,
+        "nightly",
+        Some("2026-07-03")
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn dated_rust_channels_follow_the_probed_compiler_not_its_commit_date() {
+    use crate::{lock, rust_metadata::tests::fixture, rust_resolution};
+
+    for (name, pre) in [("nightly", "nightly"), ("beta", "beta.2")] {
+        let repo = tempfile::tempdir().unwrap();
+        let channel = format!("{name}-2026-07-03");
+        fs::write(repo.path().join("rust-toolchain"), &channel).unwrap();
+        let sources = Snapshot::capture_with(
+            repo.path(),
+            lock::Ecosystems {
+                rust: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let manifest = fixture(&format!("1.98.0-{pre}"), "2026-07-03");
+        let tool = rust_resolution::resolve(
+            &sources.rust_toolchain().unwrap().unwrap(),
+            manifest.as_bytes(),
+        )
+        .unwrap();
+        let lock = Lock::new(lock::Document {
+            schema_version: lock::SCHEMA_VERSION,
+            tools: BTreeMap::from([("rust".into(), tool)]),
+        })
+        .unwrap();
+        let bin = repo.path();
+        write_stub(bin, "cargo", "echo 'cargo 1.98.0'");
+        write_stub(
+            bin,
+            "rustup",
+            &format!("echo '{channel}-x86_64-unknown-linux-gnu'"),
+        );
+        let probe = |selected: &str, release: &str| {
+            write_stub(
+                bin,
+                "rustc",
+                &format!(
+                    r#"
+                test "$RUSTUP_AUTO_INSTALL" = 0 || exit 1
+                case "$*" in
+                    --version*) echo 'rustc 1.98.0-{release} (c397dae80 2026-07-02)'
+                                echo 'host: x86_64-unknown-linux-gnu' ;;
+                    '--print sysroot') echo '/rustup/toolchains/{selected}-x86_64-unknown-linux-gnu' ;;
+                    *) exit 1 ;;
+                esac"#
+                ),
+            );
+            probe_rust(Some(bin.as_os_str()), &[]).unwrap()
+        };
+        let record = probe(&channel, pre);
+        validate_rust(&record, &sources, &lock).unwrap();
+        verify_recorded(HostTool::Rust, &record).unwrap();
+        let wrong_date = probe(&format!("{name}-2026-07-04"), pre);
+        assert!(matches!(
+            verify_recorded(HostTool::Rust, &record),
+            Err(Error::RecordedDrifted { .. })
+        ));
+        for wrong in [
+            wrong_date,
+            probe(name, pre),
+            probe(&channel, "dev"),
+            probe(&format!("{channel}-other-host"), pre),
+            probe("custom", &format!("{pre}+{channel}")),
+        ] {
+            assert!(matches!(
+                validate_rust(&wrong, &sources, &lock),
+                Err(Error::Incompatible { .. })
+            ));
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn probes_and_verifies_host_node_python_go_rust_and_detects_drift() {
