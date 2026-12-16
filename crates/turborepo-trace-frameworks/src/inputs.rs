@@ -773,7 +773,12 @@ impl TestDiscovery {
                 }
             };
             if !crate::fsx::walk_files(r, &mut visit) {
-                crate::fsx::walk_files_dedup(r, &mut |d| m.excludes_below(d), &mut visit);
+                crate::fsx::walk_files_dedup(
+                    r,
+                    &mut |d| m.excludes_below(d),
+                    &mut |d| m.include_rank(d),
+                    &mut visit,
+                );
             }
         }
         out.sort();
@@ -828,7 +833,30 @@ impl DiscoveryMatcher<'_> {
             })
     }
 
-    fn candidate(&self, path: &Path) -> Option<(String, Option<String>)> {
+    fn include_rank(&self, dir: &Path) -> Option<usize> {
+        let Some((abs, rel)) = self.subject(dir) else {
+            return Some(0);
+        };
+        let mut best: Option<usize> = None;
+        for (raw, p) in self.d.include.iter().zip(&self.include) {
+            let rank = match raw {
+                TestPattern::Glob(glob) => {
+                    let subject = match (p.is_glob(), &rel) {
+                        (true, Some(r)) => r.as_str(),
+                        _ => abs.as_str(),
+                    };
+                    crate::pattern::prefix_rank(glob, subject)
+                }
+                TestPattern::Regex(_) => Some(0),
+            };
+            if let Some(r) = rank {
+                best = Some(best.map_or(r, |b: usize| b.max(r)));
+            }
+        }
+        best
+    }
+
+    fn subject(&self, path: &Path) -> Option<(String, Option<String>)> {
         if !self.d.roots.iter().any(|r| path.starts_with(r)) {
             return None;
         }
@@ -847,18 +875,23 @@ impl DiscoveryMatcher<'_> {
         if abs[from..].contains("/node_modules/") {
             return None;
         }
-        if !self.d.extensions.is_empty() {
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            if !self.d.extensions.iter().any(|e| e == ext) {
-                return None;
-            }
-        }
         let rel = self
             .d
             .glob_base
             .as_ref()
             .and_then(|b| path.strip_prefix(b).ok())
             .map(|r| r.to_string_lossy().into_owned());
+        Some((abs, rel))
+    }
+
+    fn candidate(&self, path: &Path) -> Option<(String, Option<String>)> {
+        let (abs, rel) = self.subject(path)?;
+        if !self.d.extensions.is_empty() {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+            if !self.d.extensions.iter().any(|e| e == ext) {
+                return None;
+            }
+        }
         Some((abs, rel))
     }
 
@@ -982,6 +1015,45 @@ mod tests {
             tests
                 .iter()
                 .any(|p| { p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts") }),
+            "{tests:?}"
+        );
+    }
+
+    #[test]
+    fn enumerate_keeps_an_include_only_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob("**/b/third/**/*.test.ts".into())],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
             "{tests:?}"
         );
     }

@@ -1141,18 +1141,30 @@ pub fn walk_real_dirs(root: &Path, f: &mut dyn FnMut(&Path)) {
 pub fn walk_files_dedup(
     root: &Path,
     prune: &mut dyn FnMut(&Path) -> bool,
+    rank: &mut dyn FnMut(&Path) -> Option<usize>,
     f: &mut dyn FnMut(&Path),
 ) {
     fn go(
         dir: &Path,
         depth: usize,
-        seen: &mut std::collections::HashSet<PathBuf>,
+        seen: &mut std::collections::HashMap<PathBuf, usize>,
         prune: &mut dyn FnMut(&Path) -> bool,
+        rank: &mut dyn FnMut(&Path) -> Option<usize>,
         f: &mut dyn FnMut(&Path),
     ) {
-        if depth > MAX_DEPTH || !seen.insert(real_dir(dir)) {
+        if depth > MAX_DEPTH {
             return;
         }
+        let Some(rk) = rank(dir) else {
+            return;
+        };
+        let real = real_dir(dir);
+        if let Some(prev) = seen.get(&real)
+            && *prev >= rk
+        {
+            return;
+        }
+        seen.insert(real, rk);
         let Some(entries) = entries(dir) else {
             return;
         };
@@ -1161,7 +1173,7 @@ pub fn walk_files_dedup(
                 if skip_dir(&name_of(&e.path)) || prune(&e.path) {
                     continue;
                 }
-                go(&e.path, depth + 1, seen, prune, f);
+                go(&e.path, depth + 1, seen, prune, rank, f);
             } else {
                 f(&e.path);
             }
@@ -1171,8 +1183,8 @@ pub fn walk_files_dedup(
         return;
     }
     listed(root, "**");
-    let mut seen = std::collections::HashSet::new();
-    go(root, 0, &mut seen, prune, f);
+    let mut seen = std::collections::HashMap::new();
+    go(root, 0, &mut seen, prune, rank, f);
 }
 
 /// Calls `f` for every directory under `root` (including `root`), following
@@ -1182,25 +1194,37 @@ pub fn walk_files_dedup(
 pub fn walk_dirs_dedup(
     root: &Path,
     prune: &mut dyn FnMut(&Path) -> bool,
+    rank: &mut dyn FnMut(&Path) -> Option<usize>,
     f: &mut dyn FnMut(&Path),
 ) {
     fn go(
         dir: &Path,
         depth: usize,
-        seen: &mut std::collections::HashSet<PathBuf>,
+        seen: &mut std::collections::HashMap<PathBuf, usize>,
         prune: &mut dyn FnMut(&Path) -> bool,
+        rank: &mut dyn FnMut(&Path) -> Option<usize>,
         f: &mut dyn FnMut(&Path),
     ) {
-        if depth > MAX_DEPTH || !seen.insert(real_dir(dir)) {
+        if depth > MAX_DEPTH {
             return;
         }
+        let Some(rk) = rank(dir) else {
+            return;
+        };
+        let real = real_dir(dir);
+        if let Some(prev) = seen.get(&real)
+            && *prev >= rk
+        {
+            return;
+        }
+        seen.insert(real, rk);
         f(dir);
         let Some(entries) = entries(dir) else {
             return;
         };
         for e in entries {
             if e.dir && !skip_dir(&name_of(&e.path)) && !prune(&e.path) {
-                go(&e.path, depth + 1, seen, prune, f);
+                go(&e.path, depth + 1, seen, prune, rank, f);
             }
         }
     }
@@ -1208,8 +1232,8 @@ pub fn walk_dirs_dedup(
         return;
     }
     listed(root, "**");
-    let mut seen = std::collections::HashSet::new();
-    go(root, 0, &mut seen, prune, f);
+    let mut seen = std::collections::HashMap::new();
+    go(root, 0, &mut seen, prune, rank, f);
 }
 
 /// Calls `f` for every real file under `root` without following symbolic links

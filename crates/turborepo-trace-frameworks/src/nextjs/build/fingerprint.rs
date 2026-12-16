@@ -815,8 +815,19 @@ fn app_dir(build: &NextBuild) -> Option<String> {
     }
 }
 
-/// The files under `<project>/public` with their content hashes.
-fn public_files(build: &NextBuild) -> BTreeMap<String, String> {
+pub(crate) const PUBLIC_INCOMPLETE_NOTE: &str =
+    "public/ file enumeration was incomplete: a symbolic-link fanout exhausted the walk budget";
+
+impl Fingerprint {
+    /// Whether the `public/` map may be missing URL spellings.
+    pub fn public_incomplete(&self) -> bool {
+        self.notes.iter().any(|n| n == PUBLIC_INCOMPLETE_NOTE)
+    }
+}
+
+/// The files under `<project>/public` with their content hashes, and whether
+/// the walk was complete.
+fn public_files(build: &NextBuild) -> (BTreeMap<String, String>, bool) {
     let dir = build.project.join("public");
     let mut out = BTreeMap::new();
     let mut visit = |p: &std::path::Path| {
@@ -828,16 +839,18 @@ fn public_files(build: &NextBuild) -> BTreeMap<String, String> {
             out.insert(rel, hash_hex(&bytes));
         }
     };
-    if !crate::fsx::walk_files(&dir, &mut visit) {
-        crate::fsx::walk_real_files(&dir, &mut visit);
+    let complete = crate::fsx::walk_files(&dir, &mut visit);
+    if !complete {
+        crate::fsx::walk_files_dedup(&dir, &mut |_| false, &mut |_| Some(0), &mut visit);
     }
-    out
+    (out, complete)
 }
 
 /// Fingerprints `build`.
 pub fn fingerprint(build: &NextBuild, opts: &FingerprintOptions) -> Fingerprint {
     let per_module =
         !opts.whole_chunks && build.bundler == Bundler::Turbopack && super::modules::AVAILABLE;
+    let (public, public_complete) = public_files(build);
     let mut cx = Ctx {
         build,
         opts,
@@ -847,6 +860,9 @@ pub fn fingerprint(build: &NextBuild, opts: &FingerprintOptions) -> Fingerprint 
         refs: HashMap::new(),
         notes: build.warnings.iter().cloned().collect(),
     };
+    if !public_complete {
+        cx.notes.insert(PUBLIC_INCOMPLETE_NOTE.to_string());
+    }
     if per_module {
         cx.split_chunks();
     }
@@ -943,7 +959,7 @@ pub fn fingerprint(build: &NextBuild, opts: &FingerprintOptions) -> Fingerprint 
             .iter()
             .find(|g| g.name == "middleware")
             .map(|g| g.matchers.clone()),
-        public: public_files(build),
+        public,
         notes: cx.notes.into_iter().collect(),
     }
 }

@@ -422,7 +422,14 @@ impl Workspace {
                         (e == "**" || e.ends_with("/**")) && crate::glob::matches(e, &probe)
                     })
                 };
-                fsx::walk_dirs_dedup(&base, &mut prune, &mut visit);
+                let mut rank = |d: &Path| {
+                    let Ok(rel) = d.strip_prefix(root) else {
+                        return Some(0);
+                    };
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    crate::glob::prefix_rank(pat, &rel)
+                };
+                fsx::walk_dirs_dedup(&base, &mut prune, &mut rank, &mut visit);
             }
         }
         Workspace::from_roots(root, rels)

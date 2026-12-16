@@ -248,3 +248,47 @@ mod tests {
         assert_eq!(split_static_prefix("./src/*"), ("src", "*"));
     }
 }
+
+/// How many leading segments of `pattern` can be matched by `rel` as a prefix
+/// of some descendant path (higher is more specific). `None` when `rel` is
+/// incompatible with the pattern's anchored prefix.
+pub fn prefix_rank(pattern: &str, rel: &str) -> Option<usize> {
+    expand_braces(pattern)
+        .iter()
+        .filter_map(|pat| prefix_rank_one(pat.strip_prefix("./").unwrap_or(pat), rel))
+        .max()
+}
+
+fn prefix_rank_one(pattern: &str, rel: &str) -> Option<usize> {
+    let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let rel: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    let n = pat.len();
+    let mut states = vec![false; n + 1];
+    states[0] = true;
+    let close = |states: &mut Vec<bool>| {
+        let mut i = 0;
+        while i < n {
+            if states[i] && pat[i] == "**" {
+                states[i + 1] = true;
+            }
+            i += 1;
+        }
+    };
+    close(&mut states);
+    for seg in rel {
+        let mut next = vec![false; n + 1];
+        for j in 0..=n {
+            if !states[j] {
+                continue;
+            }
+            if j < n && pat[j] == "**" {
+                next[j] = true;
+            } else if j < n && matches(pat[j], seg) {
+                next[j + 1] = true;
+            }
+        }
+        close(&mut next);
+        states = next;
+    }
+    states.iter().rposition(|&x| x)
+}
