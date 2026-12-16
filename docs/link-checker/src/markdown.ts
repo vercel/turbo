@@ -56,14 +56,160 @@ const getAllMdxFilePaths = async (): Promise<string[]> => {
   );
 };
 
+type JsxTag = {
+  kind: "open" | "close" | "self-closing";
+  start: number;
+  end: number;
+};
+
+const NO_CLOSING_BRACKET = "no-closing-bracket";
+
+const isUpper = (char: string | undefined): boolean =>
+  typeof char === "string" && char >= "A" && char <= "Z";
+
+const isWordChar = (char: string | undefined): boolean =>
+  typeof char === "string" &&
+  ((char >= "a" && char <= "z") ||
+    (char >= "A" && char <= "Z") ||
+    (char >= "0" && char <= "9") ||
+    char === "_");
+
+const isWhitespace = (char: string | undefined): boolean =>
+  typeof char === "string" && /\s/.test(char);
+
+// Reads one JSX tag starting at `start`, looking no further than its closing
+// `>`. Unmatched tags are left in place instead of rescanning the rest of the
+// heading, so many unmatched tags cost linear time. Returns
+// `NO_CLOSING_BRACKET` when no `>` follows, which means no later tag can form.
+const parseJsxTag = (
+  text: string,
+  start: number
+): JsxTag | typeof NO_CLOSING_BRACKET | undefined => {
+  if (text[start + 1] === "/") {
+    if (!isUpper(text[start + 2])) {
+      return undefined;
+    }
+    let cursor = start + 3;
+    while (isWordChar(text[cursor])) {
+      cursor++;
+    }
+    return text[cursor] === ">"
+      ? { kind: "close", start, end: cursor + 1 }
+      : undefined;
+  }
+
+  if (!isUpper(text[start + 1])) {
+    return undefined;
+  }
+
+  let cursor = start + 2;
+  while (isWordChar(text[cursor])) {
+    cursor++;
+  }
+
+  if (text[cursor] === ">") {
+    return { kind: "open", start, end: cursor + 1 };
+  }
+  if (text[cursor] === "/" && text[cursor + 1] === ">") {
+    return { kind: "self-closing", start, end: cursor + 2 };
+  }
+  if (!isWhitespace(text[cursor])) {
+    return undefined;
+  }
+
+  let end = cursor + 1;
+  while (end < text.length && text[end] !== ">") {
+    end++;
+  }
+  if (end === text.length) {
+    return NO_CLOSING_BRACKET;
+  }
+
+  return {
+    kind: text[end - 1] === "/" ? "self-closing" : "open",
+    start,
+    end: end + 1
+  };
+};
+
+const tokenizeJsxTags = (text: string): JsxTag[] => {
+  const tags: JsxTag[] = [];
+  let searchFrom = 0;
+
+  while (searchFrom < text.length) {
+    const start = text.indexOf("<", searchFrom);
+    if (start === -1) {
+      break;
+    }
+
+    const tag = parseJsxTag(text, start);
+    if (tag === NO_CLOSING_BRACKET) {
+      break;
+    }
+    if (tag === undefined) {
+      searchFrom = start + 1;
+      continue;
+    }
+
+    tags.push(tag);
+    searchFrom = tag.end;
+  }
+
+  return tags;
+};
+
 // Strips JSX components from heading text so slugs match the rendered output.
 // The link checker parses raw markdown (not MDX), so JSX tags like
 // <ExperimentalBadge>Experimental</ExperimentalBadge> appear as text.
-const stripJsxComponents = (text: string): string =>
-  text
-    .replace(/<[A-Z]\w*(?:\s[^>]*)?>[\s\S]*?<\/[A-Z]\w*>/g, "")
-    .replace(/<[A-Z]\w*(?:\s[^>]*)?\/>/g, "")
-    .trim();
+const stripJsxComponents = (text: string): string => {
+  const tags = tokenizeJsxTags(text);
+
+  const nextClosingTag: Array<number | undefined> = [];
+  let closestClosingTag: number | undefined;
+  for (let index = tags.length - 1; index >= 0; index--) {
+    nextClosingTag[index] = closestClosingTag;
+    if (tags[index].kind === "close") {
+      closestClosingTag = index;
+    }
+  }
+
+  let stripped = "";
+  let cursor = 0;
+  let index = 0;
+  while (index < tags.length) {
+    const tag = tags[index];
+
+    if (tag.start < cursor) {
+      index++;
+      continue;
+    }
+
+    if (tag.kind === "self-closing") {
+      stripped += text.slice(cursor, tag.start);
+      cursor = tag.end;
+      index++;
+      continue;
+    }
+
+    if (tag.kind === "close") {
+      index++;
+      continue;
+    }
+
+    const closingTagIndex = nextClosingTag[index];
+    if (closingTagIndex === undefined) {
+      index++;
+      continue;
+    }
+
+    stripped += text.slice(cursor, tag.start);
+    cursor = tags[closingTagIndex].end;
+    index = closingTagIndex + 1;
+  }
+  stripped += text.slice(cursor);
+
+  return stripped.trim();
+};
 
 // Returns the slugs of all headings in a tree
 const getHeadingsFromMarkdownTree = (
