@@ -774,6 +774,9 @@ impl Lexer {
                                 match n {
                                     Some('\n') => self.i += 2,
                                     Some(c @ ('$' | '`' | '"' | '\\')) => {
+                                        if c == '$' {
+                                            w.escaped_dollar = true;
+                                        }
                                         w.text.push(c);
                                         self.i += 2;
                                     }
@@ -797,6 +800,9 @@ impl Lexer {
                     match self.peek_at(1) {
                         Some('\n') => self.i += 2,
                         Some(c) => {
+                            if c == '$' {
+                                w.escaped_dollar = true;
+                            }
                             w.text.push(c);
                             self.i += 2;
                         }

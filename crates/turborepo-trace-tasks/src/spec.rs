@@ -1227,6 +1227,10 @@ pub struct Word {
     /// ([`Word::written_path`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub explicit: bool,
+    /// The source escaped a `$`, so the word carries a literal dollar sign for
+    /// a child shell rather than an outer-shell expansion.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub escaped_dollar: bool,
 }
 
 impl Word {
@@ -1237,6 +1241,7 @@ impl Word {
             glob: false,
             dynamic: false,
             explicit: true,
+            escaped_dollar: false,
         }
     }
 

@@ -416,6 +416,7 @@ fn outer_expand_source(s: &str, env: &Env) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'$' {
+            let mut default_value: Option<&str> = None;
             let (name, end) = if bytes.get(i + 1) == Some(&b'{') {
                 let start = i + 2;
                 let mut j = start;
@@ -424,6 +425,19 @@ fn outer_expand_source(s: &str, env: &Env) -> String {
                 }
                 if bytes.get(j) == Some(&b'}') && j > start {
                     (&s[start..j], j + 1)
+                } else if j > start
+                    && bytes.get(j) == Some(&b':')
+                    && bytes.get(j + 1) == Some(&b'-')
+                {
+                    let dstart = j + 2;
+                    match bytes[dstart..].iter().position(|&b| b == b'}') {
+                        Some(rel) => {
+                            let close = dstart + rel;
+                            default_value = Some(&s[dstart..close]);
+                            (&s[start..j], close + 1)
+                        }
+                        None => ("", i),
+                    }
                 } else {
                     ("", i)
                 }
@@ -439,13 +453,20 @@ fn outer_expand_source(s: &str, env: &Env) -> String {
                     ("", i)
                 }
             };
-            if !name.is_empty()
-                && let Some(value) = env.get(name)
-                && out.len().saturating_add(value.len()) <= CAP
-            {
-                out.push_str(value);
-                i = end;
-                continue;
+            if !name.is_empty() {
+                let value = match (env.get(name), default_value) {
+                    (Some(v), Some(d)) if v.is_empty() => Some(d),
+                    (Some(v), _) => Some(v.as_str()),
+                    (None, Some(d)) => Some(d),
+                    (None, None) => None,
+                };
+                if let Some(value) = value
+                    && out.len().saturating_add(value.len()) <= CAP
+                {
+                    out.push_str(value);
+                    i = end;
+                    continue;
+                }
             }
         }
         let Some(c) = s[i..].chars().next() else {
@@ -660,7 +681,7 @@ impl Recognizer for ShellScript {
                         child_env.remove(k);
                     }
                 }
-                let outer_interpolation = w.dynamic && known.is_none();
+                let outer_interpolation = w.dynamic && known.is_none() && !w.escaped_dollar;
                 let source = match known {
                     Some(value) => std::borrow::Cow::Borrowed(value.as_str()),
                     None if outer_interpolation => std::borrow::Cow::Owned(outer_expand_source(
@@ -1102,6 +1123,25 @@ mod tests {
         );
         let big = format!("node gen.js --pad={} > dist/out.js", "x".repeat(70_000));
         let out = run(&format!("SCRIPT='{big}'; bash -c \"set -e; $SCRIPT\""));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(&format!("CMD='{big}'; bash -c \"${{CMD:-}}\""));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(&format!(
+            "PAD={}; OUT=dist bash -c \"node gen.js --pad=$PAD > \\$OUT/out.js\"",
+            "x".repeat(4200)
+        ));
         assert!(
             out.outputs
                 .iter()
