@@ -693,5 +693,19 @@ mod tests {
             "{:?}",
             out.outputs
         );
+
+        let script = format!("CMD='{command}'; concurrently \"${{CMD-}}\"");
+        let parsed = shell::parse(&script, root, &env);
+        let mut out = TaskSpec::default();
+        for c in &parsed.commands {
+            registry().recognize(c, &cx, &mut out);
+        }
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
     }
 }

@@ -424,7 +424,7 @@ fn outer_expand_source(s: &str, env: &Env, escaped: &[usize], child_env: Option<
                 i += 1;
                 continue;
             }
-            let mut default_value: Option<&str> = None;
+            let mut default_value: Option<(&str, bool)> = None;
             let (name, end) = if bytes.get(i + 1) == Some(&b'{') {
                 let start = i + 2;
                 let mut j = start;
@@ -441,7 +441,17 @@ fn outer_expand_source(s: &str, env: &Env, escaped: &[usize], child_env: Option<
                     match bytes[dstart..].iter().position(|&b| b == b'}') {
                         Some(rel) => {
                             let close = dstart + rel;
-                            default_value = Some(&s[dstart..close]);
+                            default_value = Some((&s[dstart..close], true));
+                            (&s[start..j], close + 1)
+                        }
+                        None => ("", i),
+                    }
+                } else if j > start && bytes.get(j) == Some(&b'-') {
+                    let dstart = j + 1;
+                    match bytes[dstart..].iter().position(|&b| b == b'}') {
+                        Some(rel) => {
+                            let close = dstart + rel;
+                            default_value = Some((&s[dstart..close], false));
                             (&s[start..j], close + 1)
                         }
                         None => ("", i),
@@ -463,9 +473,9 @@ fn outer_expand_source(s: &str, env: &Env, escaped: &[usize], child_env: Option<
             };
             if !name.is_empty() {
                 let value = match (env.get(name), default_value) {
-                    (Some(v), Some(d)) if v.is_empty() => Some(d),
+                    (Some(v), Some((d, true))) if v.is_empty() => Some(d),
                     (Some(v), _) => Some(v.as_str()),
-                    (None, Some(d)) => Some(d),
+                    (None, Some((d, _))) => Some(d),
                     (None, None) => None,
                 };
                 if let Some(value) = value
@@ -704,22 +714,20 @@ impl Recognizer for ShellScript {
                         child_env.remove(k);
                     }
                 }
-                let escaped = !w.escaped_dollars.is_empty();
                 let outer_interpolation = w.dynamic && known.is_none();
-                let source =
-                    match known {
-                        Some(value) => std::borrow::Cow::Borrowed(value.as_str()),
-                        None if outer_interpolation => std::borrow::Cow::Owned(
-                            recover_word_source(w, outer_env, escaped.then_some(&child_env)),
-                        ),
-                        None => blank_odd_whitespace(&w.text),
-                    };
-                let parse_env = if outer_interpolation && !escaped {
-                    outer_env
-                } else {
-                    &child_env
+                let source = match known {
+                    Some(value) => std::borrow::Cow::Borrowed(value.as_str()),
+                    None if outer_interpolation => {
+                        std::borrow::Cow::Owned(recover_word_source(w, outer_env, Some(&child_env)))
+                    }
+                    None => blank_odd_whitespace(&w.text),
                 };
-                let parsed = shell::parse(&source, &cmd.cwd, parse_env);
+                // The child shell expands what recovery leaves for it: escaped
+                // references and references introduced by an outer variable's
+                // value, alongside the command-prefix environment. Unset outer
+                // names that only the child environment defines were already
+                // removed by recovery, as the outer shell would have done.
+                let parsed = shell::parse(&source, &cmd.cwd, &child_env);
                 if parsed.expansion_budget_exhausted {
                     out.membership(
                         cx.repo_root.to_path_buf(),
@@ -1155,6 +1163,25 @@ mod tests {
             out.outputs
         );
         let out = run(&format!("CMD='{big}'; bash -c \"${{CMD:-}}\""));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(&format!("CMD='{big}'; bash -c \"${{CMD-}}\""));
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(&format!(
+            "CMD='node gen.js --pad={} > \"$OUT/out.js\"'; OUT=dist bash -c \"set -e; $CMD\"",
+            "x".repeat(4200)
+        ));
         assert!(
             out.outputs
                 .iter()
