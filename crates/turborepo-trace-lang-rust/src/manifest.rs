@@ -389,7 +389,10 @@ impl Manifest {
             // no doctests.
             let doctestable = decl.proc_macro
                 || decl.crate_type.is_empty()
-                || decl.crate_type.iter().any(|k| k == "lib" || k == "rlib" || k == "proc-macro");
+                || decl
+                    .crate_type
+                    .iter()
+                    .any(|k| k == "lib" || k == "rlib" || k == "proc-macro");
             out.push(CrateTarget {
                 kind: TargetKind::Lib,
                 name: decl

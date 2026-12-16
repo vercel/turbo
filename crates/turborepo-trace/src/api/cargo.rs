@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -122,6 +122,22 @@ struct TestRoot {
     /// Whether `cargo test` runs tests of this root (a test harness or
     /// doctests), as opposed to a target it only compiles, such as an example.
     tested: bool,
+    /// Whether the target root is below its owning package's directory, where
+    /// the `cargo-test` adapter discovers tests. A root outside its package is
+    /// not traced for that package even when another package's discovery
+    /// happens to cover the same file.
+    in_package: bool,
+}
+
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<MetadataPackage>,
+}
+
+#[derive(Deserialize)]
+struct MetadataPackage {
+    id: String,
+    manifest_path: String,
 }
 
 pub(crate) struct TestPlan {
@@ -158,6 +174,33 @@ impl TestPlan {
             graph.version == 1 && !graph.roots.is_empty(),
             "unsupported or empty Cargo unit graph"
         );
+        let metadata_output = Command::new("cargo")
+            .current_dir(root)
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--no-deps",
+                "--offline",
+            ])
+            .output()
+            .context("could not ask Cargo for package metadata")?;
+        ensure!(
+            metadata_output.status.success(),
+            "Cargo package metadata unavailable: {}",
+            String::from_utf8_lossy(&metadata_output.stderr).trim()
+        );
+        let metadata: Metadata = serde_json::from_slice(&metadata_output.stdout)
+            .context("invalid Cargo package metadata")?;
+        let package_dirs: HashMap<String, PathBuf> = metadata
+            .packages
+            .into_iter()
+            .filter_map(|package| {
+                let manifest =
+                    turborepo_trace_core::fs::normalize(Path::new(&package.manifest_path));
+                manifest.parent().map(|dir| (package.id, dir.to_path_buf()))
+            })
+            .collect();
         let mut roots = HashMap::<String, Vec<_>>::new();
         let mut deps = BTreeMap::<String, BTreeSet<_>>::new();
         let path = |unit: &Unit| -> anyhow::Result<String> {
@@ -171,6 +214,12 @@ impl TestPlan {
             })?;
             Ok(turborepo_trace_core::fs::graph_path(path).into_owned())
         };
+        let in_package = |unit: &Unit| -> bool {
+            let src = turborepo_trace_core::fs::normalize(Path::new(&unit.target.src_path));
+            package_dirs
+                .get(&unit.pkg_id)
+                .is_some_and(|dir| src.starts_with(dir))
+        };
         for i in graph.roots {
             let unit = graph.units.get(i).context("invalid Cargo root")?;
             let name = members
@@ -183,6 +232,7 @@ impl TestPlan {
                 integration: binary,
                 requires_features: !unit.target.required_features.is_empty(),
                 tested: matches!(unit.mode.as_str(), "test" | "doctest"),
+                in_package: in_package(unit),
             });
         }
         for unit in &graph.units {
@@ -225,10 +275,12 @@ impl TestPlan {
         for (path, owners) in &self.roots {
             let n = node(path)?;
             // A build root (`cargo test` compiles examples) is no test: Cargo
-            // runs no test of it, so the inventory need not know it.
-            if owners.iter().any(|root| root.tested) {
+            // runs no test of it, so the inventory need not know it. Every
+            // owning package's test root must also be below its package
+            // directory, where the adapter discovers tests.
+            for root in owners.iter().filter(|root| root.tested) {
                 ensure!(
-                    inventory.contains(n),
+                    root.in_package && inventory.contains(n),
                     "Cargo test target {path} is not a test the trace knows; the selection cannot \
                      decide whether it is affected"
                 );

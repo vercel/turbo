@@ -164,7 +164,13 @@ fn temp_repo() -> (tempfile::TempDir, std::path::PathBuf) {
 /// `rel` under `crates/`, as a target path from a `crates/<member>` package.
 fn sibling_path(root: &Path, rel: &str, absolute: bool) -> String {
     if absolute {
-        root.join("crates").join(rel).display().to_string()
+        // The path is interpolated into a TOML double-quoted string, where a
+        // backslash starts an escape. Double it so Windows paths stay paths.
+        root.join("crates")
+            .join(rel)
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
     } else {
         format!("../{rel}")
     }
@@ -292,6 +298,43 @@ fn a_proc_macro_library_keeps_its_doctests() {
             ("lib-a".to_owned(), CargoTests::Package),
         ])),
         "a proc-macro library's doctests still run"
+    );
+}
+
+#[test]
+fn a_shared_target_outside_its_package_fails_open() {
+    let (_tmp, root) = temp_repo();
+    write(&root, "turbo.json", "{\"tasks\":{\"test\":{}}}\n");
+    write(
+        &root,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\nresolver = \"2\"\n",
+    );
+    write(
+        &root,
+        "crates/a/Cargo.toml",
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \
+         \"../b/src/lib.rs\"\n",
+    );
+    write(&root, "crates/a/fixture.txt", "a fixture\n");
+    write(
+        &root,
+        "crates/b/Cargo.toml",
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &root,
+        "crates/b/src/lib.rs",
+        "pub fn f() {}\n#[test]\nfn reads() {\n    let _ = \
+         std::fs::read_to_string(\"../a/fixture.txt\");\n}\n",
+    );
+    git(&root, &["init", "-q"]);
+    commit(&root, "base");
+    change(&root, "crates/a/fixture.txt", "changed\n");
+    assert_eq!(
+        selected(&root),
+        None,
+        "a package whose test root lies outside its directory must run the whole workspace test"
     );
 }
 
