@@ -154,14 +154,36 @@ fn discover_keeps_a_package_whose_only_matching_alias_is_replayed() {
     turborepo_trace_core::os::symlink("../actual", root.join("shared/nested")).unwrap();
     std::fs::create_dir_all(root.join("packages")).unwrap();
     for alias in ["a", "b", "c", "d"] {
-        turborepo_trace_core::os::symlink(
-            format!("../shared"),
-            root.join(format!("packages/{alias}")),
-        )
-        .unwrap();
+        turborepo_trace_core::os::symlink("../shared", root.join(format!("packages/{alias}")))
+            .unwrap();
     }
 
     let ws = discover(&root);
     let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
     assert!(ws.package("pkg").is_some(), "{found:?}");
+}
+
+#[test]
+fn discover_keeps_a_package_behind_a_second_sibling_replay_link() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    write(
+        &root,
+        "package.json",
+        r#"{"workspaces":["packages/**","!packages/a/**","!packages/b/first/**"]}"#,
+    );
+    package(&root, "actual/pkg", "sibling");
+    std::fs::create_dir_all(root.join("shared")).unwrap();
+    for sibling in ["first", "second"] {
+        turborepo_trace_core::os::symlink("../actual", root.join("shared").join(sibling)).unwrap();
+    }
+    std::fs::create_dir_all(root.join("packages")).unwrap();
+    for alias in ["a", "b"] {
+        turborepo_trace_core::os::symlink("../shared", root.join(format!("packages/{alias}")))
+            .unwrap();
+    }
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(ws.package("sibling").is_some(), "{found:?}");
 }

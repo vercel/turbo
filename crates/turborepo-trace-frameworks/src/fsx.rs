@@ -953,7 +953,7 @@ fn enters(e: &Entry, depth: usize, entered: &mut Entered) -> Enter {
 /// descendants. Links deeper than that are replayed at most
 /// [`MAX_REPLAYED_ROUTES_PER_TARGET`] times per target and depth across the
 /// walk, so alias graphs cannot multiply routes exponentially.
-const MAX_REPLAYED_ROUTES_PER_TARGET: u8 = 2;
+const MAX_REPLAYED_ROUTES_PER_TARGET: u8 = 1;
 
 fn replay(
     dir: &Path,
@@ -1001,16 +1001,19 @@ fn replay_inner(
                     }
                     _ => std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone()),
                 };
+                if nested_links == 0 {
+                    let mut branch = HashSet::new();
+                    truncated |= replay_inner(&e.path, depth + 1, dirs, 1, links, &mut branch, f);
+                    continue;
+                }
                 if !local.insert((real.clone(), depth + 1)) {
                     continue;
                 }
-                if nested_links >= 1 {
-                    let count = links.entry((real, depth + 1)).or_insert(0);
-                    if *count >= MAX_REPLAYED_ROUTES_PER_TARGET {
-                        continue;
-                    }
-                    *count += 1;
+                let count = links.entry((real, depth + 1)).or_insert(0);
+                if *count >= MAX_REPLAYED_ROUTES_PER_TARGET {
+                    continue;
                 }
+                *count += 1;
             }
             truncated |= replay_inner(
                 &e.path,
