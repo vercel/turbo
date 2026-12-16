@@ -281,21 +281,21 @@ fn resolve_selector_to_tasks(
     }
 
     if selector.include_dependents {
-        let dependents = engine.collect_task_dependents(&base_tasks);
+        let mut dependents = engine.collect_task_dependents(&base_tasks);
+        // The traversal includes its seeds. A matched task that is not a
+        // requested entrypoint may seed the search, but it is not selected as
+        // itself; the requested tasks that depend on it are.
+        for task in base_tasks.difference(&selected_base) {
+            dependents.remove(task);
+        }
         result.extend(dependents);
     }
 
     if selector.include_dependencies || selector.include_dependents {
         if selector.exclude_self {
-            // Remove the originally matched tasks, keeping only the
-            // traversed deps/dependents. Dependent expansion started from
-            // every matched task, so all of them count as self here.
-            let matched = if selector.include_dependents {
-                &base_tasks
-            } else {
-                &selected_base
-            };
-            for t in matched {
+            // Remove the originally matched requested tasks, keeping only the
+            // traversed deps/dependents.
+            for t in &selected_base {
                 result.remove(t);
             }
         } else {
@@ -2254,6 +2254,86 @@ version = "0.1.0""#
             selected.contains(&app_test),
             "the requested test task is selected through its changed dependency: {selected:?}"
         );
+    }
+
+    /// Regression: a changed task outside the requested entrypoints may seed
+    /// dependent expansion, but it must not itself become a command entrypoint.
+    #[tokio::test]
+    async fn git_range_dependents_do_not_select_unrequested_changed_tasks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let app_build = TaskId::new("app", "build");
+        let app_test = TaskId::new("app", "test");
+        let engine = make_engine(
+            &[
+                (app_build.clone(), def_with_inputs(&["src/**"], false)),
+                (app_test.clone(), def_with_inputs(&["tests/**"], false)),
+            ],
+            &[],
+        );
+        // Only `build`'s inputs changed, and no requested task depends on it.
+        let changed_files = fixed_changed_files(&["packages/app/src/index.ts"]);
+        let selector: TargetSelector = "...[main]".parse().unwrap();
+        let entrypoints = HashSet::from([app_test]);
+        let empty = HashSet::new();
+
+        let result = filter_cargo_task_graph(
+            engine,
+            &[selector],
+            &pkg_graph,
+            &changed_files,
+            root,
+            &empty,
+            Some(&entrypoints),
+            &empty,
+        );
+        let selected: HashSet<_> = result.task_ids().cloned().collect();
+
+        assert!(
+            selected.is_empty(),
+            "unrequested changed tasks must not become command entrypoints: {selected:?}"
+        );
+    }
+
+    /// Regression: dependent traversal can reach a requested task through an
+    /// unrequested changed task without selecting the changed task itself.
+    #[tokio::test]
+    async fn git_range_dependents_select_only_requested_entrypoints_from_matched_seeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let pkg_graph = make_pkg_graph(root, &["app"]).await;
+        let app_build = TaskId::new("app", "build");
+        let app_test = TaskId::new("app", "test");
+        let engine = make_engine(
+            &[
+                (app_build.clone(), def_with_inputs(&["src/**"], false)),
+                (app_test.clone(), def_with_inputs(&["tests/**"], false)),
+            ],
+            &[(app_test.clone(), app_build.clone())],
+        );
+        let changed_files = fixed_changed_files(&["packages/app/src/index.ts"]);
+        let selector: TargetSelector = "...[main]".parse().unwrap();
+        let entrypoints = HashSet::from([app_test.clone()]);
+        let context = super::TaskSelectorContext {
+            managed_setup: false,
+            global_deps: &[],
+            package_has_tag: &|_, _| false,
+            package_selections: &HashMap::new(),
+        };
+
+        let selected = super::resolve_selector_to_tasks(
+            &engine,
+            &selector,
+            &pkg_graph,
+            &changed_files,
+            root,
+            Some(&entrypoints),
+            &context,
+        )
+        .unwrap();
+
+        assert_eq!(selected, HashSet::from([app_test]));
     }
 
     #[tokio::test]
