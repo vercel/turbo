@@ -317,6 +317,33 @@ impl Lockfile for BunLockfile {
             .unwrap_or(crate::PackageSource::Registry)
     }
 
+    fn artifact_identity(&self, package: &crate::Package) -> Option<String> {
+        // `Package::key` is the entry's ident, which several lockfile keys can
+        // share, so resolve it to the entry the same way `all_dependencies`
+        // does. Overridden packages arrive here with the override entry's own
+        // ident, so they report the bytes the override installs.
+        let entry = self
+            .data
+            .packages
+            .get(self.key_to_entry.get(&package.key)?)?;
+        let registry = entry.registry.as_deref().unwrap_or_default();
+        let checksum = entry.checksum.as_deref().unwrap_or_default();
+        let integrity = entry.integrity.as_deref().unwrap_or_default();
+        if registry.is_empty() && checksum.is_empty() && integrity.is_empty() {
+            return None;
+        }
+        // Tarball URLs live in the ident and reach the identity as its version.
+        // What is left is the registry an entry came from, the checksum it must
+        // match, and (for git sources) the packed checkout's integrity. Lengths
+        // prefix the first two, since a registry URL can contain any separator
+        // and no set of these values may read back as a different set.
+        Some(format!(
+            "{registry_len}:{checksum_len}:{registry}{checksum}{integrity}",
+            registry_len = registry.len(),
+            checksum_len = checksum.len()
+        ))
+    }
+
     fn format_version(&self) -> Option<String> {
         Some(self.data.lockfile_version.to_string())
     }
