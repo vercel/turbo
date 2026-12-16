@@ -50,7 +50,7 @@ use turborepo_trace_core::UncertaintyKind;
 use turborepo_trace_frameworks::fsx;
 
 use self::{
-    dockerfile::{Args as DArgs, BuildVars, Instruction, substitute},
+    dockerfile::{Args as DArgs, BuildVars, Instruction, MAX_EXPANSION, VarBudget, substitute},
     ignore::{Ignore, clean},
 };
 use crate::{
@@ -224,9 +224,9 @@ fn local_sources(df: &dockerfile::Dockerfile) -> Vec<String> {
                 let mut w = source_words(ins);
                 w.pop();
                 for s in w {
-                    let (s, unk) = substitute(&s, &vars, df.escape);
-                    if unk.is_empty() && !is_url(&s) {
-                        let c = clean(&s);
+                    let e = substitute(&s, &vars, df.escape);
+                    if e.known() && !is_url(&e.text) {
+                        let c = clean(&e.text);
                         if !c.is_empty() {
                             out.push(c);
                         }
@@ -367,11 +367,12 @@ pub fn analyze(
         .map(|s| Ignore::parse(&s))
         .unwrap_or_default();
     a.ignore_files = ignore_files;
-    let cx = Cx {
+    let mut cx = Cx {
         ws,
         ctx: &ctx,
         ig: &ig,
         escape: df.escape,
+        vars: VarBudget::new(),
     };
     let mut global = BuildVars::new();
     let mut states: Vec<State> = Vec::new();
@@ -394,13 +395,19 @@ pub fn analyze(
             {
                 stage.alias = Some(n.to_ascii_lowercase());
             }
-            let mut gvars = global.clone();
-            for (k, v) in args {
-                if gvars.contains_key(k) {
-                    gvars.insert(k.clone(), v.clone());
+            let e = if args.is_empty() {
+                substitute(&image_raw, &global, df.escape)
+            } else {
+                let mut gvars = cx.copy_vars(&global);
+                for (k, v) in args {
+                    if gvars.contains_key(k) {
+                        cx.store(&mut gvars, k.clone(), v.clone());
+                    }
                 }
-            }
-            let (image, unk) = substitute(&image_raw, &gvars, df.escape);
+                substitute(&image_raw, &gvars, df.escape)
+            };
+            let computed = !e.known();
+            let image = e.text;
             let mut state = State {
                 workdir: "/".into(),
                 posix_shell: true,
@@ -413,8 +420,8 @@ pub fn analyze(
                 .position(|s| s.alias.as_deref() == Some(lower.as_str()))
             {
                 stage.deps.insert(j);
-                state = states[j].clone();
-            } else if !unk.is_empty() {
+                state = cx.copy_state(&states[j]);
+            } else if computed {
                 // A computed base: maybe an earlier stage.
                 stage.deps.extend(0..index);
                 stage.spec.tool("docker", image.clone());
@@ -440,9 +447,9 @@ pub fn analyze(
                     };
                     let v = match args.get(&k) {
                         Some(x) => x.clone(),
-                        None => v.map(|v| substitute(&v, &global, df.escape).0),
+                        None => v.and_then(|d| substitute(&d, &global, df.escape).arg_default()),
                     };
-                    global.insert(k, v);
+                    cx.store(&mut global, k, v);
                 }
             }
             continue;
@@ -462,12 +469,47 @@ struct Cx<'a> {
     ctx: &'a Path,
     ig: &'a Ignore,
     escape: char,
+    /// What build variables may still hold.
+    vars: VarBudget,
 }
 
 impl Cx<'_> {
+    /// Records `value` for `name`, or holds it unknown when the value is not
+    /// known or its bytes pass what build variables may hold.
+    fn store(&mut self, vars: &mut BuildVars, name: String, value: Option<String>) {
+        let value = value.filter(|v| self.vars.take(v.len()));
+        if let Some(old) = vars.insert(name, value).flatten() {
+            self.vars.refund(old.len());
+        }
+    }
+
+    /// A copy of `vars` whose known values fit the remaining budget: a stage
+    /// state is copied for every `FROM` that names it, so a copy pays for the
+    /// bytes it holds like a fresh assignment does.
+    fn copy_vars(&mut self, vars: &BuildVars) -> BuildVars {
+        let mut out = BuildVars::new();
+        for (name, value) in vars {
+            let value = match value {
+                Some(v) if self.vars.take(v.len()) => Some(v.clone()),
+                _ => None,
+            };
+            out.insert(name.clone(), value);
+        }
+        out
+    }
+
+    fn copy_state(&mut self, state: &State) -> State {
+        State {
+            vars: self.copy_vars(&state.vars),
+            workdir: state.workdir.clone(),
+            mounts: state.mounts.clone(),
+            posix_shell: state.posix_shell,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn instruction(
-        &self,
+        &mut self,
         ins: &Instruction,
         stage: &mut Stage,
         state: &mut State,
@@ -486,20 +528,19 @@ impl Cx<'_> {
                     let v = match args.get(&k) {
                         Some(x) => x.clone(),
                         None => match default {
-                            Some(d) => Some(substitute(&d, &state.vars, self.escape).0),
+                            Some(d) => substitute(&d, &state.vars, self.escape).arg_default(),
                             None => global.get(&k).cloned().flatten(),
                         },
                     };
-                    state.vars.insert(k, v);
+                    self.store(&mut state.vars, k, v);
                 }
             }
             "ENV" => {
                 if let DArgs::Shell(s) = &ins.args {
                     for (k, v) in dockerfile::env_pairs(s) {
-                        let (v, unk) = substitute(&v, &state.vars, self.escape);
-                        state
-                            .vars
-                            .insert(k, if unk.is_empty() { Some(v) } else { None });
+                        let e = substitute(&v, &state.vars, self.escape);
+                        let v = if e.known() { Some(e.text) } else { None };
+                        self.store(&mut state.vars, k, v);
                     }
                 }
             }
@@ -508,8 +549,8 @@ impl Cx<'_> {
                     DArgs::Shell(s) => s.trim().to_string(),
                     DArgs::Json(v) => v.first().cloned().unwrap_or_default(),
                 };
-                let (w, _) = substitute(&w, &state.vars, self.escape);
-                state.workdir = image_join(&state.workdir, &w);
+                let e = substitute(&w, &state.vars, self.escape);
+                state.workdir = image_join(&state.workdir, &e.text);
             }
             "SHELL" => {
                 if let DArgs::Json(v) = &ins.args {
@@ -531,7 +572,9 @@ impl Cx<'_> {
 
     /// `--from=x`: a stage dep or an image.
     fn stage_ref(&self, from: &str, stage: &mut Stage, state: &State, earlier: &[Stage]) {
-        let (f, unk) = substitute(from, &state.vars, self.escape);
+        let e = substitute(from, &state.vars, self.escape);
+        let computed = !e.known();
+        let f = e.text;
         let lower = f.to_ascii_lowercase();
         if let Some(j) = earlier
             .iter()
@@ -542,10 +585,10 @@ impl Cx<'_> {
             && n < earlier.len()
         {
             stage.deps.insert(n);
-        } else if !unk.is_empty() {
-            stage.deps.extend(0..earlier.len());
-            stage.spec.tool("docker", f);
         } else {
+            if computed {
+                stage.deps.extend(0..earlier.len());
+            }
             stage.spec.tool("docker", f);
         }
     }
@@ -564,29 +607,33 @@ impl Cx<'_> {
         let Some(dest_raw) = words.pop() else {
             return;
         };
-        let (dest, _) = substitute(&dest_raw, &state.vars, self.escape);
+        let dest = substitute(&dest_raw, &state.vars, self.escape).text;
         let dest_abs = image_join(&state.workdir, &dest);
         let excludes: Vec<String> = ins
             .flags_named("exclude")
             .into_iter()
-            .map(|e| substitute(e, &state.vars, self.escape).0)
+            .map(|e| substitute(e, &state.vars, self.escape).text)
             .collect();
         let many = words.len() > 1;
         for raw in &words {
-            let (s, unk) = substitute(raw, &state.vars, self.escape);
-            if !unk.is_empty() {
+            let e = substitute(raw, &state.vars, self.escape);
+            if !e.known() {
+                let unknown = if e.unknown.is_empty() {
+                    format!("an expansion past {MAX_EXPANSION} bytes")
+                } else {
+                    format!("unknown {}", e.unknown.join(", "))
+                };
                 stage.spec.uncertain(
                     UncertaintyKind::ComputedSpecifier,
                     format!(
-                        "{} source `{raw}` uses unknown {} (line {})",
-                        ins.keyword,
-                        unk.join(", "),
-                        ins.line
+                        "{} source `{raw}` uses {unknown} (line {})",
+                        ins.keyword, ins.line
                     ),
                 );
                 self.whole_context(&mut stage.spec, "computed COPY source");
                 continue;
             }
+            let s = e.text;
             if is_url(&s) || (ins.keyword == "ADD" && s.ends_with(".git") && s.contains(':')) {
                 stage.spec.tool("url", s);
                 continue;
@@ -668,16 +715,16 @@ impl Cx<'_> {
                 .or_else(|| kv.get("src"))
                 .copied()
                 .unwrap_or(".");
-            let (src, unk) = substitute(src, &state.vars, self.escape);
-            if !unk.is_empty() {
+            let e = substitute(src, &state.vars, self.escape);
+            if !e.known() {
                 stage.spec.uncertain(
                     UncertaintyKind::ComputedSpecifier,
-                    format!("RUN --mount source `{src}` (line {})", ins.line),
+                    format!("RUN --mount source `{}` (line {})", e.text, ins.line),
                 );
                 self.whole_context(&mut stage.spec, "computed RUN --mount source");
                 continue;
             }
-            let c = clean(&src);
+            let c = clean(&e.text);
             let path = fsx::join(self.ctx, &c);
             let reason = format!("RUN --mount {}", if c.is_empty() { "." } else { &c });
             stage.spec.memberships.extend(self.ig.memberships(
@@ -1609,6 +1656,88 @@ mod tests {
             a.runs
                 .iter()
                 .any(|r| r.report.program.as_deref() == Some("pnpm"))
+        );
+    }
+
+    /// `ENV A=$A$A` copies the previous value, so a short Dockerfile doubles it
+    /// again on every line: an assignment past what build variables may hold is
+    /// kept unknown instead of materialized.
+    #[test]
+    fn sequential_env_doubling_stops_at_the_value_budget() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let analyze_src = |src: &str| {
+            analyze(
+                &ws,
+                Path::new("/nonexistent-docker/Dockerfile"),
+                Some(src),
+                Some(Path::new("/nonexistent-docker")),
+                &BuildVars::new(),
+            )
+        };
+        let doubling = |var: &str, times: usize| {
+            let mut s = format!("ENV {var}=x\n");
+            for _ in 0..times {
+                s.push_str(&format!("ENV {var}=${var}${var}\n"));
+            }
+            s
+        };
+        let details = |src: &str| -> Vec<String> {
+            analyze_src(src).stages[0]
+                .spec
+                .uncertainties
+                .iter()
+                .map(|u| u.detail.chars().take(48).collect())
+                .collect()
+        };
+        let src = format!("FROM alpine\n{}COPY $A ./dst\n", doubling("A", 3));
+        let found = details(&src);
+        assert!(found.is_empty(), "{found:?}");
+        let src = format!("FROM alpine\n{}COPY $A ./dst\n", doubling("A", 24));
+        let found = details(&src);
+        assert!(
+            found
+                .iter()
+                .any(|d| d.starts_with("COPY source `$A` uses unknown A")),
+            "{found:?}"
+        );
+    }
+
+    /// The budget is the analysis's: values that each stay under the cap still
+    /// add up, and the ones past it are held unknown.
+    #[test]
+    fn the_value_budget_is_shared_by_the_variables() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let mut src = String::from("FROM alpine\n");
+        // 15 doublings reach 32 KiB: 40 of them pass the megabyte budget.
+        for i in 0..40 {
+            src.push_str(&format!("ENV V{i}=x\n"));
+            for _ in 0..15 {
+                src.push_str(&format!("ENV V{i}=$V{i}$V{i}\n"));
+            }
+        }
+        src.push_str("COPY $V0 ./dst\nCOPY $V39 ./dst\n");
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let details: Vec<String> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.chars().take(48).collect())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("COPY source `$V39` uses unknown V39")),
+            "{details:?}"
+        );
+        assert!(
+            !details.iter().any(|d| d.starts_with("COPY source `$V0`")),
+            "{details:?}"
         );
     }
 }

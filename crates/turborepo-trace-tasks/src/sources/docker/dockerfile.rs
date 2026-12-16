@@ -3,7 +3,10 @@
 //! (exec) and shell forms, and Docker's variable substitution (`$VAR`,
 //! `${VAR}`, `${VAR:-default}`, `${VAR:+alt}`, …).
 //!
-//! Never panics; instructions it cannot split are kept as shell-form text.
+//! Never panics; instructions it cannot split are kept as shell-form text. An
+//! expansion stops at [`MAX_EXPANSION`] bytes and the values it reads are held
+//! against [`MAX_VAR_BYTES`]: `ENV A=$A$A` copies the previous value, so
+//! neither would hold without a budget.
 
 use std::collections::BTreeMap;
 
@@ -280,36 +283,147 @@ pub fn heredoc_markers(s: &str) -> Vec<(String, bool)> {
 /// a value.
 pub type BuildVars = BTreeMap<String, Option<String>>;
 
-/// Docker variable substitution. Returns the text and the names of variables
-/// whose value is unknown (kept as `${NAME}` in the text).
-pub fn substitute(s: &str, vars: &BuildVars, escape: char) -> (String, Vec<String>) {
-    let mut unknown = Vec::new();
-    let out = subst_inner(s, vars, escape, &mut unknown, 0);
-    (out, unknown)
+/// Longest text one substitution may produce. A value copied once per reference
+/// (`$A$A$A…`) would otherwise materialize as often as the argument names it.
+pub const MAX_EXPANSION: usize = 64 * 1024;
+
+/// Bytes of known build-variable values one analysis may hold.
+pub const MAX_VAR_BYTES: usize = 1024 * 1024;
+
+/// A substituted instruction argument.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Substitution {
+    /// The text, with unknown variables kept as `${NAME}`. Partial when
+    /// [`Substitution::overflow`].
+    pub text: String,
+    /// Names of the variables whose value is unknown.
+    pub unknown: Vec<String>,
+    /// The text passed [`MAX_EXPANSION`]: it is not the argument's value.
+    pub overflow: bool,
 }
 
-fn subst_inner(
+impl Substitution {
+    /// No unknown variable and no overflow: `text` is the argument's value.
+    pub fn known(&self) -> bool {
+        self.unknown.is_empty() && !self.overflow
+    }
+
+    /// The text to keep for an `ARG` default: such a default that names an
+    /// unknown variable stays text, and an expansion past the cap is dropped.
+    pub fn arg_default(self) -> Option<String> {
+        (!self.overflow).then_some(self.text)
+    }
+}
+
+/// What build variables may still hold, so that a file cannot grow their values
+/// past [`MAX_VAR_BYTES`].
+#[derive(Debug)]
+pub struct VarBudget {
+    held: usize,
+}
+
+impl VarBudget {
+    /// The whole budget, for one analysis.
+    pub fn new() -> VarBudget {
+        VarBudget { held: 0 }
+    }
+
+    /// Pays for a known value of `len` bytes, or says it does not fit.
+    pub fn take(&mut self, len: usize) -> bool {
+        match self.held.checked_add(len) {
+            Some(held) if held <= MAX_VAR_BYTES => {
+                self.held = held;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Gives back the bytes of a value that was dropped.
+    pub fn refund(&mut self, len: usize) {
+        self.held = self.held.saturating_sub(len);
+    }
+}
+
+impl Default for VarBudget {
+    fn default() -> VarBudget {
+        VarBudget::new()
+    }
+}
+
+/// Docker variable substitution. The text keeps unknown variables as
+/// `${NAME}`; an expansion past [`MAX_EXPANSION`] stops and is reported as
+/// [`Substitution::overflow`].
+pub fn substitute(s: &str, vars: &BuildVars, escape: char) -> Substitution {
+    let mut unknown = Vec::new();
+    let mut out = Capped::new(s.len());
+    let complete = subst_into(s, vars, escape, &mut unknown, 0, &mut out);
+    Substitution {
+        text: out.text,
+        unknown,
+        overflow: !complete,
+    }
+}
+
+/// The text an expansion appends to, holding at most [`MAX_EXPANSION`] bytes: a
+/// push past the cap fails instead of growing it.
+struct Capped {
+    text: String,
+}
+
+impl Capped {
+    fn new(hint: usize) -> Capped {
+        Capped {
+            text: String::with_capacity(hint.min(MAX_EXPANSION)),
+        }
+    }
+
+    fn push(&mut self, s: &str) -> bool {
+        if self.text.len() + s.len() > MAX_EXPANSION {
+            return false;
+        }
+        self.text.push_str(s);
+        true
+    }
+
+    fn push_char(&mut self, c: char) -> bool {
+        if self.text.len() + c.len_utf8() > MAX_EXPANSION {
+            return false;
+        }
+        self.text.push(c);
+        true
+    }
+}
+
+/// Expands `s` into `out`, saying whether the whole of it fit. A nested
+/// default (`${A:-$B$B}`) appends to the same `out`, so the cap covers the
+/// whole expansion.
+fn subst_into(
     s: &str,
     vars: &BuildVars,
     escape: char,
     unknown: &mut Vec<String>,
     depth: usize,
-) -> String {
+    out: &mut Capped,
+) -> bool {
     if !s.contains('$') || depth > 8 {
-        return s.to_string();
+        return out.push(s);
     }
     let chars: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
         if c == escape && chars.get(i + 1) == Some(&'$') {
-            out.push('$');
+            if !out.push_char('$') {
+                return false;
+            }
             i += 2;
             continue;
         }
         if c != '$' {
-            out.push(c);
+            if !out.push_char(c) {
+                return false;
+            }
             i += 1;
             continue;
         }
@@ -332,8 +446,8 @@ fn subst_inner(
                     j += 1;
                 }
                 let Some(end) = end else {
-                    out.extend(&chars[i..]);
-                    break;
+                    let rest: String = chars[i..].iter().collect();
+                    return out.push(&rest);
                 };
                 let inner: String = chars[i + 2..end].iter().collect();
                 let name_len = inner
@@ -342,47 +456,52 @@ fn subst_inner(
                     .count();
                 let name = &inner[..name_len];
                 let modifier = &inner[name_len..];
-                let val = vars.get(name).cloned().flatten();
+                let val = vars.get(name).and_then(|v| v.as_deref());
                 let set = val.is_some();
-                let nonempty = val.as_deref().is_some_and(|v| !v.is_empty());
-                let sub = |w: &str, u: &mut Vec<String>| subst_inner(w, vars, escape, u, depth + 1);
-                let r = if let Some(w) = modifier.strip_prefix(":-") {
+                let nonempty = val.is_some_and(|v| !v.is_empty());
+                let fit = if let Some(w) = modifier.strip_prefix(":-") {
                     if nonempty {
-                        val.unwrap_or_default()
+                        out.push(val.unwrap_or_default())
                     } else {
-                        sub(w, unknown)
+                        subst_into(w, vars, escape, unknown, depth + 1, out)
                     }
                 } else if let Some(w) = modifier.strip_prefix('-') {
                     if set {
-                        val.unwrap_or_default()
+                        out.push(val.unwrap_or_default())
                     } else {
-                        sub(w, unknown)
+                        subst_into(w, vars, escape, unknown, depth + 1, out)
                     }
                 } else if let Some(w) = modifier.strip_prefix(":+") {
                     if nonempty {
-                        sub(w, unknown)
+                        subst_into(w, vars, escape, unknown, depth + 1, out)
                     } else {
-                        String::new()
+                        true
                     }
                 } else if let Some(w) = modifier.strip_prefix('+') {
-                    if set { sub(w, unknown) } else { String::new() }
+                    if set {
+                        subst_into(w, vars, escape, unknown, depth + 1, out)
+                    } else {
+                        true
+                    }
                 } else if modifier.is_empty()
                     || modifier.starts_with(":?")
                     || modifier.starts_with('?')
                 {
                     match val {
-                        Some(v) => v,
+                        Some(v) => out.push(v),
                         None => {
                             unknown.push(name.to_string());
-                            format!("${{{name}}}")
+                            out.push(&format!("${{{name}}}"))
                         }
                     }
                 } else {
                     // `#`, `%`, `/` pattern operators: not modelled.
                     unknown.push(name.to_string());
-                    format!("${{{inner}}}")
+                    out.push(&format!("${{{inner}}}"))
                 };
-                out.push_str(&r);
+                if !fit {
+                    return false;
+                }
                 i = end + 1;
             }
             Some(&n) if n.is_ascii_alphabetic() || n == '_' => {
@@ -391,22 +510,30 @@ fn subst_inner(
                     j += 1;
                 }
                 let name: String = chars[i + 1..j].iter().collect();
-                match vars.get(&name).cloned().flatten() {
-                    Some(v) => out.push_str(&v),
+                match vars.get(&name).and_then(|v| v.as_deref()) {
+                    Some(v) => {
+                        if !out.push(v) {
+                            return false;
+                        }
+                    }
                     None => {
-                        out.push_str(&format!("${{{name}}}"));
+                        if !out.push(&format!("${{{name}}}")) {
+                            return false;
+                        }
                         unknown.push(name);
                     }
                 }
                 i = j;
             }
             _ => {
-                out.push('$');
+                if !out.push_char('$') {
+                    return false;
+                }
                 i += 1;
             }
         }
     }
-    out
+    true
 }
 
 /// Splits `ENV`/`LABEL` arguments into pairs: `K=V K2="v 2"` or the legacy `K
@@ -534,15 +661,35 @@ mod tests {
         v.insert("EMPTY".into(), Some(String::new()));
         v.insert("NOVAL".into(), None);
         let s = |x: &str| substitute(x, &v, '\\');
-        assert_eq!(s("apps/$APP/x").0, "apps/web/x");
+        assert_eq!(s("apps/$APP/x").text, "apps/web/x");
         assert_eq!(
-            s("${APP}-${EMPTY:-d}-${UNSET:-u}-${APP:+alt}").0,
+            s("${APP}-${EMPTY:-d}-${UNSET:-u}-${APP:+alt}").text,
             "web-d-u-alt"
         );
-        assert_eq!(s("\\$APP").0, "$APP");
-        let (t, u) = s("$NOVAL/$UNSET");
-        assert_eq!(t, "${NOVAL}/${UNSET}");
-        assert_eq!(u, ["NOVAL", "UNSET"]);
+        assert_eq!(s("\\$APP").text, "$APP");
+        let e = s("$NOVAL/$UNSET");
+        assert_eq!(e.text, "${NOVAL}/${UNSET}");
+        assert_eq!(e.unknown, ["NOVAL", "UNSET"]);
+        assert!(!e.overflow);
+        assert!(!e.known());
+    }
+
+    #[test]
+    fn expansion_past_the_cap_is_not_a_value() {
+        let mut v = BuildVars::new();
+        v.insert("HALF".into(), Some("x".repeat(MAX_EXPANSION / 2)));
+        let e = substitute("$HALF$HALF", &v, '\\');
+        assert!(e.known());
+        assert_eq!(e.text.len(), MAX_EXPANSION);
+        let e = substitute("$HALF$HALF$HALF", &v, '\\');
+        assert!(e.overflow);
+        assert!(e.text.len() <= MAX_EXPANSION);
+        let e = substitute(&"y".repeat(MAX_EXPANSION + 1), &v, '\\');
+        assert!(e.overflow);
+        assert!(e.text.len() <= MAX_EXPANSION);
+        let e = substitute("${UNSET:-$HALF$HALF$HALF}", &v, '\\');
+        assert!(e.overflow);
+        assert!(e.text.len() <= MAX_EXPANSION);
     }
 
     #[test]
