@@ -141,46 +141,69 @@ pub fn resolve_git_dir(worktree_root: &AbsoluteSystemPath) -> Result<AbsoluteSys
 }
 
 /// Whether `dot_git` holds the metadata Git resolves a repository through: a
-/// pointer file, or a directory with the `HEAD`, `objects` and `refs` Git
-/// requires.
+/// pointer file, or a directory with `HEAD` and the common directory's
+/// `objects` and `refs`.
 ///
 /// Git walks past an empty or half-initialized `.git` directory and keeps
-/// looking up the tree. A repository may omit `.git/objects` when
-/// `GIT_OBJECT_DIRECTORY` points Git at an external object store.
-fn is_git_repository_entry(dot_git: &AbsoluteSystemPath) -> bool {
+/// looking up the tree. A repository may keep refs and objects in a common
+/// directory (`commondir` / `GIT_COMMON_DIR`) or objects in an external store
+/// (`GIT_OBJECT_DIRECTORY`).
+fn is_git_repository_entry(dot_git: &AbsoluteSystemPath, cwd: &std::path::Path) -> bool {
     let objects_dir = std::env::var_os("GIT_OBJECT_DIRECTORY");
-    is_git_repository_entry_with_objects_dir(dot_git, objects_dir.as_deref())
+    let common_dir = std::env::var_os("GIT_COMMON_DIR");
+    is_git_repository_entry_with(dot_git, objects_dir.as_deref(), common_dir.as_deref(), cwd)
 }
 
-fn is_git_repository_entry_with_objects_dir(
+fn is_git_repository_entry_with(
     dot_git: &AbsoluteSystemPath,
     objects_dir: Option<&std::ffi::OsStr>,
+    common_dir: Option<&std::ffi::OsStr>,
+    cwd: &std::path::Path,
 ) -> bool {
     let dot_git = dot_git.as_std_path();
     if dot_git.is_file() {
         return true;
     }
-    if !dot_git.is_dir() || !dot_git.join("HEAD").is_file() || !dot_git.join("refs").is_dir() {
+    if !dot_git.is_dir() || !dot_git.join("HEAD").is_file() {
         return false;
     }
-    if dot_git.join("objects").is_dir() {
+
+    let common_dir = match common_dir {
+        Some(dir) if !dir.is_empty() => resolve_relative_dir(cwd, std::path::Path::new(dir)),
+        _ => {
+            let commondir = dot_git.join("commondir");
+            if commondir.is_file() {
+                let Ok(dir) = std::fs::read_to_string(&commondir) else {
+                    return false;
+                };
+                let dir = dir.trim();
+                if dir.is_empty() {
+                    return false;
+                }
+                resolve_relative_dir(dot_git, std::path::Path::new(dir))
+            } else {
+                dot_git.to_path_buf()
+            }
+        }
+    };
+    if !common_dir.join("refs").is_dir() {
+        return false;
+    }
+    if common_dir.join("objects").is_dir() {
         return true;
     }
     objects_dir.is_some_and(|objects_dir| {
         let objects_dir = std::path::Path::new(objects_dir);
-        if objects_dir.as_os_str().is_empty() {
-            return false;
-        }
-        let objects_dir = if objects_dir.is_absolute() {
-            objects_dir.to_path_buf()
-        } else {
-            dot_git
-                .parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join(objects_dir)
-        };
-        objects_dir.is_dir()
+        !objects_dir.as_os_str().is_empty() && resolve_relative_dir(cwd, objects_dir).is_dir()
     })
+}
+
+fn resolve_relative_dir(base: &std::path::Path, path: &std::path::Path) -> std::path::PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
 }
 
 /// Walk up from `path` looking for a directory Git itself treats as a
@@ -189,7 +212,7 @@ fn find_git_ancestor(path: &AbsoluteSystemPath) -> Result<AbsoluteSystemPathBuf,
     let mut current = path.to_owned();
     loop {
         let dot_git = current.join_component(".git");
-        if is_git_repository_entry(&dot_git) {
+        if is_git_repository_entry(&dot_git, path.as_std_path()) {
             return Ok(current);
         }
         match current.parent() {
@@ -413,24 +436,79 @@ mod tests {
         dot_git.join_component("refs").create_dir_all().unwrap();
         let objects = repo_root.join_component("objects");
         objects.create_dir_all().unwrap();
+        let cwd = worktree.as_std_path();
 
-        assert!(!is_git_repository_entry_with_objects_dir(&dot_git, None));
-        assert!(is_git_repository_entry_with_objects_dir(
+        assert!(!is_git_repository_entry_with(&dot_git, None, None, cwd));
+        assert!(is_git_repository_entry_with(
             &dot_git,
-            Some(objects.as_std_path().as_os_str())
+            Some(objects.as_std_path().as_os_str()),
+            None,
+            cwd
         ));
-        assert!(is_git_repository_entry_with_objects_dir(
+        assert!(is_git_repository_entry_with(
             &dot_git,
-            Some(std::ffi::OsStr::new("../objects"))
+            Some(std::ffi::OsStr::new("../objects")),
+            None,
+            cwd
         ));
-        assert!(!is_git_repository_entry_with_objects_dir(
+        assert!(!is_git_repository_entry_with(
             &dot_git,
-            Some(std::ffi::OsStr::new("../missing"))
+            Some(std::ffi::OsStr::new("../missing")),
+            None,
+            cwd
         ));
-        assert!(!is_git_repository_entry_with_objects_dir(
+        assert!(!is_git_repository_entry_with(
             &dot_git,
-            Some(std::ffi::OsStr::new(""))
+            Some(std::ffi::OsStr::new("")),
+            None,
+            cwd
         ));
+
+        // A relative store is interpreted from the directory Git runs in, not
+        // from the repository root found above it.
+        let subdir = worktree.join_component("packages").join_component("app");
+        subdir.create_dir_all().unwrap();
+        let subdir_cwd = subdir.as_std_path();
+        assert!(!is_git_repository_entry_with(
+            &dot_git,
+            Some(std::ffi::OsStr::new("../../objects")),
+            None,
+            subdir_cwd
+        ));
+        assert!(is_git_repository_entry_with(
+            &dot_git,
+            Some(std::ffi::OsStr::new("../../../objects")),
+            None,
+            subdir_cwd
+        ));
+    }
+
+    #[test]
+    fn test_common_directory_metadata_is_a_repository_entry() {
+        let (_tmp, repo_root) = tmp_dir();
+        setup_repository(&repo_root);
+
+        let nested = repo_root.join_component("nested");
+        let dot_git = nested.join_component(".git");
+        dot_git.create_dir_all().unwrap();
+        dot_git
+            .join_component("HEAD")
+            .create_with_contents("ref: refs/heads/main\n")
+            .unwrap();
+        let common = nested.join_component("common");
+        common.join_component("objects").create_dir_all().unwrap();
+        common.join_component("refs").create_dir_all().unwrap();
+        dot_git
+            .join_component("commondir")
+            .create_with_contents("../common\n")
+            .unwrap();
+
+        let info = WorktreeInfo::detect(&nested).unwrap();
+        let subprocess = detect_via_subprocess(&nested).unwrap();
+
+        assert_eq!(info.worktree_root, nested);
+        assert_eq!(info.git_root, nested);
+        assert_eq!(info.worktree_root, subprocess.worktree_root);
     }
 
     #[test]
