@@ -997,13 +997,33 @@ impl Lexer {
             w.explicit = false;
             return;
         }
+        let word_context = |b: u8| {
+            b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'/' | b'\\' | b'.' | b':' | b';' | b'|' | b'&' | b'>' | b'<' | b'$' | b'`'
+                )
+        };
+        let path_meta_context = |c: &char| {
+            c.is_ascii()
+                && matches!(
+                    *c as u8,
+                    b'/' | b'\\' | b'.' | b':' | b';' | b'|' | b'&' | b'>' | b'<' | b'$' | b'`'
+                )
+        };
+        let source_context = self
+            .s
+            .get(src.end..)
+            .unwrap_or(&[])
+            .iter()
+            .take(1024)
+            .take_while(|&&c| !matches!(c, '\n' | '\r' | '"' | '\''))
+            .any(path_meta_context);
         let preserves_output = self.redirect_target
             || self.assignment_value
-            || v.bytes().any(|b| matches!(b, b'/' | b'\\' | b'.' | b':'))
-            || v.bytes().any(|b| {
-                b.is_ascii_whitespace()
-                    || matches!(b, b';' | b'|' | b'&' | b'>' | b'<' | b'$' | b'`')
-            });
+            || w.text.bytes().any(word_context)
+            || v.bytes().any(word_context)
+            || source_context;
         let fits_allowed_word = fits_word || (preserves_output && fits_recovery_word);
         if fits_allowed_word && (preserves_output || v.len() <= MAX_POST_BUDGET_VALUE) {
             self.budget.exhausted.set(true);
@@ -1800,6 +1820,19 @@ mod tests {
         let c = r.commands.last().unwrap();
         assert_eq!(c.program(), Some("bash"));
         assert_eq!(c.argv[2].text, inline);
+        assert!(!c.argv[2].dynamic);
+
+        // An interpolation inside an inline command keeps the surrounding
+        // command and redirect intact even when the value itself is plain.
+        let plain = "x".repeat(4200);
+        let src = format!("A={plain}; bash -c \"node gen.js --pad=$A > dist/out.js\"");
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.program(), Some("bash"));
+        assert_eq!(
+            c.argv[2].text,
+            format!("node gen.js --pad={plain} > dist/out.js")
+        );
         assert!(!c.argv[2].dynamic);
     }
 

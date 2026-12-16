@@ -254,11 +254,10 @@ fn an_inline_command_over_the_word_limit_keeps_its_output_redirect() {
         r#"{"name":"@acme/fixtures","version":"1.0.0"}"#,
     );
     write(r, "packages/fixtures/data.json", "{\"value\":1}\n");
-    let inline = format!(
-        "node gen.js --pad={} < ../fixtures/data.json > dist/out.js",
-        "x".repeat(4200)
+    let plain = "x".repeat(4200);
+    let script = format!(
+        "A={plain}; bash -c \"node gen.js --pad=$A < ../fixtures/data.json > dist/out.js\""
     );
-    let script = format!("CMD=\"{inline}\"; bash -c \"$CMD\"");
     let package = serde_json::json!({
         "name": "@acme/app",
         "version": "1.0.0",
