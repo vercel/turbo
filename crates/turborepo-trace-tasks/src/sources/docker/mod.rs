@@ -211,21 +211,60 @@ struct State {
 /// The local sources and `--from` of each `COPY`/`ADD`, with global `ARG`
 /// defaults applied (for context inference).
 fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
+    let mut global = BuildVars::new();
     let mut vars = BuildVars::new();
+    let mut in_stage = false;
     let mut out = Vec::new();
     let mut uncertain = false;
     for ins in &df.instructions {
         match ins.keyword.as_str() {
+            "FROM" => {
+                vars.clear();
+                in_stage = true;
+            }
             "ARG" => {
                 for w in ins.args.words() {
-                    if let Some((k, v)) = w.split_once('=') {
-                        vars.insert(k.to_string(), dockerfile::VarValue::Known(v.to_string()));
+                    let (k, default) = match w.split_once('=') {
+                        Some((k, v)) => (k.to_string(), Some(v.to_string())),
+                        None => (w.clone(), None),
+                    };
+                    if in_stage {
+                        let value = match default {
+                            Some(d) => {
+                                let e = substitute(&d, &vars, df.escape);
+                                if e.known() {
+                                    dockerfile::VarValue::Known(e.text)
+                                } else if e.nonempty {
+                                    dockerfile::VarValue::UnknownNonEmpty
+                                } else {
+                                    dockerfile::VarValue::Unknown
+                                }
+                            }
+                            None => global
+                                .get(&k)
+                                .cloned()
+                                .unwrap_or(dockerfile::VarValue::Unset),
+                        };
+                        vars.insert(k, value);
                     } else {
-                        vars.entry(w.clone()).or_insert(dockerfile::VarValue::Unset);
+                        let value = match default {
+                            Some(d) => {
+                                let e = substitute(&d, &global, df.escape);
+                                if e.known() {
+                                    dockerfile::VarValue::Known(e.text)
+                                } else if e.nonempty {
+                                    dockerfile::VarValue::UnknownNonEmpty
+                                } else {
+                                    dockerfile::VarValue::Unknown
+                                }
+                            }
+                            None => dockerfile::VarValue::Unset,
+                        };
+                        global.insert(k, value);
                     }
                 }
             }
-            "ENV" => {
+            "ENV" if in_stage => {
                 if let DArgs::Shell(s) = &ins.args {
                     for (k, v) in dockerfile::env_pairs(s) {
                         let e = substitute(&v, &vars, df.escape);
@@ -1973,6 +2012,24 @@ mod tests {
         let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
         let src =
             "FROM alpine\nENV SRC=src\nCOPY package.json /app/package.json\nCOPY $SRC /app/src\n";
+        let df = dockerfile::parse(src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_env_from_an_earlier_stage_does_not_change_context() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-stage-env-context-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web/src")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src = "FROM alpine AS unused\nENV SRC=apps/web/src\nFROM alpine\nENV \
+                   SRC=${SRC:-src}\nCOPY package.json /app/package.json\nCOPY $SRC /app/src\n";
         let df = dockerfile::parse(src);
         let dockerfile = root.join("apps/web/Dockerfile");
         assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
