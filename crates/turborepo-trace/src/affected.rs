@@ -1062,7 +1062,13 @@ fn affected(
     let mut patch = crate::graph::derived_patch(&g, cmd.stats)?;
     let cargo_entries = host
         .and_then(|h| h.cargo)
-        .map(|plan| plan.apply(&g, &mut patch))
+        .map(|plan| {
+            let inventory = turborepo_trace_graph::NodeSet::from_iter_in(
+                g.node_count(),
+                g.tests(Some("cargo-test")),
+            );
+            plan.apply(&g, &inventory, &mut patch)
+        })
         .transpose()?;
     let dg = turborepo_trace_graph::Patched::new(&g, patch);
     turborepo_trace_core::timing::mark("affected: derived layer");

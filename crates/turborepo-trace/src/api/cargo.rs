@@ -158,7 +158,14 @@ impl TestPlan {
         let mut roots = HashMap::<String, Vec<_>>::new();
         let mut deps = BTreeMap::<String, BTreeSet<_>>::new();
         let path = |unit: &Unit| -> anyhow::Result<String> {
-            let path = Path::new(&unit.target.src_path).strip_prefix(root)?;
+            let src = turborepo_trace_core::fs::normalize(Path::new(&unit.target.src_path));
+            let path = src.strip_prefix(root).with_context(|| {
+                format!(
+                    "Cargo target {} is outside {}",
+                    src.display(),
+                    root.display()
+                )
+            })?;
             Ok(turborepo_trace_core::fs::graph_path(path).into_owned())
         };
         for i in graph.roots {
@@ -195,14 +202,30 @@ impl TestPlan {
 
     /// Replace only workspace package links. In particular an `include_str!`
     /// of a target's source remains an input regardless of the Cargo graph.
-    pub(crate) fn apply(&self, g: &impl GraphView, patch: &mut Patch) -> anyhow::Result<Entries> {
+    ///
+    /// `inventory` is the graph's `cargo-test` test files. A target root the
+    /// inventory does not hold (a target outside its package directory, which
+    /// the adapter does not discover) has no traced inputs: the selection
+    /// cannot tell whether it is affected, so it fails and every test runs.
+    pub(crate) fn apply(
+        &self,
+        g: &impl GraphView,
+        inventory: &NodeSet,
+        patch: &mut Patch,
+    ) -> anyhow::Result<Entries> {
         let node = |path: &str| {
             g.node_by_path(path)
                 .with_context(|| format!("Cargo target missing from trace: {path}"))
         };
         let mut set = NodeSet::new(g.node_count());
         for path in self.roots.keys() {
-            set.insert(node(path)?);
+            let n = node(path)?;
+            ensure!(
+                inventory.contains(n),
+                "Cargo test target {path} is not a test the trace knows; the selection cannot \
+                 decide whether it is affected"
+            );
+            set.insert(n);
         }
         for (path, deps) in &self.deps {
             let from = node(path)?;
