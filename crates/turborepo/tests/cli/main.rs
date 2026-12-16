@@ -1,18 +1,16 @@
-//! The `turbo` integration tests that compile as one program.
+//! Integration tests for the `turbo` CLI, compiled as one program.
 //!
-//! `tests/*.rs` files are still separate test targets until their family moves
-//! here, so each of those programs compiles the shared helpers on its own. This
-//! program declares the families that have moved, and `harness` compiles the
-//! helpers once for all of them.
+//! `crates/turborepo/Cargo.toml` sets `autotests = false` and registers this
+//! file as the `cli` target. A test that needs its own process gets an explicit
+//! `[[test]]` entry there instead of living in this program.
 
 // A feature gate only applies at the crate root, so the one the Windows
 // cancellation and process parity modules need lives here instead of beside
 // the tests.
 #![cfg_attr(windows, feature(windows_process_extensions_show_window))]
 
-mod harness;
-
-use harness::common;
+#[path = "../common/mod.rs"]
+mod common;
 
 mod absolute_path_error_test;
 mod affected_head_test;
