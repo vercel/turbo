@@ -8,11 +8,10 @@
 
 use std::{path::Path, sync::Arc};
 
-mod support;
-
-use support::monorepo::{Monorepo, MonorepoStats, backdate};
 use turborepo_trace_core::Language;
 use turborepo_trace_store::{BuildReport, GraphOptions, build};
+
+use crate::support::monorepo::{Monorepo, MonorepoStats, backdate};
 
 fn langs() -> Vec<Arc<dyn Language>> {
     vec![Arc::new(turborepo_trace_lang_js::JsLanguage)]

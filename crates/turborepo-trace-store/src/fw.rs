@@ -696,8 +696,8 @@ impl<'a> Fw<'a> {
     /// asks for one test it asks for the load too. A log of these accesses,
     /// kept as a set of the file, was tried and no case needed it (go test,
     /// cargo test and pytest sequences,
-    /// `crates/turborepo-trace-store/tests/cutoff.rs`, `runners`; a file of
-    /// the package that goes keeps no file of it anyway).
+    /// `crates/turborepo-trace-store/tests/store/cutoff.rs`, `runners`; a file
+    /// of the package that goes keeps no file of it anyway).
     fn recorded<R>(&self, f: impl FnOnce() -> R) -> (R, Observations) {
         let frame = record::start();
         let r = fsx::with_fs(self.tracer.fs_arc(), f);
