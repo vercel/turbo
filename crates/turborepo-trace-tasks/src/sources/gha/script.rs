@@ -478,6 +478,14 @@ fn outer_expand_source(
                 }
             };
             if !name.is_empty() {
+                if unknown.contains(name) && child_env.is_some_and(|child| child.contains_key(name))
+                {
+                    // An unknown outer value must stay unresolved even when a
+                    // child-only binding defines the same name.
+                    out.push_str(&format!("${{__TURBO_TRACE_UNKNOWN_{name}}}"));
+                    i = end;
+                    continue;
+                }
                 let value = if unknown.contains(name) {
                     // A dynamic assignment may hold anything, including the
                     // empty string or a value the default would change.
@@ -498,6 +506,7 @@ fn outer_expand_source(
                     continue;
                 }
                 if default_value.is_none()
+                    && !unknown.contains(name)
                     && let Some(child) = child_env
                     && !env.contains_key(name)
                     && child.contains_key(name)
@@ -517,12 +526,8 @@ fn outer_expand_source(
 }
 
 /// Source of a dynamic inline command word, recovered for reparsing: known
-/// outer references expanded and `\$` references left for the child shell.
-pub(crate) fn recover_word_source(w: &Word, outer_env: &Env, child_env: Option<&Env>) -> String {
-    recover_word_source_unknown(w, outer_env, &std::collections::BTreeSet::new(), child_env)
-}
-
-fn recover_word_source_unknown(
+/// outer references expanded and `$` references left for the child shell.
+pub(crate) fn recover_word_source_unknown(
     w: &Word,
     outer_env: &Env,
     unknown: &std::collections::BTreeSet<String>,
@@ -1135,6 +1140,25 @@ mod tests {
         );
 
         let out = run(r#"OUT=$(printf generated); sh -c "node gen.js > ${OUT:-dist}/out.js""#);
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out = run(r#"OUT=$(printf generated); OUT=child sh -c "node gen.js > dist/$OUT.js""#);
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/.js") || o.path == root.join("dist/child.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out =
+            run(r#"OUT=$(printf generated); concurrently "node gen.js > ${OUT:-dist}/out.js""#);
         assert!(
             !out.outputs
                 .iter()

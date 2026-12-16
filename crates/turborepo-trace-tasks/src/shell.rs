@@ -1380,7 +1380,7 @@ impl Parser {
         if c.argv.iter().any(|w| w.dynamic) || shell_prog {
             if c.argv.iter().any(|w| w.dynamic) {
                 c.shell_env = Some(self.env.clone());
-                c.shell_unknown = self.unknown.clone();
+                c.shell_unknown = Box::new(self.unknown.clone());
             }
             let exports: BTreeMap<_, _> = self
                 .changed_exports

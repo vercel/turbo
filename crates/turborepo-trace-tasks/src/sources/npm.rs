@@ -509,8 +509,12 @@ impl Recognizer for Concurrently {
             i += 1;
             let recovered;
             let t = if w.dynamic {
-                recovered =
-                    crate::sources::gha::script::recover_word_source(w, outer_env, Some(cx.env));
+                recovered = crate::sources::gha::script::recover_word_source_unknown(
+                    w,
+                    outer_env,
+                    &cmd.shell_unknown,
+                    Some(cx.env),
+                );
                 recovered.as_str()
             } else {
                 w.text.as_str()
