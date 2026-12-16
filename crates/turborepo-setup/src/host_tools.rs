@@ -584,7 +584,7 @@ fn probe_rust(path: Option<&OsStr>, exclude_dirs: &[PathBuf]) -> Result<HostTool
     Ok(HostToolRecord {
         kind: HostKind::Host,
         executable: rustc,
-        version: probed.display_version(),
+        version: probed,
         bundled_npm_version: None,
         executables,
     })
@@ -602,7 +602,7 @@ pub fn verify_recorded(tool: HostTool, record: &HostToolRecord) -> Result<(), Er
         HostTool::Node => probe_node_version(&record.executable)?.to_string(),
         HostTool::Python => probe_python_version(&record.executable)?.to_string(),
         HostTool::Go => probe_go_version(&record.executable)?.to_string(),
-        HostTool::Rust => probe_rustc_version(&record.executable)?.display_version(),
+        HostTool::Rust => probe_rustc_version(&record.executable)?,
     };
     if actual != record.version {
         return Err(Error::RecordedDrifted {
@@ -829,12 +829,11 @@ fn validate_rust(record: &HostToolRecord, sources: &Snapshot, lock: &Lock) -> Re
     let locked = lock.tools().get("rust").ok_or(Error::InactiveTool {
         tool: HostTool::Rust,
     })?;
-    let probed =
-        parse_recorded_rust_version(&record.version).ok_or_else(|| Error::ProbeFailed {
-            tool: HostTool::Rust,
-            path: record.executable.clone(),
-            reason: format!("invalid Rust version {:?}", record.version),
-        })?;
+    let version = Version::parse(&record.version).map_err(|_| Error::ProbeFailed {
+        tool: HostTool::Rust,
+        path: record.executable.clone(),
+        reason: format!("invalid Rust version {:?}", record.version),
+    })?;
     let toolchain = sources
         .rust_toolchain()
         .map_err(|e| Error::InvalidSelection(e.to_string()))?;
@@ -843,45 +842,27 @@ fn validate_rust(record: &HostToolRecord, sources: &Snapshot, lock: &Lock) -> Re
     let channel_ok = if let Some(toolchain) = &toolchain {
         match &toolchain.channel {
             Channel::Release(req) => {
-                probed.version.pre.is_empty()
-                    && parse_rust_release_prefix(req).is_some_and(|(maj, min)| {
-                        probed.version.major == maj && probed.version.minor == min
-                    })
+                version.pre.is_empty()
+                    && parse_rust_release_prefix(req)
+                        .is_some_and(|(maj, min)| version.major == maj && version.minor == min)
             }
             Channel::Stable => {
-                probed.version.pre.is_empty()
+                version.pre.is_empty()
                     && Version::parse(&locked.version).is_ok_and(|locked_v| {
-                        probed.version.major == locked_v.major
-                            && probed.version.minor >= locked_v.minor
+                        version.major == locked_v.major && version.minor >= locked_v.minor
                     })
             }
-            Channel::Beta(date) => {
-                probed.version.pre.as_str().starts_with("beta")
-                    && date
-                        .as_deref()
-                        .is_none_or(|d| probed.date.as_deref() == Some(d))
-            }
-            Channel::Nightly(date) => {
-                probed.version.pre.as_str().starts_with("nightly")
-                    && date
-                        .as_deref()
-                        .is_none_or(|d| probed.date.as_deref() == Some(d))
-            }
+            Channel::Beta(date) => matches_rust_prerelease(&version, "beta", date.as_deref()),
+            Channel::Nightly(date) => matches_rust_prerelease(&version, "nightly", date.as_deref()),
         }
     } else if let Ok(locked_v) = Version::parse(&locked.version) {
-        probed.version.pre.is_empty()
-            && probed.version.major == locked_v.major
-            && probed.version.minor == locked_v.minor
+        version.pre.is_empty() && version.major == locked_v.major && version.minor == locked_v.minor
     } else {
         false
     };
 
     let msrv_ok = msrv.as_ref().is_none_or(|min| {
-        (
-            probed.version.major,
-            probed.version.minor,
-            probed.version.patch,
-        ) >= (min.major, min.minor, min.patch)
+        (version.major, version.minor, version.patch) >= (min.major, min.minor, min.patch)
     });
 
     if !channel_ok || !msrv_ok {
@@ -897,6 +878,14 @@ fn validate_rust(record: &HostToolRecord, sources: &Snapshot, lock: &Lock) -> Re
         });
     }
     Ok(())
+}
+
+fn matches_rust_prerelease(version: &Version, channel: &str, date: Option<&str>) -> bool {
+    version.pre.as_str().split('.').next() == Some(channel)
+        && date.is_none_or(|date| {
+            let selected = version.build.as_str().rsplit('.').next();
+            selected == Some(format!("{channel}-{date}").as_str())
+        })
 }
 
 fn read_cargo_msrv(sources: &Snapshot) -> Option<Version> {
@@ -962,17 +951,6 @@ impl ProbedRust {
             self.version.to_string()
         }
     }
-}
-
-fn parse_recorded_rust_version(raw: &str) -> Option<ProbedRust> {
-    let version = Version::parse(raw).ok()?;
-    let date = (!version.build.is_empty()).then(|| version.build.to_string());
-    let mut base = version;
-    base.build = semver::BuildMetadata::EMPTY;
-    Some(ProbedRust {
-        version: base,
-        date,
-    })
 }
 
 fn run_probe(executable: &Path, args: &[&str]) -> Result<String, String> {
@@ -1065,21 +1043,52 @@ fn probe_go_version(executable: &Path) -> Result<GoVersion, Error> {
     })
 }
 
-fn probe_rustc_version(executable: &Path) -> Result<ProbedRust, Error> {
+fn probe_rustc_version(executable: &Path) -> Result<String, Error> {
     // A rustup proxy resolves rust-toolchain(.toml) in the repository and, by
     // default, downloads a missing toolchain. Probing the tool the repository
     // selects is right; downloading during a probe is not.
-    let out = run_probe_with_env(executable, &["--version"], &[("RUSTUP_AUTO_INSTALL", "0")])
-        .map_err(|reason| Error::ProbeFailed {
-            tool: HostTool::Rust,
-            path: executable.to_owned(),
-            reason,
-        })?;
-    parse_rustc_version(&out).ok_or_else(|| Error::ProbeFailed {
+    let probe =
+        |args: &[&str]| run_probe_with_env(executable, args, &[("RUSTUP_AUTO_INSTALL", "0")]);
+    let out = probe(&["--version", "--verbose"]).map_err(|reason| Error::ProbeFailed {
+        tool: HostTool::Rust,
+        path: executable.to_owned(),
+        reason,
+    })?;
+    let mut probed = parse_rustc_version(&out).ok_or_else(|| Error::ProbeFailed {
         tool: HostTool::Rust,
         path: executable.to_owned(),
         reason: format!("unexpected `rustc --version` output: {}", out.trim()),
-    })
+    })?;
+    if probed.version.pre.is_empty() {
+        return Ok(probed.display_version());
+    }
+    probed.version.build = semver::BuildMetadata::EMPTY;
+    let mut version = probed.display_version();
+    // Keep the commit date and rustup distribution separate. Ask this compiler
+    // for its sysroot, not a possibly unrelated rustup on PATH.
+    if let Some(host) = out.lines().find_map(|line| line.strip_prefix("host: "))
+        && let Ok(sysroot) = probe(&["--print", "sysroot"])
+        && let Some(channel) = dated_rustup_channel(Path::new(sysroot.trim()), host)
+    {
+        version.push(if probed.date.is_some() { '.' } else { '+' });
+        version.push_str(channel);
+    }
+    Ok(version)
+}
+
+fn dated_rustup_channel<'a>(sysroot: &'a Path, host: &str) -> Option<&'a str> {
+    if host.is_empty() || !sysroot.is_absolute() || sysroot.parent()?.file_name()? != "toolchains" {
+        return None;
+    }
+    let channel = sysroot
+        .file_name()?
+        .to_str()?
+        .strip_suffix(host)?
+        .strip_suffix('-')?;
+    match Channel::parse(channel)? {
+        Channel::Nightly(Some(_)) | Channel::Beta(Some(_)) => Some(channel),
+        _ => None,
+    }
 }
 
 pub fn parse_node_version(stdout: &str) -> Option<Version> {
