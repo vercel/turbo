@@ -976,7 +976,9 @@ impl Lexer {
     /// dynamic: the shell may expand it to anything, so the parser stops
     /// copying the value and reports it as a shell uncertainty.
     fn expand(&mut self, w: &mut Word, v: &str, src: Range<usize>) {
-        let fits_word = w.text.len().saturating_add(v.len()) <= MAX_WORD;
+        let len = w.text.len().saturating_add(v.len());
+        let fits_word = len <= MAX_WORD;
+        let fits_recovery_word = len <= MAX_RECOVERY_EXPANSION;
         let recovery = self.redirect_target || self.assignment_value;
         let used = if recovery {
             &self.budget.recovery_used
@@ -997,8 +999,13 @@ impl Lexer {
         }
         let preserves_output = self.redirect_target
             || self.assignment_value
-            || v.bytes().any(|b| matches!(b, b'/' | b'\\' | b'.' | b':'));
-        if fits_word && (preserves_output || v.len() <= MAX_POST_BUDGET_VALUE) {
+            || v.bytes().any(|b| matches!(b, b'/' | b'\\' | b'.' | b':'))
+            || v.bytes().any(|b| {
+                b.is_ascii_whitespace()
+                    || matches!(b, b';' | b'|' | b'&' | b'>' | b'<' | b'$' | b'`')
+            });
+        let fits_allowed_word = fits_word || (preserves_output && fits_recovery_word);
+        if fits_allowed_word && (preserves_output || v.len() <= MAX_POST_BUDGET_VALUE) {
             self.budget.exhausted.set(true);
             w.text.push_str(v);
             w.explicit = false;
@@ -1784,6 +1791,16 @@ mod tests {
         assert!(!c.argv[2].dynamic);
         assert_eq!(c.redirects[0].target.text, long);
         assert!(!c.redirects[0].target.dynamic);
+
+        // A known inline shell command larger than the word limit remains
+        // static so the shell recognizer can still parse its redirect.
+        let inline = format!("node gen.js --pad={} > dist/out.js", "x".repeat(4200));
+        let src = format!("CMD=\"{inline}\"; bash -c \"$CMD\"");
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.program(), Some("bash"));
+        assert_eq!(c.argv[2].text, inline);
+        assert!(!c.argv[2].dynamic);
     }
 
     /// Array elements run in nested lexers, but they spend the same per-parse
