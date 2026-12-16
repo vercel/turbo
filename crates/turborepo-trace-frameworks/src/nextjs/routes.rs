@@ -586,7 +586,6 @@ impl RouteTable {
                 DirKind::Private => {}
                 DirKind::Slot => {
                     let ci = self.dirs.len();
-                    self.dirs[idx].slots.push(ci);
                     self.walk_app(
                         root,
                         &child,
@@ -596,6 +595,11 @@ impl RouteTable {
                         intercept.clone(),
                         depth + 1,
                     );
+                    // A slot past the depth limit is not walked, so it has no
+                    // index for the closure to look up.
+                    if self.dirs.get(ci).is_some() {
+                        self.dirs[idx].slots.push(ci);
+                    }
                 }
                 DirKind::Group => self.walk_app(
                     root,
@@ -1045,6 +1049,32 @@ mod tests {
         table.route(id).unwrap_or_else(|| panic!("{id}"))
     }
 
+    fn write(path: &Path, body: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    const PAGE: &str = "export default function Page() {}\n";
+
+    /// `app/d1/.../d<depth>`, the deepest directory at walk depth `depth`.
+    fn nested(app: &Path, depth: usize) -> PathBuf {
+        (1..=depth).fold(app.to_path_buf(), |p, i| p.join(format!("d{i}")))
+    }
+
+    /// Scans an app whose only page sits `depth` directories below `app/`.
+    fn scan_page_at(root: &Path, depth: usize) -> (RouteTable, String) {
+        write(&nested(&root.join("app"), depth).join("page.tsx"), PAGE);
+        let t = RouteTable::scan(root, &[]);
+        let id = t
+            .routes
+            .iter()
+            .find(|r| r.kind == RouteKind::Page)
+            .expect("the page is a route")
+            .id
+            .clone();
+        (t, id)
+    }
+
     /// Sibling slots render one another, so each one's closure reaches every
     /// sibling's page. The walk visits each of them once. Without that, a few
     /// dozen siblings cost billions of traversals (`@s0` → `@s1` → `@s0` → ...)
@@ -1105,5 +1135,36 @@ mod tests {
             ]
         );
         assert!(out.soft.is_empty(), "{:?}", out.soft);
+    }
+
+    #[test]
+    fn slot_inside_the_walk_limit_renders_in_the_closure() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &nested(&tmp.path().join("app"), 63).join("@modal/default.tsx"),
+            PAGE,
+        );
+        let (t, id) = scan_page_at(tmp.path(), 63);
+        let closure = t.segment_closure(t.route(&id).unwrap());
+        assert!(
+            closure
+                .files
+                .iter()
+                .any(|f| f.ends_with("@modal/default.tsx")),
+            "{closure:?}"
+        );
+    }
+
+    #[test]
+    fn slot_beyond_the_walk_limit_is_not_indexed() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &nested(&tmp.path().join("app"), 64).join("@modal/default.tsx"),
+            PAGE,
+        );
+        let (t, id) = scan_page_at(tmp.path(), 64);
+        let closure = t.segment_closure(t.route(&id).unwrap());
+        assert_eq!(closure.files.len(), 1, "{closure:?}");
+        assert!(closure.soft.is_empty(), "{closure:?}");
     }
 }
