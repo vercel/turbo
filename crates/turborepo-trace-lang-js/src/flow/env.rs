@@ -67,7 +67,7 @@ use crate::{
         evaluator::{self, Anchor, JsVal},
         origin::{self, Tag},
     },
-    lexer::{Dialect, Lexer, TokKind, Token},
+    lexer::{Dialect, Kw, Lexer, TokKind, Token},
 };
 
 /// Maximum imported calls recorded per file.
@@ -1177,9 +1177,13 @@ struct Significant<'s> {
     current: Option<Token>,
     /// The last byte that is syntax: not whitespace, a comment or literal text.
     last: Option<u8>,
-    /// A query fell inside a regex token, which may be a division after a
-    /// contextual keyword used as an identifier. Ask for the full pass.
+    /// A query fell inside a regex token, or inside a token mis-lexed after
+    /// one, which may be a division after a contextual keyword used as an
+    /// identifier. Ask for the full pass.
     ambiguous_regex: bool,
+    /// An ambiguous regex token was consumed while advancing to a later query;
+    /// a later literal token may be mis-lexed because of it.
+    after_ambiguous_regex: bool,
 }
 
 impl<'s> Significant<'s> {
@@ -1190,6 +1194,7 @@ impl<'s> Significant<'s> {
             current: None,
             last: None,
             ambiguous_regex: false,
+            after_ambiguous_regex: false,
         }
     }
 
@@ -1214,11 +1219,17 @@ impl<'s> Significant<'s> {
                 // keyword (`of`) used as an identifier followed by division,
                 // with the next `/` closing the apparent regex; the query can
                 // still be an object key or assignment, so let the full pass
-                // decide.
-                if token.kind == TokKind::Regex {
+                // decide. A later token can be mis-lexed as a string after such
+                // an apparent regex for the same reason.
+                if token.kind == TokKind::Regex || self.after_ambiguous_regex {
                     self.ambiguous_regex = true;
                 }
                 break;
+            }
+            if token.kind == TokKind::Regex
+                && matches!(token.prev_kw, Kw::Of | Kw::Await | Kw::Yield)
+            {
+                self.after_ambiguous_regex = true;
             }
             self.current = None;
             if token.kind == TokKind::TripleSlash {
