@@ -898,22 +898,43 @@ pub fn get_internal_deps_hash(
         }
     };
 
-    let merged = package_dirs
+    let mut file_hashes = package_dirs
         .into_par_iter()
         .map(|package_dir| {
-            scm.get_package_file_hashes::<&str>(root, package_dir, &[], false, None, repo_index)
+            let hashes = scm.get_package_file_hashes::<&str>(
+                root,
+                package_dir,
+                &[],
+                false,
+                None,
+                repo_index,
+            )?;
+            let package_prefix = package_dir.to_unix();
+            // Package-relative paths repeat across root dependencies, so the key
+            // carries the package directory. Colliding keys would drop one
+            // dependency's files from the aggregate. The repository root has no
+            // directory, so its keys stay as they are.
+            hashes
+                .into_iter()
+                .map(|(path, hash)| {
+                    let key = if package_prefix.as_str().is_empty() {
+                        path
+                    } else {
+                        RelativeUnixPathBuf::new(format!("{package_prefix}/{path}"))?
+                    };
+                    Ok((key, hash))
+                })
+                .collect::<Result<Vec<_>, Error>>()
         })
         .reduce(
-            || Ok(HashMap::new()),
+            || Ok(Vec::new()),
             |acc, hashes| {
                 let mut acc = acc?;
-                let hashes = hashes?;
-                acc.extend(hashes);
+                acc.extend(hashes?);
                 Ok(acc)
             },
         )?;
 
-    let mut file_hashes: Vec<_> = merged.into_iter().collect();
     file_hashes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
     Ok(FileHashes(file_hashes).try_hash()?)
 }
@@ -1163,6 +1184,8 @@ mod test {
 
     #[path = "dependency_outputs_test.rs"]
     mod dependency_outputs;
+    #[path = "internal_deps_hash_test.rs"]
+    mod internal_deps_hash;
     #[path = "jit_inputs_test.rs"]
     mod jit_inputs;
     #[path = "structured_inputs_test.rs"]
