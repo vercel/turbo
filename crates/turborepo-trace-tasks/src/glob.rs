@@ -242,14 +242,45 @@ pub fn prefix_state(pattern: &str, rel: &str) -> Vec<u64> {
 /// A compiled task glob's byte-level automaton over a path prefix.
 #[derive(Clone, Debug)]
 pub(crate) struct GlobMatcher {
-    alternatives: Vec<Vec<Tok>>,
+    alternatives: Vec<Vec<NState>>,
+}
+
+#[derive(Clone, Debug)]
+enum NState {
+    Byte(u8),
+    Any,
+    Class(Vec<(u8, u8)>, bool),
+    Star,
+    DoubleStar,
+    /// Start of `**/`: may match empty, or any run ending in `/`.
+    DirSlashEntry,
+    /// Inside the run of `**/`; can only leave at a `/` boundary.
+    DirSlashRun,
+}
+
+fn nfa_from_toks(toks: &[Tok]) -> Vec<NState> {
+    let mut out = Vec::new();
+    for tok in toks {
+        match tok {
+            Tok::Byte(b) => out.push(NState::Byte(*b)),
+            Tok::Any => out.push(NState::Any),
+            Tok::Class(ranges, neg) => out.push(NState::Class(ranges.clone(), *neg)),
+            Tok::Star => out.push(NState::Star),
+            Tok::DoubleStar => out.push(NState::DoubleStar),
+            Tok::DirsSlash => {
+                out.push(NState::DirSlashEntry);
+                out.push(NState::DirSlashRun);
+            }
+        }
+    }
+    out
 }
 
 impl GlobMatcher {
     pub(crate) fn new(pattern: &str) -> Self {
         let alternatives = expand_braces(pattern)
             .into_iter()
-            .map(|p| compile(p.strip_prefix("./").unwrap_or(&p).as_bytes()))
+            .map(|p| nfa_from_toks(&compile(p.strip_prefix("./").unwrap_or(&p).as_bytes())))
             .collect();
         Self { alternatives }
     }
@@ -258,8 +289,8 @@ impl GlobMatcher {
         let path = path.strip_prefix("./").unwrap_or(path);
         let mut rank = None;
         let mut state = Vec::new();
-        for toks in &self.alternatives {
-            let states = token_states(toks, path.as_bytes());
+        for nfa in &self.alternatives {
+            let states = token_states(nfa, path.as_bytes());
             if let Some(r) = states.iter().rposition(|&x| x) {
                 rank = Some(rank.map_or(r, |cur: usize| cur.max(r)));
             }
@@ -283,59 +314,70 @@ impl GlobMatcher {
     }
 }
 
-fn token_states(toks: &[Tok], input: &[u8]) -> Vec<bool> {
-    let n = toks.len();
+fn token_states(nfa: &[NState], input: &[u8]) -> Vec<bool> {
+    let n = nfa.len();
     let mut states = vec![false; n + 1];
     states[0] = true;
-    close(toks, &mut states);
+    close(nfa, &mut states);
     for &byte in input {
         let mut next = vec![false; n + 1];
-        for j in 0..n {
-            if !states[j] {
+        for i in 0..n {
+            if !states[i] {
                 continue;
             }
-            match &toks[j] {
-                Tok::Byte(b) => {
+            match &nfa[i] {
+                NState::Byte(b) => {
                     if *b == byte {
-                        next[j + 1] = true;
+                        next[i + 1] = true;
                     }
                 }
-                Tok::Any => {
+                NState::Any => {
                     if byte != b'/' {
-                        next[j + 1] = true;
+                        next[i + 1] = true;
                     }
                 }
-                Tok::Class(ranges, neg) => {
+                NState::Class(ranges, neg) => {
                     if byte != b'/'
                         && (ranges.iter().any(|(a, b)| (*a..=*b).contains(&byte)) != *neg)
                     {
-                        next[j + 1] = true;
+                        next[i + 1] = true;
                     }
                 }
-                Tok::Star => {
+                NState::Star => {
                     if byte != b'/' {
-                        next[j] = true;
+                        next[i] = true;
                     }
                 }
-                Tok::DoubleStar => next[j] = true,
-                Tok::DirsSlash => {
-                    next[j] = true;
+                NState::DoubleStar => next[i] = true,
+                NState::DirSlashEntry => {
+                    next[i + 1] = true;
                     if byte == b'/' {
-                        next[j + 1] = true;
+                        next[i + 2] = true;
+                    }
+                }
+                NState::DirSlashRun => {
+                    next[i] = true;
+                    if byte == b'/' {
+                        next[i + 1] = true;
                     }
                 }
             }
         }
-        close(toks, &mut next);
+        close(nfa, &mut next);
         states = next;
     }
     states
 }
 
-fn close(toks: &[Tok], states: &mut [bool]) {
-    for j in 0..toks.len() {
-        if states[j] && matches!(toks[j], Tok::Star | Tok::DoubleStar | Tok::DirsSlash) {
-            states[j + 1] = true;
+fn close(nfa: &[NState], states: &mut [bool]) {
+    for i in 0..nfa.len() {
+        if !states[i] {
+            continue;
+        }
+        match nfa[i] {
+            NState::Star | NState::DoubleStar => states[i + 1] = true,
+            NState::DirSlashEntry => states[i + 2] = true,
+            _ => {}
         }
     }
 }
@@ -385,5 +427,65 @@ mod tests {
                 .prefix_rank("packages/b")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn dirslash_states_preserve_segment_boundaries() {
+        let matcher = GlobMatcher::new("packages/**/third/**");
+        assert!(matcher.prefix_rank("packages/b/a0third").is_some());
+        assert!(matcher.prefix_rank("packages/b/third").is_some());
+        assert_ne!(
+            matcher.prefix_state("packages/b/a0third"),
+            matcher.prefix_state("packages/b/third")
+        );
+        assert!(matches(
+            "packages/**/third/**",
+            "packages/b/third/next/package.json"
+        ));
+        assert!(!matches(
+            "packages/**/third/**",
+            "packages/b/a0third/next/package.json"
+        ));
+    }
+
+    #[test]
+    fn prefix_state_acceptance_matches_matcher() {
+        let patterns = [
+            "src/**/*.ts",
+            "src/*.ts",
+            "packages/**/third/**",
+            "packages/**third/**",
+            "a/**/b",
+            "**/*.{ts,tsx}",
+            "dist/**",
+            "a/*/b",
+            "[a-c]?.md",
+        ];
+        let paths = [
+            "src/a.ts",
+            "src/x/y/a.ts",
+            "src/x/a.ts",
+            "packages/b/third/next",
+            "packages/b/a0third/next",
+            "packages/b/x/third",
+            "a/b",
+            "a/x/b",
+            "a/b.tsx",
+            "dist/a/b.js",
+            "b1.md",
+            "",
+        ];
+        for pattern in patterns {
+            let matcher = GlobMatcher::new(pattern);
+            for path in paths {
+                let accepted = matcher.alternatives.iter().any(|nfa| {
+                    token_states(nfa, path.as_bytes())
+                        .last()
+                        .copied()
+                        .unwrap_or(false)
+                });
+                assert_eq!(accepted, matches(pattern, path), "{pattern} {path}");
+            }
+        }
     }
 }

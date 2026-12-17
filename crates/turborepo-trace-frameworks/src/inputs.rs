@@ -1350,7 +1350,7 @@ fn regex_literal_segment(segment: &str) -> Option<String> {
             if next.is_ascii_alphanumeric() {
                 out.push('*');
             } else {
-                out.push(next);
+                push_glob_literal(&mut out, next);
             }
             continue;
         }
@@ -1363,6 +1363,18 @@ fn regex_literal_segment(segment: &str) -> Option<String> {
         out.push(c);
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// Appends a regex-literal character to a glob pattern with any glob syntax
+/// escaped, so the recovery matcher treats it literally.
+fn push_glob_literal(out: &mut String, c: char) {
+    if matches!(
+        c,
+        '\\' | '*' | '?' | '[' | ']' | '{' | '}' | '(' | ')' | '+' | '@' | '!' | '|'
+    ) {
+        out.push('\\');
+    }
+    out.push(c);
 }
 
 #[cfg(test)]
@@ -1926,6 +1938,81 @@ mod tests {
             tests
                 .iter()
                 .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    /// A replay route stopped at a link cycle must be reported incomplete so
+    /// filter-aware recovery can walk deeper spellings through the loop.
+    #[test]
+    fn enumerate_and_any_test_recover_loop_spellings_after_cycle_pruned_replay() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("foo.test.ts"), "test").unwrap();
+        turborepo_trace_core::os::symlink(".", src.join("loop")).unwrap();
+        let d = TestDiscovery {
+            roots: vec![src.clone()],
+            glob_base: Some(src.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob("loop/loop/loop/loop/*.test.ts".into())],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &src.join("loop/loop/loop/loop/foo.test.ts")),
+            "{tests:?}"
+        );
+        assert!(crate::fsx::with_fs(&fs, || d.any_test()));
+    }
+
+    /// A regex literal directory containing glob metacharacters must keep
+    /// being matched literally after recovery turns its literal segments into
+    /// a glob.
+    #[test]
+    fn enumerate_keeps_literal_bracket_regex_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third[case]"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let pattern = format!(
+            "^{}/src/b/third\\[case\\]/",
+            regex_escape(root.to_string_lossy().as_ref())
+        );
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Regex(JsRegex::new(&pattern, ""))],
+            absolute: true,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third[case]/next/next/next/next/next/foo.test.ts")),
             "{tests:?}"
         );
     }

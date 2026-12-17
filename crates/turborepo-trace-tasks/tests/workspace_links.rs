@@ -772,6 +772,50 @@ fn discover_keeps_package_when_globstar_crosses_segments() {
     assert!(ws.package("globstar-crossing").is_some(), "{found:?}");
 }
 
+/// `**/` in a workspace glob may only finish at a directory boundary:
+/// `packages/**/third/**` rejects `packages/b/a0third` but accepts
+/// `packages/b/third`. Recovery must not merge their states and skip the
+/// truncated accepted route.
+#[test]
+fn discover_keeps_package_when_globstar_dir_boundary_is_preserved() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    write(
+        &root,
+        "package.json",
+        r#"{"workspaces":["packages/**/third/**","!packages/a/**"]}"#,
+    );
+    for d in ["shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    write(
+        &root,
+        "d5/package.json",
+        r#"{"name":"globstar-boundary","version":"1.0.0"}"#,
+    );
+    for sibling in [
+        "a0third", "a1third", "a2third", "a3third", "a4third", "a5third", "third",
+    ] {
+        turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+    }
+    for i in 0..5 {
+        turborepo_trace_core::os::symlink(
+            format!("../d{}", i + 1),
+            root.join(format!("d{i}/next")),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(root.join("packages")).unwrap();
+    for alias in ["a", "b"] {
+        turborepo_trace_core::os::symlink("../shared", root.join(format!("packages/{alias}")))
+            .unwrap();
+    }
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(ws.package("globstar-boundary").is_some(), "{found:?}");
+}
+
 #[test]
 fn discover_keeps_alias_package_past_deep_wildcard_exclusion() {
     let t = tempfile::tempdir().unwrap();

@@ -1029,6 +1029,7 @@ fn replay_inner(
                 let real = real_dir(&e.path);
                 let mut branch = ancestors.clone();
                 if !branch.insert(real.clone()) {
+                    truncated = true;
                     continue;
                 }
                 budget.budget -= 1;
