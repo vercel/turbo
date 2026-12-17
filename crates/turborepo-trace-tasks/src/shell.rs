@@ -75,6 +75,7 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
             redirect_target: false,
             assignment_value: false,
             output_option_value: false,
+            preserve_single_quotes: false,
             unknown: Rc::new(BTreeSet::new()),
             unset: Rc::new(BTreeSet::new()),
             shell_templates: Rc::new(BTreeMap::new()),
@@ -160,6 +161,9 @@ struct Lexer {
     assignment_value: bool,
     /// Whether the current word is the argument of an output option.
     output_option_value: bool,
+    /// Inside a double-quoted parameter default: single quotes are literal
+    /// characters for the child parser rather than shell quoting syntax.
+    preserve_single_quotes: bool,
     /// Names whose current shell value came from a dynamic assignment.
     unknown: Rc<BTreeSet<String>>,
     /// Names explicitly unset by an earlier shell command, distinct from
@@ -571,6 +575,7 @@ impl Lexer {
             // of leaving source to resolve against a later environment.
             assignment_value: true,
             output_option_value: false,
+            preserve_single_quotes: false,
             unknown: Rc::clone(&self.unknown),
             unset: Rc::clone(&self.unset),
             shell_templates: Rc::clone(&self.shell_templates),
@@ -687,6 +692,7 @@ impl Lexer {
                 redirect_target: false,
                 assignment_value: false,
                 output_option_value: false,
+                preserve_single_quotes: false,
                 unknown: Rc::clone(&self.unknown),
                 unset: Rc::clone(&self.unset),
                 shell_templates: Rc::clone(&self.shell_templates),
@@ -819,9 +825,7 @@ impl Lexer {
                             collect_array_outputs(alt, &mut summary, &self.budget);
                         }
                         collect_array_outputs(&w, &mut summary, &self.budget);
-                        if summary.paths.is_empty() {
-                            summary.unknown = true;
-                        }
+                        summary.unknown = true;
                         output_summary = Some(summary);
                         None
                     }
@@ -847,9 +851,7 @@ impl Lexer {
                             collect_array_outputs(alt, &mut summary, &self.budget);
                         }
                         collect_array_outputs(&w, &mut summary, &self.budget);
-                        if summary.paths.is_empty() {
-                            summary.unknown = true;
-                        }
+                        summary.unknown = true;
                         output_summary = Some(summary);
                         None
                     } else {
@@ -889,11 +891,15 @@ impl Lexer {
         let previous_assignment_value =
             std::mem::replace(&mut self.assignment_value, next_assignment_value);
         while let Some(c) = self.peek() {
-            if Self::is_word_end(c) {
+            if !self.preserve_single_quotes && Self::is_word_end(c) {
                 // `${…}` / `$(…)` are consumed by `dollar`, so a terminator here ends the word.
                 break;
             }
             match c {
+                '\'' if self.preserve_single_quotes => {
+                    w.text.push('\'');
+                    self.i += 1;
+                }
                 '\'' => {
                     bare = false;
                     self.i += 1;
@@ -1108,7 +1114,7 @@ impl Lexer {
                     (Some(v), "") => self.expand(w, v, a..self.i),
                     (Some(v), r) if r.starts_with(":-") || r.starts_with('-') => {
                         if v.is_empty() && r.starts_with(":-") {
-                            self.expand_default(&r[2..], env, w);
+                            self.expand_default(&r[2..], env, w, quoted);
                         } else {
                             self.expand(w, v, a..self.i);
                         }
@@ -1120,7 +1126,7 @@ impl Lexer {
                         } else {
                             r.strip_prefix('-').unwrap_or(r)
                         };
-                        self.expand_default(default, env, w);
+                        self.expand_default(default, env, w, quoted);
                     }
                     _ => {
                         self.issue(format!("unknown variable `${{{inner}}}`"));
@@ -1175,7 +1181,7 @@ impl Lexer {
     /// Evaluates a parameter-default word with shell expansion semantics and
     /// the shared parse budgets. Unresolved text stays dynamic with an issue so
     /// callers retain conservative input coverage.
-    fn expand_default(&mut self, default: &str, env: &Env, w: &mut Word) {
+    fn expand_default(&mut self, default: &str, env: &Env, w: &mut Word, quoted: bool) {
         if default.is_empty() {
             return;
         }
@@ -1197,6 +1203,7 @@ impl Lexer {
             redirect_target: self.redirect_target,
             assignment_value: self.assignment_value,
             output_option_value: self.output_option_value,
+            preserve_single_quotes: quoted,
             unknown: Rc::clone(&self.unknown),
             unset: Rc::clone(&self.unset),
             shell_templates: Rc::clone(&self.shell_templates),
@@ -1474,6 +1481,16 @@ type ValueSnapshot = (
     u8,
 );
 
+struct SubshellState {
+    env: Env,
+    exported: BTreeSet<String>,
+    changed_exports: BTreeSet<String>,
+    unknown: BTreeSet<String>,
+    unset: BTreeSet<String>,
+    shell_templates: BTreeMap<String, Word>,
+    shell_env_cache: Option<std::sync::Arc<Env>>,
+}
+
 struct Parser {
     lx: Lexer,
     env: Env,
@@ -1594,6 +1611,28 @@ const KEYWORDS_SKIP: &[&str] = &[
 ];
 
 impl Parser {
+    fn save_subshell_state(&self) -> SubshellState {
+        SubshellState {
+            env: self.env.clone(),
+            exported: self.exported.clone(),
+            changed_exports: self.changed_exports.clone(),
+            unknown: (*self.lx.unknown).clone(),
+            unset: (*self.lx.unset).clone(),
+            shell_templates: (*self.lx.shell_templates).clone(),
+            shell_env_cache: self.shell_env_cache.clone(),
+        }
+    }
+
+    fn restore_subshell_state(&mut self, state: SubshellState) {
+        self.env = state.env;
+        self.exported = state.exported;
+        self.changed_exports = state.changed_exports;
+        self.lx.unknown = Rc::new(state.unknown);
+        self.lx.unset = Rc::new(state.unset);
+        self.lx.shell_templates = Rc::new(state.shell_templates);
+        self.shell_env_cache = state.shell_env_cache;
+    }
+
     /// Parses a list until EOF or (at depth > 0) a closing paren.
     fn list(&mut self, cwd: &mut PathBuf, stack: &mut Vec<PathBuf>, depth: usize) {
         let mut cur = Command {
@@ -1657,11 +1696,13 @@ impl Parser {
                         self.lx.issue("nesting too deep");
                         continue;
                     }
-                    // Subshell: its cwd changes don't leak.
+                    // Subshell: its cwd, environment, and unset state don't leak.
                     let mut sub_cwd = cwd.clone();
                     let mut sub_stack = stack.clone();
                     let unknown = self.cwd_unknown;
+                    let state = self.save_subshell_state();
                     self.list(&mut sub_cwd, &mut sub_stack, depth + 1);
+                    self.restore_subshell_state(state);
                     self.cwd_unknown = unknown;
                 }
                 Tok::Sep(_) => {
@@ -1690,7 +1731,9 @@ impl Parser {
                     let mut sub_cwd = cwd.clone();
                     let mut sub_stack = stack.clone();
                     let unknown = self.cwd_unknown;
+                    let state = self.save_subshell_state();
                     self.list(&mut sub_cwd, &mut sub_stack, depth + 1);
+                    self.restore_subshell_state(state);
                     self.cwd_unknown = unknown;
                     if !redirected && !cur.argv.is_empty() {
                         let mut w = Word::lit("<(…)");
@@ -1757,16 +1800,12 @@ impl Parser {
                             if let Some(name) = array_ref_name(&word)
                                 && let Some(summary) = self.lx.array_outputs.get(name).cloned()
                             {
-                                let empty = summary.paths.is_empty();
-                                let unknown = summary.unknown;
                                 cur.possible_outputs
                                     .extend(summary.paths.into_iter().map(Word::lit));
-                                if unknown || empty {
-                                    cur.possible_outputs_unknown = true;
-                                }
-                            } else {
-                                cur.possible_outputs_unknown = true;
                             }
+                            // Any dropped alternative may contain an
+                            // unsummarized writer.
+                            cur.possible_outputs_unknown = true;
                         }
                         if (alts.len() == 1 || cur.argv.is_empty())
                             && let Some(last) = alts.pop()
@@ -3009,7 +3048,7 @@ mod tests {
             "{:?}",
             c.possible_outputs
         );
-        assert!(!c.possible_outputs_unknown);
+        assert!(c.possible_outputs_unknown);
 
         // A large literal array's summary collection is bounded and turns into
         // a conservative unknown-output summary instead of retaining all paths.
@@ -3052,6 +3091,25 @@ mod tests {
         assert_eq!(c.argv[1].text, "src/input.txt");
         assert!(!c.argv[1].dynamic);
 
+        let r = p(r#"unset F; sh -c "cat ${F:-'../fixtures/data file.json'} > dist/out.js""#);
+        let c = r.commands.last().unwrap();
+        assert_eq!(
+            c.argv[2].text,
+            "cat '../fixtures/data file.json' > dist/out.js"
+        );
+
+        // Subshell unset/env changes do not leak into the parent shell.
+        let r = p(r#"OUT=../fixtures; (unset OUT); node gen.js < "$OUT/data.json" > dist/out.js"#);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.redirects[0].target.text, "../fixtures/data.json");
+        assert!(!c.redirects[0].target.dynamic);
+
+        // A double-quoted enclosing word preserves spaces in the default.
+        let r = p(r#"A=; node gen.js < "${A:-../fixtures/a b.txt}" > dist/out.js"#);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.redirects[0].target.text, "../fixtures/a b.txt");
+        assert!(!c.redirects[0].target.dynamic);
+
         // When only a prefix of array alternatives fits the copy budget, the
         // output summary for all known alternatives is still retained.
         let pad = "x".repeat(4096);
@@ -3077,5 +3135,25 @@ mod tests {
             "{:?}",
             c.possible_outputs
         );
+
+        // A discarded alternative may hide an unsummarized writer; mark
+        // unknown outputs even when other alternatives contributed paths.
+        let define = "y".repeat(2000);
+        let mut src = format!("PAD={pad}; noise=(echo \"$PAD\"); ");
+        for _ in 0..255 {
+            src.push_str("\"${noise[@]}\"; ");
+        }
+        src.push_str(&format!(
+            "cmd=(esbuild src/index.js --outfile=dist/first.js '--define:PAD={define}'); \
+             cmd=(bash -c 'cat src/index.js > dist/out.js; : <{define}>'); \"${{cmd[@]}}\""
+        ));
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert!(
+            c.possible_outputs.iter().any(|w| w.text == "dist/first.js"),
+            "{:?}",
+            c.possible_outputs
+        );
+        assert!(c.possible_outputs_unknown);
     }
 }

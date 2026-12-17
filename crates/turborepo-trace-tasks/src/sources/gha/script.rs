@@ -1543,6 +1543,14 @@ mod tests {
             "{:?}",
             out.inputs
         );
+        let out = run(r#"unset F; sh -c "cat ${F:-'../fixtures/data file.json'} > dist/out.js""#);
+        assert!(
+            out.inputs
+                .iter()
+                .any(|p| p.ends_with("fixtures/data file.json")),
+            "{:?}",
+            out.inputs
+        );
 
         // Double quotes and backslash escapes in child text must not make an
         // apostrophe look like a single-quoted placeholder.

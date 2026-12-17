@@ -414,6 +414,9 @@ fn assert_generated_output_links_consumer_at(
         r#"{"name":"@acme/fixtures","version":"1.0.0"}"#,
     );
     write(r, "packages/fixtures/data.json", "{\"value\":1}\n");
+    if changed.starts_with("packages/fixtures/") && changed != "packages/fixtures/data.json" {
+        write(r, changed, "{\"value\":1}\n");
+    }
     let package = serde_json::json!({
         "name": "@acme/app",
         "version": "1.0.0",
@@ -557,6 +560,24 @@ fn explicit_unset_default_keeps_output_links() {
         "explicit unset default argument",
         "unset F; D=../fixtures/data.json; cat ${F:-$D} > dist/out.js",
     );
+    assert_generated_output_links_consumer_at(
+        "quoted default fixture with spaces",
+        r#"unset F; sh -c "cat ${F:-'../fixtures/data file.json'} > dist/out.js""#,
+        "packages/fixtures/data file.json",
+        "packages/app/dist/out.js",
+        "../../../packages/app/dist/out.js",
+    );
+    assert_generated_output_links_consumer(
+        "subshell unset state",
+        r#"OUT=../fixtures; (unset OUT); node gen.js < "$OUT/data.json" > dist/out.js"#,
+    );
+    assert_generated_output_links_consumer_at(
+        "empty default with spaces",
+        r#"A=; node gen.js < "${A:-../fixtures/a b.txt}" > dist/out.js"#,
+        "packages/fixtures/a b.txt",
+        "packages/app/dist/out.js",
+        "../../../packages/app/dist/out.js",
+    );
 }
 
 #[test]
@@ -634,6 +655,25 @@ fn partial_array_copy_keeps_all_output_summaries() {
     ));
     assert_generated_output_links_consumer_changed(
         "partial array copy output",
+        &script,
+        "packages/app/src/index.js",
+    );
+}
+
+#[test]
+fn dropped_array_alternative_marks_unknown_outputs() {
+    let pad = "x".repeat(4096);
+    let define = "y".repeat(2000);
+    let mut script = format!("PAD={pad}; noise=(echo \"$PAD\"); ");
+    for _ in 0..255 {
+        script.push_str("\"${noise[@]}\"; ");
+    }
+    script.push_str(&format!(
+        "cmd=(esbuild src/index.js --outfile=dist/first.js '--define:PAD={define}'); cmd=(bash -c \
+         'cat src/index.js > dist/out.js; : <{define}>'); \"${{cmd[@]}}\""
+    ));
+    assert_generated_output_links_consumer_changed(
+        "dropped array alternative unknown output",
         &script,
         "packages/app/src/index.js",
     );
