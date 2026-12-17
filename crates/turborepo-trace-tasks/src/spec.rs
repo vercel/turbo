@@ -1244,6 +1244,11 @@ pub struct Word {
     /// template, snapshotted when it was assigned.
     #[serde(skip)]
     pub assignment_templates: Option<std::sync::Arc<std::collections::BTreeMap<String, Word>>>,
+    /// Depth of the recursive ownership chain through
+    /// [`Word::assignment_templates`], bounded when captured so discarding
+    /// a template cannot overflow the stack.
+    #[serde(skip)]
+    pub assignment_template_depth: u8,
 }
 
 impl PartialEq for Word {
@@ -1266,6 +1271,15 @@ impl PartialEq for Word {
         let ub = other.assignment_unknown.as_deref();
         let ta = self.assignment_templates.as_deref();
         let tb = other.assignment_templates.as_deref();
+        if ea.is_none()
+            && eb.is_none()
+            && ua.is_none()
+            && ub.is_none()
+            && ta.is_none()
+            && tb.is_none()
+        {
+            return true;
+        }
         for name in env_refs(&self.text, &self.escaped_dollars) {
             let va = ea.and_then(|e| e.get(name));
             let vb = eb.and_then(|e| e.get(name));
@@ -1282,12 +1296,84 @@ impl PartialEq for Word {
 
 impl Eq for Word {}
 
+/// The shell-variable names `text` references, skipping escaped dollars and
+/// literal dollars inside single-quoted command-substitution source. Escaped
+/// offsets are consumed with a monotonic cursor so the scan stays linear.
 pub(crate) fn env_refs<'a>(text: &'a str, escaped_dollars: &[usize]) -> Vec<&'a str> {
     let mut out = Vec::new();
     let b = text.as_bytes();
-    let mut i = 0;
+    let mut escaped_idx = 0usize;
+    let mut i = 0usize;
+    // Each entry is a command-substitution context: (quote, paren depth).
+    let mut subst: Vec<(Option<u8>, usize)> = Vec::new();
     while i < b.len() {
-        if b[i] != b'$' || escaped_dollars.contains(&i) {
+        while escaped_idx < escaped_dollars.len() && escaped_dollars[escaped_idx] < i {
+            escaped_idx += 1;
+        }
+        if let Some((quote, paren)) = subst.last_mut() {
+            let c = b[i];
+            match *quote {
+                Some(b'\'') => {
+                    if c == b'\'' {
+                        *quote = None;
+                    }
+                    i += 1;
+                    continue;
+                }
+                Some(b'"') => {
+                    if c == b'\\' {
+                        i = (i + 2).min(b.len());
+                        continue;
+                    }
+                    if c == b'"' {
+                        *quote = None;
+                        i += 1;
+                        continue;
+                    }
+                }
+                _ => {
+                    if c == b'\'' {
+                        *quote = Some(b'\'');
+                        i += 1;
+                        continue;
+                    }
+                    if c == b'"' {
+                        *quote = Some(b'"');
+                        i += 1;
+                        continue;
+                    }
+                    if c == b'\\' {
+                        i = (i + 2).min(b.len());
+                        continue;
+                    }
+                    if c == b'(' {
+                        *paren += 1;
+                        i += 1;
+                        continue;
+                    }
+                    if c == b')' {
+                        if *paren == 0 {
+                            subst.pop();
+                        } else {
+                            *paren -= 1;
+                        }
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if b[i] == b'$' && escaped_dollars.get(escaped_idx) == Some(&i) {
+            escaped_idx += 1;
+            i += 1;
+            continue;
+        }
+        if b.get(i) == Some(&b'$') && b.get(i + 1) == Some(&b'(') {
+            subst.push((None, 0));
+            i += 2;
+            continue;
+        }
+        if b[i] != b'$' {
             i += 1;
             continue;
         }
@@ -1329,6 +1415,7 @@ impl Word {
             assignment_env: None,
             assignment_unknown: None,
             assignment_templates: None,
+            assignment_template_depth: 0,
         }
     }
 
@@ -1415,7 +1502,7 @@ pub struct Command {
     /// recognizer parse an inline shell command from its source or a known
     /// variable value without copying a huge expansion into the word.
     #[serde(skip)]
-    pub shell_env: Option<BTreeMap<String, String>>,
+    pub shell_env: Option<std::sync::Arc<BTreeMap<String, String>>>,
     /// Outer shell variables exported to a child shell process, with `None`
     /// for exported names whose current value is unknown.
     #[serde(skip)]

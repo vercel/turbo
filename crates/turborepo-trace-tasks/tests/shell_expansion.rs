@@ -101,3 +101,58 @@ fn a_doubling_script_stays_within_the_expansion_budget() {
     assert!(!parsed.uncertainties.is_empty());
     assert!(parsed.expansion_budget_exhausted);
 }
+
+fn parse_peak(script: &str) -> usize {
+    let env = BTreeMap::new();
+    let before = LIVE.load(Ordering::Relaxed);
+    PEAK.store(before, Ordering::Relaxed);
+    let parsed = shell::parse(script, Path::new("/r/pkg"), &env);
+    let peak = PEAK.load(Ordering::Relaxed).saturating_sub(before);
+    drop(parsed);
+    peak
+}
+
+/// Security regressions: post-budget array amplification, oversized path
+/// classification, and array/snapshot attacks stay within the parse budget.
+#[test]
+fn snapshot_and_expansion_amplification_stay_bounded() {
+    let mut amplified = format!("A={}\n", "x".repeat(4096));
+    for _ in 0..17 {
+        amplified.push_str("echo $A\n");
+    }
+    amplified.push_str(&format!("V={}\narr=(\n", "y".repeat(200)));
+    for _ in 0..800 {
+        amplified.push_str(&"\"$V\" ".repeat(16));
+    }
+    amplified.push_str("\n)\n");
+    amplified.push_str(&"\"${arr[@]}\"\n".repeat(16));
+    let peak = parse_peak(&amplified);
+    assert!(
+        peak < BUDGET,
+        "post-budget array amplification peaked at {} MB",
+        peak / (1024 * 1024)
+    );
+
+    let big = "x".repeat(1_000_000);
+    let mut classified = format!("BIG={big}\n");
+    for _ in 0..500 {
+        classified.push_str("echo $BIG\n");
+    }
+    let peak = parse_peak(&classified);
+    assert!(
+        peak < BUDGET,
+        "oversized value classification peaked at {} MB",
+        peak / (1024 * 1024)
+    );
+
+    let mut arrays = format!("BIG={big}\n");
+    for i in 0..500 {
+        arrays.push_str(&format!("arr{i}=(echo $UNKNOWN)\n"));
+    }
+    let peak = parse_peak(&arrays);
+    assert!(
+        peak < BUDGET,
+        "uninvoked array snapshots peaked at {} MB",
+        peak / (1024 * 1024)
+    );
+}

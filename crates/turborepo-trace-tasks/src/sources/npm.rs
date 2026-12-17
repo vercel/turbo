@@ -499,7 +499,7 @@ impl Recognizer for Concurrently {
         // filesystem) costs more than it buys: fall back to the whole package
         // (the registry adds it for the uncertainty).
         const MAX_COMMANDS: usize = 64;
-        let outer_env = cmd.shell_env.as_ref().unwrap_or(cx.env);
+        let outer_env = cmd.shell_env.as_deref().unwrap_or(cx.env);
         let words: Vec<&crate::spec::Word> = cmd.arg_words().iter().collect();
         let mut i = 0;
         let mut commands = 0;

@@ -75,12 +75,13 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
             redirect_target: false,
             assignment_value: false,
             output_option_value: false,
-            unknown: BTreeSet::new(),
-            shell_templates: BTreeMap::new(),
+            unknown: Rc::new(BTreeSet::new()),
+            shell_templates: Rc::new(BTreeMap::new()),
         },
         env: env.clone(),
         exported: env.keys().cloned().collect(),
         changed_exports: BTreeSet::new(),
+        env_snapshot: None,
         out: Vec::new(),
         cwd_unknown: false,
     };
@@ -158,10 +159,10 @@ struct Lexer {
     /// Whether the current word is the argument of an output option.
     output_option_value: bool,
     /// Names whose current shell value came from a dynamic assignment.
-    unknown: BTreeSet<String>,
+    unknown: Rc<BTreeSet<String>>,
     /// Dynamic command assignments kept as recoverable source templates for
     /// inline shell parsing, keyed by variable name.
-    shell_templates: BTreeMap<String, Word>,
+    shell_templates: Rc<BTreeMap<String, Word>>,
 }
 
 #[derive(Debug, Default)]
@@ -171,6 +172,12 @@ struct ExpansionBudget {
     /// Bytes of expanded values written into redirection targets and
     /// assignment values so far ([`MAX_RECOVERY_EXPANSION`]).
     recovery_used: Cell<usize>,
+    /// Bytes of expanded values copied by array expansions so far.
+    array_expanded: Cell<usize>,
+    /// Bytes retained in environment, unknown-name, and template snapshots.
+    snapshot_used: Cell<usize>,
+    /// Bytes scanned while classifying path-like expanded values.
+    classification_used: Cell<usize>,
     /// Whether any expansion limit was reached.
     exhausted: Cell<bool>,
 }
@@ -202,6 +209,19 @@ const MAX_RECOVERY_EXPANSION: usize = 64 * 1024;
 /// regardless of length so long known output paths also keep their producer
 /// links.
 const MAX_POST_BUDGET_VALUE: usize = 256;
+/// Total extra bytes one parse may copy after its expansion budget is spent.
+/// Bounds repeated short post-budget expansions so they cannot amplify into an
+/// oversized array or command argument.
+const MAX_POST_BUDGET_TOTAL: usize = 512 * 1024;
+/// Total bytes one parse may retain in environment and recovery snapshots.
+const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+/// Total bytes copied by repeated `${NAME[@]}` array expansions in one parse.
+const MAX_ARRAY_EXPANSION_BYTES: usize = 1024 * 1024;
+/// Total bytes scanned by path-like value classification in one parse.
+const MAX_CLASSIFICATION_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum recursive ownership depth kept in [`Word::assignment_templates`].
+/// Bounds stack use when a template chain is discarded.
+const MAX_TEMPLATE_CHAIN: u8 = 32;
 
 impl Lexer {
     fn peek(&self) -> Option<char> {
@@ -520,27 +540,35 @@ impl Lexer {
             // of leaving source to resolve against a later environment.
             assignment_value: true,
             output_option_value: false,
-            unknown: self.unknown.clone(),
-            shell_templates: self.shell_templates.clone(),
+            unknown: Rc::clone(&self.unknown),
+            shell_templates: Rc::clone(&self.shell_templates),
         };
         let mut words = Vec::new();
         let mut previous_is_option = false;
-        let mut env_snapshot: Option<std::sync::Arc<Env>> = None;
-        let unknown_snapshot = std::sync::Arc::new(self.unknown.clone());
         let result = loop {
             lx.output_option_value = previous_is_option;
             match lx.next(env) {
                 Tok::Word { mut word, .. } => {
                     if word.dynamic {
-                        let snapshot =
-                            env_snapshot.get_or_insert_with(|| std::sync::Arc::new(env.clone()));
-                        word.assignment_env = Some(std::sync::Arc::clone(snapshot));
-                        word.assignment_unknown = Some(std::sync::Arc::clone(&unknown_snapshot));
-                        word.assignment_templates = template_dependencies(
+                        word.assignment_env = Some(env_snapshot_for(
+                            &word.text,
+                            &word.escaped_dollars,
+                            env,
+                            &self.budget,
+                        ));
+                        word.assignment_unknown = Some(unknown_snapshot_for(
+                            &word.text,
+                            &word.escaped_dollars,
+                            &self.unknown,
+                        ));
+                        let (templates, depth) = template_dependencies(
                             &word.text,
                             &word.escaped_dollars,
                             &self.shell_templates,
+                            &self.budget,
                         );
+                        word.assignment_templates = templates;
+                        word.assignment_template_depth = depth;
                     }
                     previous_is_option = is_output_option(&word.text);
                     words.push(word);
@@ -621,18 +649,19 @@ impl Lexer {
                 redirect_target: false,
                 assignment_value: false,
                 output_option_value: false,
-                unknown: BTreeSet::new(),
-                shell_templates: self.shell_templates.clone(),
+                unknown: Rc::clone(&self.unknown),
+                shell_templates: Rc::clone(&self.shell_templates),
             },
             env: env.clone(),
             exported: env.keys().cloned().collect(),
             changed_exports: BTreeSet::new(),
+            env_snapshot: None,
             out: Vec::new(),
             cwd_unknown: false,
         };
         let mut cwd = PathBuf::from(UNKNOWN);
         p.list(&mut cwd, &mut Vec::new(), 0);
-        if !p.lx.issues.is_empty() {
+        if p.lx.issues.iter().any(|issue| !is_budget_diagnostic(issue)) {
             return None;
         }
         let [c] = p.out.as_slice() else {
@@ -737,7 +766,7 @@ impl Lexer {
                 // `NAME=( … )`: the first literal, or one more.
                 (false, None, Some(w)) => Some(vec![w]),
                 (false, Some(Some(mut alts)), Some(w)) => {
-                    if !alts.contains(&w) {
+                    if alts.len() < MAX_ARRAY_LITERALS && !alts.contains(&w) {
                         alts.push(w);
                     }
                     Some(alts)
@@ -746,9 +775,13 @@ impl Lexer {
                 (true, Some(Some(mut alts)), Some(w)) if append => {
                     let longer: Vec<Vec<Word>> = alts
                         .iter()
+                        .filter(|_| alts.len() < MAX_ARRAY_LITERALS)
                         .map(|a| a.iter().chain(&w).cloned().collect())
                         .collect();
                     for l in longer {
+                        if alts.len() >= MAX_ARRAY_LITERALS {
+                            break;
+                        }
                         if !alts.contains(&l) {
                             alts.push(l);
                         }
@@ -756,8 +789,7 @@ impl Lexer {
                     Some(alts)
                 }
                 _ => None,
-            }
-            .filter(|alts| alts.len() <= MAX_ARRAY_LITERALS);
+            };
             self.arrays.insert(name.clone(), known);
             let mut value = Word::lit(self.s[a..self.i].iter().collect::<String>());
             value.dynamic = true;
@@ -1071,12 +1103,35 @@ impl Lexer {
             w.explicit = false;
             return;
         }
-        let is_plain_path = !v.is_empty()
-            && v.bytes().all(|b| {
-                !b.is_ascii_whitespace()
-                    && !matches!(b, b';' | b'|' | b'&' | b'>' | b'<' | b'$' | b'`')
-            })
-            && v.bytes().any(|b| matches!(b, b'/' | b'\\' | b'.' | b':'));
+        let is_plain_path = if fits_recovery_word && !v.is_empty() {
+            let scan = v.len();
+            let scanned = self.budget.classification_used.get();
+            if scanned.saturating_add(scan) <= MAX_CLASSIFICATION_BYTES {
+                self.budget.classification_used.set(scanned + scan);
+                let mut plain = true;
+                let mut path = false;
+                for b in v.bytes() {
+                    if b == b' ' {
+                        continue;
+                    }
+                    if b.is_ascii_whitespace()
+                        || matches!(b, b';' | b'|' | b'&' | b'>' | b'<' | b'$' | b'`')
+                    {
+                        plain = false;
+                        break;
+                    }
+                    if matches!(b, b'/' | b'\\' | b'.' | b':') {
+                        path = true;
+                    }
+                }
+                plain && path
+            } else {
+                self.budget.exhausted.set(true);
+                false
+            }
+        } else {
+            false
+        };
         let option_output = w.text.starts_with('-') && w.text.contains('=');
         let preserves_output = self.redirect_target
             || self.assignment_value
@@ -1084,8 +1139,13 @@ impl Lexer {
             || option_output
             || is_plain_path;
         let fits_allowed_word = fits_word || (preserves_output && fits_recovery_word);
-        if fits_allowed_word && (preserves_output || v.len() <= MAX_POST_BUDGET_VALUE) {
+        let post_budget_limit = limit.saturating_add(MAX_POST_BUDGET_TOTAL);
+        if fits_allowed_word
+            && (preserves_output || v.len() <= MAX_POST_BUDGET_VALUE)
+            && used_bytes.saturating_add(v.len()) <= post_budget_limit
+        {
             self.budget.exhausted.set(true);
+            used.set(used_bytes.saturating_add(v.len()));
             if used_bytes.saturating_add(v.len()) > limit {
                 self.issue(format!(
                     "expanded values past {limit} bytes in one command line"
@@ -1123,33 +1183,121 @@ fn push_expanded(w: &mut Word, v: &str) {
     w.text.push_str(v);
 }
 
-/// Recovery templates referenced by `text`, or `None` when it references none.
+fn charge_snapshot(budget: &ExpansionBudget, bytes: usize) -> bool {
+    let used = budget.snapshot_used.get();
+    if used.saturating_add(bytes) > MAX_SNAPSHOT_BYTES {
+        budget.exhausted.set(true);
+        return false;
+    }
+    budget.snapshot_used.set(used.saturating_add(bytes));
+    true
+}
+
+/// Environment values referenced by `text`, without copying unrelated
+/// variables.
+fn env_snapshot_for(
+    text: &str,
+    escaped_dollars: &[usize],
+    env: &Env,
+    budget: &ExpansionBudget,
+) -> std::sync::Arc<Env> {
+    let mut snapshot = BTreeMap::new();
+    for name in crate::spec::env_refs(text, escaped_dollars) {
+        if snapshot.contains_key(name) {
+            continue;
+        }
+        if let Some(value) = env.get(name) {
+            let bytes = name.len().saturating_add(value.len());
+            if charge_snapshot(budget, bytes) {
+                snapshot.insert(name.to_string(), value.clone());
+            }
+        }
+    }
+    std::sync::Arc::new(snapshot)
+}
+
+/// Unknown-variable names referenced by `text`, without copying unrelated
+/// names.
+fn unknown_snapshot_for(
+    text: &str,
+    escaped_dollars: &[usize],
+    unknown: &BTreeSet<String>,
+) -> std::sync::Arc<BTreeSet<String>> {
+    let names = crate::spec::env_refs(text, escaped_dollars)
+        .into_iter()
+        .filter(|name| unknown.contains(*name))
+        .map(str::to_string)
+        .collect();
+    std::sync::Arc::new(names)
+}
+
+/// Recovery templates referenced by `text`, plus the bounded ownership depth
+/// of the resulting snapshot.
 fn template_dependencies(
     text: &str,
     escaped_dollars: &[usize],
     templates: &BTreeMap<String, Word>,
-) -> Option<std::sync::Arc<BTreeMap<String, Word>>> {
+    budget: &ExpansionBudget,
+) -> (Option<std::sync::Arc<BTreeMap<String, Word>>>, u8) {
     if templates.is_empty() {
-        return None;
+        return (None, 0);
     }
     let mut dependencies = BTreeMap::new();
+    let mut depth = 0u8;
     for reference in crate::spec::env_refs(text, escaped_dollars) {
+        if dependencies.contains_key(reference) {
+            continue;
+        }
         if let Some(template) = templates.get(reference) {
-            dependencies.insert(reference.to_string(), template.clone());
+            if !charge_snapshot(budget, template.text.len()) {
+                continue;
+            }
+            let mut template = template.clone();
+            if template.assignment_template_depth >= MAX_TEMPLATE_CHAIN {
+                template.assignment_templates = None;
+                template.assignment_template_depth = 0;
+            }
+            depth = depth.max(template.assignment_template_depth);
+            dependencies.insert(reference.to_string(), template);
         }
     }
-    (!dependencies.is_empty()).then(|| std::sync::Arc::new(dependencies))
+    if dependencies.is_empty() {
+        (None, 0)
+    } else {
+        (
+            Some(std::sync::Arc::new(dependencies)),
+            depth.saturating_add(1),
+        )
+    }
 }
+
+type ValueSnapshot = (
+    std::sync::Arc<Env>,
+    std::sync::Arc<BTreeSet<String>>,
+    Option<std::sync::Arc<BTreeMap<String, Word>>>,
+    u8,
+);
 
 struct Parser {
     lx: Lexer,
     env: Env,
     exported: BTreeSet<String>,
     changed_exports: BTreeSet<String>,
+    /// Cached immutable snapshot of `env` shared by commands until the
+    /// environment changes.
+    env_snapshot: Option<std::sync::Arc<Env>>,
     out: Vec<Command>,
     /// The working directory is not known: a `cd` to a computed directory came
     /// before.
     cwd_unknown: bool,
+}
+
+/// Whether an issue is only a diagnostic that budget exhaustion still
+/// preserved the expanded value, rather than a failure of the parse itself.
+fn is_budget_diagnostic(detail: &str) -> bool {
+    detail.starts_with("expanded values past ")
+        || detail.starts_with("an expanded word past ")
+        || detail.starts_with("shell expansion budget")
 }
 
 /// Whether a word is an option whose next argument may name an output path.
@@ -1371,7 +1519,7 @@ impl Parser {
 
     /// The literals `word` may expand to when it is exactly `${NAME[@]}` (or
     /// `[*]`) of an array whose literals are known and not empty.
-    fn array_expansion(&self, word: &Word) -> Option<Vec<Vec<Word>>> {
+    fn array_expansion(&mut self, word: &Word) -> Option<Vec<Vec<Word>>> {
         if !word.dynamic {
             return None;
         }
@@ -1380,7 +1528,51 @@ impl Parser {
             .strip_prefix("${")
             .and_then(|t| t.strip_suffix("[@]}").or_else(|| t.strip_suffix("[*]}")))?;
         let alts = self.lx.arrays.get(name)?.as_ref()?;
-        (!alts.is_empty() && alts.iter().all(|a| !a.is_empty())).then(|| alts.clone())
+        if alts.is_empty() || !alts.iter().all(|a| !a.is_empty()) {
+            return None;
+        }
+        let mut out = Vec::new();
+        let mut truncated = false;
+        for alt in alts {
+            let bytes: usize = alt
+                .iter()
+                .map(|word| word.text.len())
+                .fold(0usize, usize::saturating_add);
+            let used = self.lx.budget.array_expanded.get();
+            if used.saturating_add(bytes) > MAX_ARRAY_EXPANSION_BYTES {
+                truncated = true;
+                break;
+            }
+            self.lx
+                .budget
+                .array_expanded
+                .set(used.saturating_add(bytes));
+            out.push(alt.clone());
+        }
+        if truncated {
+            self.lx.issue("shell array expansion budget exhausted");
+            self.lx.budget.exhausted.set(true);
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Snapshot only the state referenced by one dynamic value, using the
+    /// pre-command environment, unknown set, and template map.
+    fn snapshot_value(&self, value: &Word) -> ValueSnapshot {
+        let env = env_snapshot_for(
+            &value.text,
+            &value.escaped_dollars,
+            &self.env,
+            &self.lx.budget,
+        );
+        let unknown = unknown_snapshot_for(&value.text, &value.escaped_dollars, &self.lx.unknown);
+        let (templates, depth) = template_dependencies(
+            &value.text,
+            &value.escaped_dollars,
+            &self.lx.shell_templates,
+            &self.lx.budget,
+        );
+        (env, unknown, templates, depth)
     }
 
     /// Keeps a dynamic assignment as a recovery template for inline shell
@@ -1389,21 +1581,42 @@ impl Parser {
         &mut self,
         name: String,
         value: &Word,
-        env: &std::sync::Arc<Env>,
-        unknown: &std::sync::Arc<BTreeSet<String>>,
-        templates: &BTreeMap<String, Word>,
+        env: std::sync::Arc<Env>,
+        unknown: std::sync::Arc<BTreeSet<String>>,
+        templates: Option<std::sync::Arc<BTreeMap<String, Word>>>,
+        depth: u8,
     ) {
         if value.text.starts_with('(') && value.text.ends_with(')') {
-            self.lx.shell_templates.remove(&name);
+            Rc::make_mut(&mut self.lx.shell_templates).remove(&name);
             return;
         }
         let mut template = value.clone();
         template.dynamic = true;
-        template.assignment_env = Some(std::sync::Arc::clone(env));
-        template.assignment_unknown = Some(std::sync::Arc::clone(unknown));
-        template.assignment_templates =
-            template_dependencies(&value.text, &value.escaped_dollars, templates);
-        self.lx.shell_templates.insert(name, template);
+        template.assignment_env = Some(env);
+        template.assignment_unknown = Some(unknown);
+        template.assignment_templates = templates;
+        template.assignment_template_depth = depth;
+        Rc::make_mut(&mut self.lx.shell_templates).insert(name, template);
+    }
+
+    /// Shared immutable environment snapshot for commands, invalidated whenever
+    /// the environment changes.
+    fn shell_env_snapshot(&mut self) -> std::sync::Arc<Env> {
+        if let Some(snapshot) = &self.env_snapshot {
+            return std::sync::Arc::clone(snapshot);
+        }
+        let bytes = self
+            .env
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(v.len()))
+            .fold(0usize, usize::saturating_add);
+        let snapshot = if charge_snapshot(&self.lx.budget, bytes) {
+            std::sync::Arc::new(self.env.clone())
+        } else {
+            std::sync::Arc::new(BTreeMap::new())
+        };
+        self.env_snapshot = Some(std::sync::Arc::clone(&snapshot));
+        snapshot
     }
 
     /// Completes the current command: handles builtins that change state, or
@@ -1421,26 +1634,27 @@ impl Parser {
         cur.cwd = cwd.clone();
         if c.argv.is_empty() && c.redirects.is_empty() {
             // Bare assignments update the environment.
-            let dynamic = c.assigns.iter().any(|(_, v)| v.dynamic);
-            let env_before = dynamic.then(|| std::sync::Arc::new(self.env.clone()));
-            let unknown_before = dynamic.then(|| std::sync::Arc::new(self.lx.unknown.clone()));
-            let templates_before = dynamic.then(|| self.lx.shell_templates.clone());
-            for (k, v) in c.assigns {
+            let snapshots: Vec<_> = c
+                .assigns
+                .iter()
+                .map(|(_, v)| v.dynamic.then(|| self.snapshot_value(v)))
+                .collect();
+            for ((k, v), snapshot) in c.assigns.into_iter().zip(snapshots) {
                 if self.exported.contains(&k) {
                     self.changed_exports.insert(k.clone());
                 }
                 if v.dynamic {
-                    if let (Some(env), Some(unknown), Some(templates)) =
-                        (&env_before, &unknown_before, &templates_before)
-                    {
-                        self.remember_template(k.clone(), &v, env, unknown, templates);
+                    if let Some((env, unknown, templates, depth)) = snapshot {
+                        self.remember_template(k.clone(), &v, env, unknown, templates, depth);
                     }
                     self.env.remove(&k);
-                    self.lx.unknown.insert(k);
+                    Rc::make_mut(&mut self.lx.unknown).insert(k);
+                    self.env_snapshot = None;
                 } else {
-                    self.lx.shell_templates.remove(&k);
-                    self.lx.unknown.remove(&k);
+                    Rc::make_mut(&mut self.lx.shell_templates).remove(&k);
+                    Rc::make_mut(&mut self.lx.unknown).remove(&k);
                     self.env.insert(k, v.text);
+                    self.env_snapshot = None;
                 }
             }
             return;
@@ -1455,17 +1669,36 @@ impl Parser {
         );
         if c.argv.iter().any(|w| w.dynamic) || shell_prog {
             if c.argv.iter().any(|w| w.dynamic) {
-                c.shell_env = Some(self.env.clone());
-                c.shell_recovery = Box::new(ShellRecovery {
-                    unknown: self.lx.unknown.clone(),
-                    templates: self.lx.shell_templates.clone(),
-                });
+                let env = self.shell_env_snapshot();
+                let mut unknown = BTreeSet::new();
+                let mut templates = BTreeMap::new();
+                for w in c.argv.iter().filter(|w| w.dynamic) {
+                    for name in crate::spec::env_refs(&w.text, &w.escaped_dollars) {
+                        if self.lx.unknown.contains(name) {
+                            unknown.insert(name.to_string());
+                        }
+                        if let Some(template) = self.lx.shell_templates.get(name)
+                            && !templates.contains_key(name)
+                            && charge_snapshot(&self.lx.budget, template.text.len())
+                        {
+                            templates.insert(name.to_string(), template.clone());
+                        }
+                    }
+                }
+                c.shell_env = Some(env);
+                c.shell_recovery = Box::new(ShellRecovery { unknown, templates });
             }
-            let exports: BTreeMap<_, _> = self
-                .changed_exports
-                .iter()
-                .map(|name| (name.clone(), self.env.get(name).cloned()))
-                .collect();
+            let mut exports = BTreeMap::new();
+            for name in &self.changed_exports {
+                let value = self.env.get(name).cloned();
+                if let Some(value) = &value
+                    && !charge_snapshot(&self.lx.budget, value.len())
+                {
+                    exports.insert(name.clone(), None);
+                    continue;
+                }
+                exports.insert(name.clone(), value);
+            }
             if !exports.is_empty() {
                 c.shell_exports = Some(exports);
             }
@@ -1500,44 +1733,50 @@ impl Parser {
                 cur.cwd = cwd.clone();
             }
             "export" => {
-                let dynamic = c
+                let prepared: Vec<_> = c
                     .argv
                     .iter()
                     .skip(1)
-                    .any(|w| w.dynamic && w.text.contains('='));
-                let env_before = dynamic.then(|| std::sync::Arc::new(self.env.clone()));
-                let unknown_before = dynamic.then(|| std::sync::Arc::new(self.lx.unknown.clone()));
-                let templates_before = dynamic.then(|| self.lx.shell_templates.clone());
-                for w in c.argv.iter().skip(1) {
+                    .map(|w| {
+                        if !w.dynamic {
+                            return None;
+                        }
+                        let (_, v) = w.text.split_once('=')?;
+                        let value_start = w.text.len() - v.len();
+                        let mut value = Word::lit(v);
+                        value.dynamic = true;
+                        value.explicit = w.explicit;
+                        value.glob = w.glob;
+                        value.escaped_dollars = w
+                            .escaped_dollars
+                            .iter()
+                            .filter_map(|p| p.checked_sub(value_start))
+                            .collect();
+                        let snapshot = self.snapshot_value(&value);
+                        Some((value, snapshot))
+                    })
+                    .collect();
+                for (w, prep) in c.argv.iter().skip(1).zip(prepared) {
                     if let Some((k, v)) = w.text.split_once('=') {
                         if w.dynamic {
-                            if let (Some(env), Some(unknown), Some(templates)) =
-                                (&env_before, &unknown_before, &templates_before)
-                            {
-                                let value_start = w.text.len() - v.len();
-                                let mut value = Word::lit(v);
-                                value.dynamic = true;
-                                value.explicit = w.explicit;
-                                value.glob = w.glob;
-                                value.escaped_dollars = w
-                                    .escaped_dollars
-                                    .iter()
-                                    .filter_map(|p| p.checked_sub(value_start))
-                                    .collect();
+                            if let Some((value, (env, unknown, templates, depth))) = prep {
                                 self.remember_template(
                                     k.to_string(),
                                     &value,
                                     env,
                                     unknown,
                                     templates,
+                                    depth,
                                 );
                             }
                             self.env.remove(k);
-                            self.lx.unknown.insert(k.to_string());
+                            Rc::make_mut(&mut self.lx.unknown).insert(k.to_string());
+                            self.env_snapshot = None;
                         } else {
-                            self.lx.shell_templates.remove(k);
+                            Rc::make_mut(&mut self.lx.shell_templates).remove(k);
                             self.env.insert(k.to_string(), v.to_string());
-                            self.lx.unknown.remove(k);
+                            Rc::make_mut(&mut self.lx.unknown).remove(k);
+                            self.env_snapshot = None;
                         }
                         self.exported.insert(k.to_string());
                         self.changed_exports.insert(k.to_string());
@@ -1550,13 +1789,38 @@ impl Parser {
                 }
             }
             "unset" => {
+                let mut vars = false;
+                let mut funcs = false;
+                let mut options = true;
+                let mut names = Vec::new();
                 for w in c.argv.iter().skip(1) {
-                    if w.is_static() && !w.text.starts_with('-') {
-                        self.env.remove(&w.text);
-                        self.lx.unknown.remove(&w.text);
-                        self.lx.shell_templates.remove(&w.text);
-                        if self.exported.remove(&w.text) {
-                            self.changed_exports.insert(w.text.clone());
+                    if options && w.is_static() && w.text == "--" {
+                        options = false;
+                        continue;
+                    }
+                    if options && w.is_static() && w.text.starts_with('-') && w.text.len() > 1 {
+                        for ch in w.text[1..].chars() {
+                            match ch {
+                                'f' => funcs = true,
+                                'v' => vars = true,
+                                _ => {}
+                            }
+                        }
+                        continue;
+                    }
+                    if w.is_static() {
+                        names.push(w.text.clone());
+                    }
+                }
+                if vars || !funcs {
+                    for name in names {
+                        if self.env.remove(&name).is_some() {
+                            self.env_snapshot = None;
+                        }
+                        Rc::make_mut(&mut self.lx.unknown).remove(&name);
+                        Rc::make_mut(&mut self.lx.shell_templates).remove(&name);
+                        if self.exported.remove(&name) {
+                            self.changed_exports.insert(name);
                         }
                     }
                 }
@@ -2198,5 +2462,86 @@ mod tests {
             "{:?}",
             r.uncertainties
         );
+    }
+
+    /// Security regressions: snapshots retain only referenced state, repeated
+    /// template ownership chains stay bounded, and budget exhaustion preserves
+    /// known directory and spaced output paths.
+    #[test]
+    fn snapshots_and_budget_paths_are_bounded() {
+        let mut src = String::new();
+        for i in 0..2_000 {
+            src.push_str(&format!("U{i}=$MISSING; "));
+        }
+        src.push_str("bash -c \"$U1999\"");
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.shell_recovery.unknown.len(), 1);
+        assert!(c.shell_recovery.unknown.contains("U1999"));
+        let template = c.shell_recovery.templates.get("U1999").unwrap();
+        assert!(
+            template
+                .assignment_env
+                .as_ref()
+                .is_some_and(|env| env.is_empty())
+        );
+        assert!(
+            template
+                .assignment_unknown
+                .as_ref()
+                .is_some_and(|unknown| unknown.is_empty())
+        );
+
+        let big = "x".repeat(100_000);
+        let r = p(&format!("BIG={big}; echo $A; echo $B; echo $C"));
+        let env0 = r.commands[0].shell_env.as_ref().unwrap();
+        assert!(
+            r.commands[1..]
+                .iter()
+                .all(|c| std::sync::Arc::ptr_eq(env0, c.shell_env.as_ref().unwrap()))
+        );
+        let r = p(&format!(
+            "BIG={big}; args=(echo \"$UNKNOWN\"); \"${{args[@]}}\""
+        ));
+        let arg = &r.commands.last().unwrap().argv[1];
+        assert!(
+            arg.assignment_env
+                .as_ref()
+                .is_some_and(|env| env.is_empty())
+        );
+        assert!(
+            arg.assignment_unknown
+                .as_ref()
+                .is_some_and(|unknown| unknown.is_empty())
+        );
+
+        let mut src = String::from("A=$MISSING;");
+        for _ in 0..3_000 {
+            src.push_str(" A=$A;");
+        }
+        src.push_str(" A=done");
+        let r = p(&src);
+        assert!(r.commands.is_empty());
+
+        let mut src = format!("ROOT=/repo/packages/app; A={}", "x".repeat(4096));
+        for _ in 0..17 {
+            src.push_str("; echo $A");
+        }
+        src.push_str("; node gen.js > $(dirname \"$ROOT/dist/out.js\")/out.js");
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.redirects[0].target.text, "/repo/packages/app/dist/out.js");
+        assert!(!c.redirects[0].target.dynamic);
+
+        let long = format!("dist/some dir/{}/out.js", "a".repeat(300));
+        let mut src = format!("A={}", "x".repeat(4096));
+        for _ in 0..17 {
+            src.push_str("; echo $A");
+        }
+        src.push_str(&format!("; O=\"{long}\"; cp in.txt $O"));
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.argv[2].text, long);
+        assert!(!c.argv[2].dynamic);
     }
 }

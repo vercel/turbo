@@ -442,7 +442,27 @@ fn matching_brace(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-const MAX_TEMPLATE_DEPTH: usize = 64;
+const MAX_TEMPLATE_DEPTH: usize = 32;
+const MAX_TEMPLATE_RECOVERY_VISITS: usize = 4096;
+const MAX_TEMPLATE_RECOVERY_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct RecoveryWork {
+    cache: std::collections::BTreeMap<usize, Option<String>>,
+    visits_left: usize,
+    bytes_left: usize,
+    depth: usize,
+}
+
+impl RecoveryWork {
+    fn new() -> RecoveryWork {
+        RecoveryWork {
+            visits_left: MAX_TEMPLATE_RECOVERY_VISITS,
+            bytes_left: MAX_TEMPLATE_RECOVERY_BYTES,
+            ..Default::default()
+        }
+    }
+}
 
 /// Expands known `$VAR` / `${VAR}` references in an outer inline word before
 /// the child shell parses the resulting command text. Values stay literal
@@ -461,7 +481,8 @@ fn outer_expand_source(
     child_env: Option<&Env>,
     templates: Option<&std::collections::BTreeMap<String, Word>>,
 ) -> String {
-    outer_expand_source_at(s, env, unknown, escaped, child_env, templates, 0)
+    let mut work = RecoveryWork::new();
+    outer_expand_source_at(s, env, unknown, escaped, child_env, templates, &mut work)
 }
 
 fn outer_expand_source_at(
@@ -471,15 +492,20 @@ fn outer_expand_source_at(
     escaped: &[usize],
     child_env: Option<&Env>,
     templates: Option<&std::collections::BTreeMap<String, Word>>,
-    depth: usize,
+    work: &mut RecoveryWork,
 ) -> String {
     const CAP: usize = 512 * 1024;
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
+    let mut escaped_idx = 0usize;
     while i < bytes.len() {
+        while escaped_idx < escaped.len() && escaped[escaped_idx] < i {
+            escaped_idx += 1;
+        }
         if bytes[i] == b'$' {
-            if escaped.contains(&i) {
+            if escaped.get(escaped_idx) == Some(&i) {
+                escaped_idx += 1;
                 out.push('$');
                 i += 1;
                 continue;
@@ -503,7 +529,10 @@ fn outer_expand_source_at(
                             default_value = Some((&s[dstart..close], true));
                             (&s[start..j], close + 1)
                         }
-                        None => ("", i),
+                        None => {
+                            out.push_str(&s[i..]);
+                            return out;
+                        }
                     }
                 } else if j > start && bytes.get(j) == Some(&b'-') {
                     let dstart = j + 1;
@@ -512,7 +541,10 @@ fn outer_expand_source_at(
                             default_value = Some((&s[dstart..close], false));
                             (&s[start..j], close + 1)
                         }
-                        None => ("", i),
+                        None => {
+                            out.push_str(&s[i..]);
+                            return out;
+                        }
                     }
                 } else {
                     ("", i)
@@ -530,7 +562,7 @@ fn outer_expand_source_at(
                 }
             };
             if !name.is_empty() {
-                let template = if unknown.contains(name) && depth < MAX_TEMPLATE_DEPTH {
+                let template = if unknown.contains(name) && work.depth < MAX_TEMPLATE_DEPTH {
                     templates.and_then(|all| all.get(name))
                 } else {
                     None
@@ -545,20 +577,40 @@ fn outer_expand_source_at(
                     i = end;
                     continue;
                 }
-                let recovered_template = template.map(|template| {
+                let recovered_template = template.and_then(|template| {
+                    let key = template as *const Word as usize;
+                    if let Some(cached) = work.cache.get(&key) {
+                        return cached.clone();
+                    }
+                    if work.visits_left == 0 || work.bytes_left == 0 {
+                        work.cache.insert(key, None);
+                        return None;
+                    }
+                    work.visits_left -= 1;
                     let text = blank_odd_whitespace(&template.text);
                     let template_env = template.assignment_env.as_deref().unwrap_or(env);
                     let template_unknown =
                         template.assignment_unknown.as_deref().unwrap_or(unknown);
-                    outer_expand_source_at(
+                    work.depth += 1;
+                    let recovered = outer_expand_source_at(
                         &text,
                         template_env,
                         template_unknown,
                         &template.escaped_dollars,
                         child_env,
                         template.assignment_templates.as_deref(),
-                        depth + 1,
-                    )
+                        work,
+                    );
+                    work.depth -= 1;
+                    if recovered.len() > work.bytes_left {
+                        work.bytes_left = 0;
+                        work.cache.insert(key, None);
+                        None
+                    } else {
+                        work.bytes_left -= recovered.len();
+                        work.cache.insert(key, Some(recovered.clone()));
+                        Some(recovered)
+                    }
                 });
                 let value = if recovered_template.is_some() {
                     recovered_template.as_deref()
@@ -807,7 +859,7 @@ impl Recognizer for ShellScript {
                 let outer_env = w
                     .assignment_env
                     .as_deref()
-                    .unwrap_or_else(|| cmd.shell_env.as_ref().unwrap_or(cx.env));
+                    .unwrap_or_else(|| cmd.shell_env.as_deref().unwrap_or(cx.env));
                 let known = if w.dynamic {
                     simple_var_ref(&w.text).and_then(|name| outer_env.get(name))
                 } else {
@@ -1689,6 +1741,97 @@ mod tests {
             "{:?}",
             out.outputs
         );
+    }
+
+    /// Security regressions for shell recovery: repeated arrays keep known
+    /// outputs, `unset -f` preserves variables, recursive templates stay
+    /// bounded, and malformed defaults or escaped dollars stay linear.
+    #[test]
+    fn recovery_bounds_and_unset_functions() {
+        let root = Path::new("/repo");
+        let env = std::collections::BTreeMap::new();
+        let cx = RecognizeCx {
+            repo_root: root,
+            package_root: root,
+            env: &env,
+            task_name: None,
+            scripts: &[],
+            depth: 0,
+            budget: &Budget::default(),
+        };
+        let run = |script: &str| {
+            let parsed = shell::parse(script, root, &env);
+            let mut out = TaskSpec::default();
+            for c in &parsed.commands {
+                registry().recognize(c, &cx, &mut out);
+            }
+            out
+        };
+
+        let mut quoted = String::new();
+        for i in 0..12 {
+            quoted.push_str(&format!(
+                "I={i}; cmd=(esbuild src/index.ts --outfile=dist/out.js \"$(echo 'literal \
+                 $I')\"); \"${{cmd[@]}}\"; "
+            ));
+        }
+        let out = run(&quoted);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let mut distinct = String::new();
+        for i in 0..12 {
+            distinct.push_str(&format!(
+                "I={i}; cmd=(esbuild src/index.ts --outfile=dist/out.js \"$I\"); \"${{cmd[@]}}\"; "
+            ));
+        }
+        let out = run(&distinct);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out = run("OUT=dist/out.js; unset -f OUT; node gen.js > $OUT");
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run("OUT=dist/out.js; unset -v OUT; node gen.js > $OUT");
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let mut doubling = String::from("A=$MISSING; ");
+        for _ in 0..40 {
+            doubling.push_str("A=$A$A; ");
+        }
+        doubling.push_str("bash -c \"$A\"");
+        let _ = run(&doubling);
+
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("X".to_string(), "expanded".to_string());
+        let unknown = std::collections::BTreeSet::new();
+        let unmatched = format!("{}$X", "${A:-".repeat(10_000));
+        let out = outer_expand_source(&unmatched, &vars, &unknown, &[], None, None);
+        assert_eq!(out, unmatched);
+        let escaped: Vec<usize> = (0..20_000).collect();
+        let dollars = format!("{}$UNKNOWN", "$".repeat(20_000));
+        let out = outer_expand_source(&dollars, &vars, &unknown, &escaped, None, None);
+        assert_eq!(out, dollars);
     }
 
     #[test]

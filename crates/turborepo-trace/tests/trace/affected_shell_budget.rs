@@ -479,3 +479,11 @@ fn nested_default_and_copied_command_assignments_keep_output_redirects() {
         assert_generated_output_links_consumer(&format!("array/prefix script {i}"), script);
     }
 }
+
+#[test]
+fn unset_function_cleanup_preserves_output_variable_links() {
+    assert_generated_output_links_consumer(
+        "unset -f output variable",
+        "OUT=dist/out.js; unset -f OUT; node gen.js < ../fixtures/data.json > $OUT",
+    );
+}
