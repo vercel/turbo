@@ -591,7 +591,7 @@ pub fn prefix_rank(pattern: &str, rel: &str) -> Option<usize> {
         .max()
 }
 
-fn expand_braces(pattern: &str) -> Vec<String> {
+pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
     let b = pattern.as_bytes();
     let Some(open) = b.iter().position(|&c| c == b'{') else {
         return vec![pattern.to_string()];
