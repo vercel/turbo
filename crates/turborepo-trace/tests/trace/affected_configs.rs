@@ -729,3 +729,105 @@ fn unparsable_manifests_are_whole_file_changes() {
         "{err}"
     );
 }
+
+/// A build task whose Node preload is a workspace package
+/// (`node -r @acme/preload`): a resolution change of the preload's manifest
+/// selects the task and the tests that load what it generates.
+#[cfg(unix)]
+#[test]
+fn resolution_fields_reach_a_task_that_preloads_a_package() {
+    const START: &str = "packages/app/test/start.test.js";
+    const APP: &str = r#"{
+  "name": "@acme/app",
+  "version": "1.0.0",
+  "scripts": { "build": "node -r @acme/preload build.js" },
+  "dependencies": { "@acme/preload": "workspace:*" }
+}
+"#;
+    const PRELOAD: &str = r#"{
+  "name": "@acme/preload",
+  "version": "1.0.0",
+  "main": "./src/a.js",
+  "exports": { ".": { "types": "./src/a.d.ts", "default": "./src/a.js" }, "./register": "./src/a.js" }
+}
+"#;
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(r, "package.json", r#"{"name":"root","private":true}"#);
+    write(r, "pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");
+    write(r, ".gitignore", ".turbo/trace/\ndist/\n");
+    write(
+        r,
+        "turbo.json",
+        r#"{"tasks":{"build":{"outputs":["dist/**"]}}}"#,
+    );
+    write(r, "packages/app/package.json", APP);
+    write(r, "packages/app/build.js", "module.exports = 1;\n");
+    write(
+        r,
+        START,
+        "require('../dist/out.js');\ntest('out', () => {});\n",
+    );
+    write(r, "packages/preload/package.json", PRELOAD);
+    write(r, "packages/preload/src/a.js", "module.exports = 'a';\n");
+    write(r, "packages/preload/src/b.js", "module.exports = 'b';\n");
+    std::fs::create_dir_all(r.join("packages/app/node_modules/@acme")).unwrap();
+    turborepo_trace_core::os::symlink(
+        "../../../preload",
+        r.join("packages/app/node_modules/@acme/preload"),
+    )
+    .unwrap();
+    git(r, &["init", "-q"]);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-q", "-m", "base"]);
+
+    let edit = |from: &str, to: &str| {
+        assert!(PRELOAD.contains(from), "{from}");
+        write(
+            r,
+            "packages/preload/package.json",
+            &PRELOAD.replace(from, to),
+        );
+    };
+    let selection = |args: &[&str], env: &[(&str, &str)]| -> Vec<String> {
+        let mut all = vec!["affected", "--since", "HEAD", "--on-uncertain", "ignore"];
+        all.extend_from_slice(args);
+        ok_env(r, &all, env).lines().map(str::to_owned).collect()
+    };
+    let build = "task:packages/app#build";
+
+    // `main` changed: the preload's runtime entry point changed.
+    edit(r#""main": "./src/a.js""#, r#""main": "./src/b.js""#);
+    // As a whole-file change, the manifest selects the task and the test.
+    assert_eq!(selection(&[START], &OFF), [START]);
+    assert_eq!(selection(&["--tasks", "**"], &[]), [build]);
+    assert_eq!(selection(&[START], &[]), [START]);
+    assert_eq!(selection(&["--strict", START], &[]), [START]);
+
+    // A subpath of `exports`: the task names the package, not the entry it loads.
+    edit(
+        r#""./register": "./src/a.js""#,
+        r#""./register": "./src/b.js""#,
+    );
+    assert_eq!(selection(&["--tasks", "**"], &[]), [build]);
+    assert_eq!(selection(&[START], &[]), [START]);
+
+    // The root `exports` entry.
+    edit(r#""default": "./src/a.js""#, r#""default": "./src/b.js""#);
+    assert_eq!(selection(&["--tasks", "**"], &[]), [build]);
+    assert_eq!(selection(&[START], &[]), [START]);
+
+    // A type-only field reaches neither the task nor a transpiling test.
+    edit(
+        r#""main": "./src/a.js","#,
+        r#""main": "./src/a.js", "types": "./src/a.d.ts","#,
+    );
+    assert!(selection(&["--tasks", "**"], &[]).is_empty());
+    assert!(selection(&[START], &[]).is_empty());
+
+    // A `types` condition nested inside an export entry is type-only too: the
+    // runtime target is unchanged.
+    edit(r#""types": "./src/a.d.ts""#, r#""types": "./src/b.d.ts""#);
+    assert!(selection(&["--tasks", "**"], &[]).is_empty());
+    assert!(selection(&[START], &[]).is_empty());
+}

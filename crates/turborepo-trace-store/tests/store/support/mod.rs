@@ -1,5 +1,6 @@
 //! Test support: the synthetic monorepo generator and its PRNG.
-#![allow(dead_code)]
+// Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
 
 pub mod monorepo;
 

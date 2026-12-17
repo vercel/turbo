@@ -26,17 +26,16 @@
 //!   symbolic links (and back), a relative request for a package directory.
 //!   Every case runs in a tree that was just written and in an old one
 //!   (`replay_old`: a refresh trusts the directories no edit touched). Its
-//!   failures are persisted next to this file (`cutoff.proptest-regressions`),
-//!   the sequences it has found are fixed cases (`regressions`), and
-//!   `random::long_run` is the gate run (thousands of cases, a printed seed;
-//!   `TURBO_TRACE_DEBUG_CUTOFF_TREE=old` for the old tree).
+//!   failures are persisted where proptest derives them for this module
+//!   (`tests/proptest-regressions/cutoff.txt`), the sequences it has found are
+//!   fixed cases (`regressions`), and `random::long_run` is the gate run
+//!   (thousands of cases, a printed seed; `TURBO_TRACE_DEBUG_CUTOFF_TREE=old`
+//!   for the old tree).
 //! - The runners of the other languages have fixed cases (`runners`: go test,
 //!   cargo test, pytest).
 
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
-
-mod support;
 
 use std::{path::Path, sync::Arc};
 
@@ -2815,9 +2814,7 @@ fn a_directory_next_to_the_base_of_a_linked_package_config() {
 mod random {
     use proptest::{
         prelude::*,
-        test_runner::{
-            Config, FileFailurePersistence, RngAlgorithm, TestCaseError, TestRng, TestRunner,
-        },
+        test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner},
     };
 
     use super::*;
@@ -2870,17 +2867,15 @@ mod random {
             .unwrap_or(default)
     }
 
-    /// `cases` random cases. Failing cases are written to a file next to this
-    /// one (an integration test has no `lib.rs` for proptest to find its
-    /// default place by), which is checked in: every later run replays them
-    /// first.
+    /// `cases` random cases. Failing cases are written where proptest derives
+    /// them for this module (`tests/proptest-regressions/cutoff.txt`), which
+    /// is checked in: every later run replays them first. `proptest!` fills
+    /// `source_file` in at the macro's site, and the gate run below builds its
+    /// runner by hand, so the config carries the file for both.
     fn config(cases: u32) -> Config {
         Config {
             cases,
-            failure_persistence: Some(Box::new(FileFailurePersistence::Direct(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/cutoff.proptest-regressions"
-            )))),
+            source_file: Some(file!()),
             ..Config::default()
         }
     }
@@ -2917,7 +2912,7 @@ mod random {
     ///
     /// ```sh
     /// TURBO_TRACE_DEBUG_CUTOFF_CASES=4000 TURBO_TRACE_DEBUG_CUTOFF_SEED=<n> \
-    ///     cargo test -p turborepo-trace-store --test cutoff -- --ignored --nocapture long_run
+    ///     cargo test -p turborepo-trace-store --test store -- --ignored --nocapture long_run
     /// ```
     ///
     /// `TURBO_TRACE_DEBUG_CUTOFF_TREE=old` runs the cases in an old tree
