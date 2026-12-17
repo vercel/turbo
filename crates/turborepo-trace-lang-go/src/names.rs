@@ -144,6 +144,8 @@ pub struct Literal {
 /// The path-relevant facts of one Go file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Strings {
+    /// The token scan stopped before all path literals could be collected.
+    pub overflow: bool,
     /// String literals in source order.
     pub literals: Vec<Literal>,
     /// Line of the first `runtime.Caller`.
@@ -517,13 +519,30 @@ pub fn strings(src: &[u8]) -> Strings {
 /// literals it joined, of which only what follows the last parent step is kept
 /// as a string.
 fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
+    if src.len() > MAX_SCAN_BYTES {
+        return Strings {
+            overflow: true,
+            location: Some(1),
+            chdir: true,
+            ..Default::default()
+        };
+    }
     let (toks, _) = tokenize(src);
     let mut out = Strings::default();
     // The literals that are part of a followed path.
     let mut joined_at: Vec<usize> = Vec::new();
     let part = |offsets: &[u32], at: usize| offsets.binary_search(&(at as u32)).is_ok();
+    let sig: Vec<usize> = (0..toks.len())
+        .filter(|&i| !toks[i].is_comment())
+        .take(MAX_SCAN_TOKENS + 1)
+        .collect();
+    if sig.len() > MAX_SCAN_TOKENS {
+        out.overflow = true;
+        out.location = Some(1);
+        out.chdir = true;
+        return out;
+    }
     let roots = TempRoots::possible(src).then(|| TempRoots::of(src, &toks));
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !toks[i].is_comment()).collect();
     let files = if memchr::memmem::find(src, b"runtime.Caller").is_some() {
         caller_files(src, &toks, &sig)
     } else {
@@ -539,11 +558,6 @@ fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
     let mut steps: Vec<usize> = Vec::new();
     let mut line = 1u32;
     let mut line_at = 0usize;
-    if sig.len() > MAX_SCAN_TOKENS {
-        out.location = Some(1);
-        out.chdir = true;
-        return out;
-    }
     let mut k = 0;
     while k < sig.len() {
         let t = toks[sig[k]];
@@ -1090,14 +1104,14 @@ pub fn names(src: &[u8], test_file: bool) -> turborepo_trace_core::names::Names 
 /// file names everything below its location, raised by all its parent steps.
 pub fn names_with(src: &[u8], test_file: bool, follow: bool) -> turborepo_trace_core::names::Names {
     use turborepo_trace_core::names::{Collector, MAX_UPS};
-    if src.len() > MAX_SCAN_BYTES {
+    let mut s = strings(src);
+    if s.overflow {
         return turborepo_trace_core::names::Names {
             overflow: true,
             anchor: Some(1),
             ..Default::default()
         };
     }
-    let mut s = strings(src);
     let mut followed = None;
     if follow
         && s.location.is_some()
@@ -1168,6 +1182,21 @@ mod tests {
         let n = names_with(&src, false, false);
         assert!(n.overflow);
         assert_eq!(n.anchor, Some(1));
+    }
+
+    #[test]
+    fn token_budget_overflow_cannot_narrow_to_the_file_location() {
+        let source = format!(
+            "package p\nvar data = []byte{{{}}}\n",
+            "1,".repeat(MAX_SCAN_TOKENS / 2)
+        );
+        assert!(source.len() < MAX_SCAN_BYTES);
+        for follow in [false, true] {
+            let names = names_with(source.as_bytes(), false, follow);
+            assert!(names.overflow);
+            assert_eq!(names.anchor, Some(1));
+            assert!(names.anchored.is_empty());
+        }
     }
 
     #[test]

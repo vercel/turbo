@@ -42,7 +42,7 @@ pub mod tox;
 pub mod turbo;
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -572,12 +572,6 @@ const MAX_DISCOVERY_DIRS: usize = 4_096;
 /// Files one package discovery walk may retain.
 const MAX_DISCOVERY_FILES: usize = 20_000;
 
-#[derive(Default)]
-struct DiscoveryWalk {
-    seen: HashSet<PathBuf>,
-    incomplete: bool,
-}
-
 impl SourceCx<'_> {
     /// Whether `dir` (absolute) belongs to this package rather than a nested
     /// one.
@@ -604,69 +598,57 @@ impl SourceCx<'_> {
         pred: &dyn Fn(&str) -> bool,
     ) -> (Vec<PathBuf>, bool) {
         let mut out = Vec::new();
-        let mut walk = DiscoveryWalk::default();
-        self.find_in(&self.package.dir, 0, max_depth, pred, &mut walk, &mut out);
-        out.sort();
-        (out, walk.incomplete)
-    }
-
-    fn find_in(
-        &self,
-        dir: &Path,
-        depth: usize,
-        max: usize,
-        pred: &dyn Fn(&str) -> bool,
-        walk: &mut DiscoveryWalk,
-        out: &mut Vec<PathBuf>,
-    ) {
-        if walk.seen.len() >= MAX_DISCOVERY_DIRS || out.len() >= MAX_DISCOVERY_FILES {
-            walk.incomplete = true;
-            return;
-        }
-        if !walk.seen.insert(fsx::dir_identity(dir)) {
-            return;
-        }
-        let Some(entries) = fsx::read_dir_links(dir) else {
-            return;
-        };
-        for (p, is_dir, is_link) in entries {
-            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if is_dir {
-                // Alias fan-out is collapsed by canonical identity. Ownership stays
-                // lexical: a symlinked checkout root must not make an in-package
-                // directory look unowned. A link that leaves the repo, or lands in
-                // another package, is not followed, and the walk is incomplete.
-                if depth < max
-                    && !fsx::skip_dir(name)
-                    && name != "dist"
-                    && name != "build"
-                    && name != "target"
-                    && self.owns(&p)
-                {
-                    if is_link {
-                        let root = fsx::dir_identity(&self.workspace.root);
-                        let Some(target) = fsx::realpath(&p) else {
-                            walk.incomplete = true;
-                            continue;
-                        };
-                        if !target
-                            .strip_prefix(root)
-                            .is_ok_and(|rel| self.owns(&self.workspace.root.join(rel)))
-                        {
-                            walk.incomplete = true;
-                            continue;
+        let mut incomplete = false;
+        let root = fsx::dir_identity(&self.workspace.root);
+        // Visit the shortest route first: a deep alias may have too little
+        // depth left to discover a project below the same directory.
+        let mut queue = VecDeque::from([(self.package.dir.clone(), 0)]);
+        let mut seen = HashSet::from([fsx::dir_identity(&self.package.dir)]);
+        'walk: while let Some((dir, depth)) = queue.pop_front() {
+            let Some(entries) = fsx::read_dir_links(&dir) else {
+                continue;
+            };
+            for (path, is_dir, is_link) in entries {
+                let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if !is_dir {
+                    if pred(name) {
+                        if out.len() >= MAX_DISCOVERY_FILES {
+                            incomplete = true;
+                            break 'walk;
                         }
+                        out.push(path);
                     }
-                    self.find_in(&p, depth + 1, max, pred, walk, out);
+                    continue;
                 }
-            } else if pred(name) {
-                if out.len() >= MAX_DISCOVERY_FILES {
-                    walk.incomplete = true;
-                    return;
+                if depth >= max_depth
+                    || fsx::skip_dir(name)
+                    || matches!(name, "dist" | "build" | "target")
+                    || !self.owns(&path)
+                {
+                    continue;
                 }
-                out.push(p);
+                // Ownership is lexical. A package may link to shared config in
+                // a sibling package, but discovery must stay in the checkout.
+                let identity = if is_link {
+                    let Some(target) = fsx::realpath(&path).filter(|p| p.starts_with(&root)) else {
+                        incomplete = true;
+                        continue;
+                    };
+                    target
+                } else {
+                    fsx::dir_identity(&path)
+                };
+                if seen.insert(identity) {
+                    if seen.len() > MAX_DISCOVERY_DIRS {
+                        incomplete = true;
+                        break 'walk;
+                    }
+                    queue.push_back((path, depth + 1));
+                }
             }
         }
+        out.sort();
+        (out, incomplete)
     }
 
     /// `task:<this package>#<name>`.
@@ -815,13 +797,31 @@ mod discovery_walk_tests {
     }
 
     #[test]
-    fn cross_package_link_is_refused_and_incomplete() {
+    fn a_deep_alias_does_not_hide_a_shallower_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("a/b/c")).unwrap();
+        fs::create_dir_all(root.join("z/sub")).unwrap();
+        fs::write(root.join("z/sub/project.json"), "{}").unwrap();
+        symlink("../../../z", root.join("a/b/c/link")).unwrap();
+        let ws = Workspace::from_roots(root, ["."]);
+        let cx = SourceCx {
+            workspace: &ws,
+            package: &ws.packages[0],
+        };
+        let (files, incomplete) = cx.find_files_capped(4, &|name| name == "project.json");
+        assert!(!incomplete);
+        assert_eq!(files, [root.join("z/sub/project.json")]);
+    }
+
+    #[test]
+    fn shared_config_is_discovered_under_its_package_alias() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         fs::create_dir_all(root.join("apps/a")).unwrap();
         fs::create_dir_all(root.join("pkg")).unwrap();
         fs::write(root.join("apps/a/local.txt"), b"a").unwrap();
-        fs::write(root.join("pkg/secret.txt"), b"s").unwrap();
+        fs::write(root.join("pkg/config.txt"), b"s").unwrap();
         symlink("../../pkg", root.join("apps/a/jump")).unwrap();
         let ws = Workspace::from_roots(root, ["apps/a", "pkg"]);
         let pkg = ws.packages.iter().find(|p| p.rel == "apps/a").unwrap();
@@ -830,11 +830,13 @@ mod discovery_walk_tests {
             package: pkg,
         };
         let (files, incomplete) = cx.find_files_capped(4, &|n| n.ends_with(".txt"));
-        assert!(incomplete, "refusing a cross-package link must widen");
-        assert!(files.iter().any(|p| p.ends_with("local.txt")));
-        assert!(
-            files.iter().all(|p| !p.ends_with("secret.txt")),
-            "another package's files must not be discovered here: {files:?}"
+        assert!(!incomplete);
+        assert_eq!(
+            files,
+            [
+                root.join("apps/a/jump/config.txt"),
+                root.join("apps/a/local.txt")
+            ]
         );
     }
 
