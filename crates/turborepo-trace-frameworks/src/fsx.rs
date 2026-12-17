@@ -857,7 +857,7 @@ fn walk(
     // aliases are not: they are skipped by [`enters`] and spelled by [`replay`].
     let id = canonical_dir(dir);
     if stack.iter().any(|p| p == &id) {
-        return false;
+        return true;
     }
     stack.push(id);
     let truncated = walk_at(dir, depth, linked, entered, stack, f);
@@ -1126,7 +1126,7 @@ fn replay_inner(
         return true;
     }
     if !ancestors.insert(canonical_dir(dir)) {
-        return false;
+        return true;
     }
     listed_behind(dir);
     let Some(entries) = entries(dir) else {
@@ -1160,6 +1160,7 @@ fn replay_inner(
                 }
                 let real = real_dir(&e.path);
                 if ancestors.contains(&canonical_dir(&e.path)) {
+                    truncated = true;
                     continue;
                 }
                 let mut branch = ancestors.clone();
@@ -1200,7 +1201,7 @@ fn walk_dirs_inner(
     }
     let id = canonical_dir(dir);
     if stack.iter().any(|p| p == &id) {
-        return false;
+        return true;
     }
     stack.push(id);
     let truncated = walk_dirs_at(dir, depth, linked, entered, stack, f);
@@ -2583,7 +2584,8 @@ mod tests {
         // `a` and `b` are two spellings of one directory at one depth. `up` leads
         // to the parent, and from there `leaf` is a deeper spelling. The link
         // back into `sub` is a cycle and must not spell `a` and `b` again.
-        assert!(complete);
+        // Recovery needs to know that a cyclic spelling was pruned.
+        assert!(!complete);
         assert_eq!(
             files,
             vec![
@@ -2594,7 +2596,7 @@ mod tests {
         );
         let mut dirs = 0;
         let complete_dirs = walk_dirs(root, &mut |_| dirs += 1);
-        assert!(complete_dirs);
+        assert!(!complete_dirs);
         assert!(dirs < 64, "{dirs}");
     }
 
