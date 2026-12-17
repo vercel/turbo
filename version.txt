@@ -1,2 +1,2 @@
-2.11.17-canary.2
+2.11.18-canary.0
 canary
