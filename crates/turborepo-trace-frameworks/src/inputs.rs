@@ -1248,12 +1248,14 @@ fn regex_prefix_rank(source: &str, flags: &str, subject: &str) -> Option<usize> 
 }
 
 fn regex_alternative_rank(source: &str, flags: &str, subject: &str) -> Option<usize> {
-    let (anchored, mut literals, partial_tail) = regex_literal_segments(source);
-    if literals.is_empty() {
+    let prefix = regex_literal_segments(source);
+    if prefix.segments.is_empty() {
         return Some(0);
     }
-    let leading_slash = source.strip_prefix('^').unwrap_or(source).starts_with('/');
-    if partial_tail && let Some(last) = literals.last_mut() {
+    let mut literals = prefix.segments;
+    if prefix.partial_tail
+        && let Some(last) = literals.last_mut()
+    {
         last.push('*');
     }
     let lower_subject;
@@ -1267,15 +1269,15 @@ fn regex_alternative_rank(source: &str, flags: &str, subject: &str) -> Option<us
         subject
     };
     let mut body = literals.join("/");
-    if anchored && leading_slash {
+    if prefix.anchored && prefix.leading_separator {
         body.insert(0, '/');
     }
-    let pattern = if anchored {
+    let pattern = if prefix.anchored {
         format!("{body}/**")
     } else {
         format!("**/{body}/**")
     };
-    crate::pattern::prefix_rank(&pattern, subject).or_else(|| (!anchored).then_some(0))
+    crate::pattern::prefix_rank(&pattern, subject).or_else(|| (!prefix.anchored).then_some(0))
 }
 
 /// Splits `source` at top-level `|` alternatives, keeping groups, character
@@ -1308,7 +1310,49 @@ fn regex_alternatives(source: &str) -> Vec<&str> {
     out
 }
 
-fn regex_literal_segments(source: &str) -> (bool, Vec<String>, bool) {
+struct RegexLiteralPrefix {
+    anchored: bool,
+    leading_separator: bool,
+    segments: Vec<String>,
+    partial_tail: bool,
+}
+
+struct PrefixBuilder {
+    segments: Vec<String>,
+    current: String,
+    leading: Option<bool>,
+    ended_with_separator: bool,
+}
+
+impl PrefixBuilder {
+    fn literal(&mut self, c: char) {
+        if self.leading.is_none() {
+            self.leading = Some(false);
+        }
+        push_glob_literal(&mut self.current, c);
+        self.ended_with_separator = false;
+    }
+
+    fn wildcard(&mut self) {
+        if self.leading.is_none() {
+            self.leading = Some(false);
+        }
+        self.current.push('*');
+        self.ended_with_separator = false;
+    }
+
+    fn separator(&mut self) {
+        if self.leading.is_none() {
+            self.leading = Some(true);
+        }
+        if !self.current.is_empty() {
+            self.segments.push(std::mem::take(&mut self.current));
+        }
+        self.ended_with_separator = true;
+    }
+}
+
+fn regex_literal_segments(source: &str) -> RegexLiteralPrefix {
     let mut source = source;
     let anchored = if let Some(rest) = source.strip_prefix('^') {
         source = rest;
@@ -1322,35 +1366,29 @@ fn regex_literal_segments(source: &str) -> (bool, Vec<String>, bool) {
     } else {
         false
     };
-    let mut segments = Vec::new();
+    let mut builder = PrefixBuilder {
+        segments: Vec::new(),
+        current: String::new(),
+        leading: None,
+        ended_with_separator: false,
+    };
     let mut stopped = false;
-    for segment in source.split('/') {
-        if segment.is_empty() {
-            continue;
-        }
-        let Some(literal) = regex_literal_segment(segment) else {
-            stopped = true;
-            break;
-        };
-        segments.push(literal);
-    }
-    let partial_tail = !stopped && !end_anchored && !source.ends_with('/');
-    (anchored, segments, partial_tail)
-}
-
-fn regex_literal_segment(segment: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut chars = segment.chars().peekable();
+    let mut chars = source.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' {
-            let next = chars.next()?;
-            if next == '/' {
-                return None;
-            }
+            let Some(next) = chars.next() else {
+                stopped = true;
+                break;
+            };
             match next {
+                '/' => builder.separator(),
                 'x' | 'u' => {
-                    consume_regex_escape_tail(&mut chars, if next == 'x' { 2 } else { 4 });
-                    out.push('*');
+                    let digits = if next == 'x' { 2 } else { 4 };
+                    if consume_regex_escape_hex(&mut chars, digits) == Some(u32::from('/')) {
+                        builder.separator();
+                    } else {
+                        builder.wildcard();
+                    }
                 }
                 'p' | 'P' => {
                     if chars.peek() == Some(&'{') {
@@ -1358,7 +1396,7 @@ fn regex_literal_segment(segment: &str) -> Option<String> {
                     } else {
                         chars.next();
                     }
-                    out.push('*');
+                    builder.wildcard();
                 }
                 'c' | 'k' => {
                     match chars.peek() {
@@ -1368,7 +1406,7 @@ fn regex_literal_segment(segment: &str) -> Option<String> {
                             chars.next();
                         }
                     }
-                    out.push('*');
+                    builder.wildcard();
                 }
                 _ if next.is_ascii_alphanumeric() => {
                     if next.is_ascii_digit() {
@@ -1376,36 +1414,79 @@ fn regex_literal_segment(segment: &str) -> Option<String> {
                             chars.next();
                         }
                     }
-                    out.push('*');
+                    builder.wildcard();
                 }
-                _ => push_glob_literal(&mut out, next),
+                _ => builder.literal(next),
             }
+            continue;
+        }
+        if c == '/' {
+            builder.separator();
             continue;
         }
         if matches!(
             c,
             '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '^' | '$'
         ) {
-            return None;
+            stopped = true;
+            break;
         }
-        out.push(c);
+        builder.literal(c);
     }
-    (!out.is_empty()).then_some(out)
+    if !stopped && !builder.current.is_empty() {
+        builder.segments.push(std::mem::take(&mut builder.current));
+    }
+    let partial_tail = !stopped && !end_anchored && !builder.ended_with_separator;
+    RegexLiteralPrefix {
+        anchored,
+        leading_separator: builder.leading.unwrap_or(false),
+        segments: builder.segments,
+        partial_tail,
+    }
 }
 
 /// Consumes the rest of a `\x`/`\u` escape: either a `{...}` group or up to
-/// `digits` hexadecimal digits.
-fn consume_regex_escape_tail(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, digits: usize) {
+/// `digits` hexadecimal digits, returning its code point when valid.
+fn consume_regex_escape_hex(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    digits: usize,
+) -> Option<u32> {
     if chars.peek() == Some(&'{') {
-        consume_until(chars, '}');
-    } else {
-        for _ in 0..digits {
-            if chars.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
-                chars.next();
-            } else {
-                break;
+        chars.next();
+        let mut value = 0u32;
+        let mut count = 0usize;
+        let mut valid = true;
+        for c in chars.by_ref() {
+            if c == '}' {
+                return (count > 0 && valid).then_some(value);
+            }
+            match c.to_digit(16) {
+                Some(d) if valid => match value.checked_mul(16).and_then(|v| v.checked_add(d)) {
+                    Some(v) => {
+                        value = v;
+                        count += 1;
+                    }
+                    None => valid = false,
+                },
+                _ => valid = false,
             }
         }
+        None
+    } else {
+        let mut value = 0u32;
+        let mut count = 0usize;
+        for _ in 0..digits {
+            let Some(&c) = chars.peek() else {
+                break;
+            };
+            let Some(d) = c.to_digit(16) else {
+                break;
+            };
+            chars.next();
+            value = value.checked_mul(16)?.checked_add(d)?;
+            count += 1;
+        }
+        (count > 0).then_some(value)
     }
 }
 
@@ -2095,6 +2176,60 @@ mod tests {
                 .any(|p| p == &src.join("loop/loop/loop/loop/third/next/foo.test.ts")),
             "{tests:?}"
         );
+    }
+
+    /// A hex escape encoding `/` must keep splitting recovery segments rather
+    /// than becoming a wildcard that prunes the real directory.
+    #[test]
+    fn enumerate_keeps_escaped_separator_regex_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let src = root.join("src");
+        let third = src.join("third");
+        std::fs::create_dir_all(third.join("next")).unwrap();
+        std::fs::write(third.join("next/foo.test.ts"), "test").unwrap();
+        turborepo_trace_core::os::symlink(".", src.join("loop")).unwrap();
+        let pattern = format!(
+            "^{}/loop/loop/loop/loop\\x2fthird/",
+            regex_escape(src.to_string_lossy().as_ref())
+        );
+        let d = TestDiscovery {
+            roots: vec![src.clone()],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Regex(JsRegex::new(&pattern, ""))],
+            absolute: true,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &src.join("loop/loop/loop/loop/third/next/foo.test.ts")),
+            "{tests:?}"
+        );
+        assert!(crate::fsx::with_fs(&fs, || d.any_test()));
+    }
+
+    #[test]
+    fn regex_prefix_rank_preserves_escaped_separators() {
+        let expected = regex_prefix_rank("^/r/src/loop/third/", "", "/r/src/loop/third");
+        assert!(expected.is_some());
+        for pattern in [
+            r"^/r/src/loop\x2fthird/",
+            r"^/r/src/loop\x2Fthird/",
+            r"^/r/src/loop\u002fthird/",
+            r"^/r/src/loop\u{2f}third/",
+            r"^/r/src/loop\/third/",
+        ] {
+            assert_eq!(
+                regex_prefix_rank(pattern, "", "/r/src/loop/third"),
+                expected,
+                "{pattern}"
+            );
+        }
+        assert!(regex_prefix_rank(r"^/r/src/loop/\x74hird/", "", "/r/src/loop/third").is_some());
     }
 
     /// A regex literal directory containing glob metacharacters must keep
