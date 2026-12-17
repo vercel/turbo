@@ -281,7 +281,7 @@ fn a_nested_local_docker_action_copied_input_selects_the_dependent_job() {
     write(
         ".github/workflows/ci.yml",
         "on: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: \
-         actions/checkout@v4\n      - uses: ./actions/build\n",
+         actions/checkout@v4\n      - uses: ./actions/build\n      - uses: ./actions/build\n",
     );
     git(r, &["init", "-q", "-b", "main"]);
     git(r, &["add", "-A"]);

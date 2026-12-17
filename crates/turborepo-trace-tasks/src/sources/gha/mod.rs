@@ -32,8 +32,10 @@ pub mod lint;
 pub mod script;
 
 use std::{
-    collections::BTreeMap,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use serde_json::Value;
@@ -47,7 +49,7 @@ use crate::{
         DiscoveredTask, SourceCx, TaskSource, Workspace,
         taskfile::{parse_yaml, repo_rel, scalar},
     },
-    spec::{EntryLang, TaskId, TaskRef, TaskSpec},
+    spec::{EntryLang, Membership, TaskId, TaskRef, TaskSpec, TaskUncertainty},
 };
 
 /// Task sources of this module.
@@ -69,6 +71,127 @@ pub const PATHS_IGNORE_REASON: &str = "gha paths-ignore";
 /// The marker for an unknown `${{ … }}` value (an unknown shell variable, so
 /// the word is computed).
 const UNKNOWN_EXPR: &str = "${__GHA_EXPR}";
+
+/// Shared limits for explicit-context Docker action analysis across one
+/// workflow discovery: at most this many unique Dockerfiles are analyzed, and
+/// retained memberships/uncertainties stay within this byte budget.
+const MAX_DOCKER_ACTION_ANALYSES: usize = 64;
+const MAX_DOCKER_ACTION_MEMBERSHIPS: usize = 1024;
+const MAX_DOCKER_ACTION_BYTES: usize = 1024 * 1024;
+
+#[derive(Default)]
+struct DockerActions {
+    cache: RefCell<BTreeMap<PathBuf, Arc<DockerActionInput>>>,
+    analyses: Cell<usize>,
+    retained: Cell<usize>,
+}
+
+struct DockerActionInput {
+    memberships: Vec<Membership>,
+    uncertainties: Vec<TaskUncertainty>,
+    bytes: usize,
+    conservative: bool,
+}
+
+impl DockerActionInput {
+    fn conservative() -> DockerActionInput {
+        DockerActionInput {
+            memberships: Vec::new(),
+            uncertainties: Vec::new(),
+            bytes: 0,
+            conservative: true,
+        }
+    }
+}
+
+fn membership_bytes(m: &Membership) -> usize {
+    let mut n = 64usize;
+    n = n.saturating_add(m.dir.to_string_lossy().len());
+    n = n.saturating_add(m.pattern.len());
+    n = n.saturating_add(m.reason.len());
+    for e in &m.exclude {
+        n = n.saturating_add(e.len());
+    }
+    n
+}
+
+fn uncertainty_bytes(u: &TaskUncertainty) -> usize {
+    u.detail.len().saturating_add(32)
+}
+
+impl DockerActions {
+    /// The cached explicit-context analysis of `df`, or a conservative
+    /// action-directory fallback when the shared work or byte budget is spent.
+    fn input(&self, ws: &Workspace, df: &Path, dir: &Path) -> Arc<DockerActionInput> {
+        if let Some(a) = self.cache.borrow().get(df).cloned() {
+            return a;
+        }
+        let input = if self.analyses.get() >= MAX_DOCKER_ACTION_ANALYSES {
+            Arc::new(DockerActionInput::conservative())
+        } else {
+            self.analyses.set(self.analyses.get() + 1);
+            let a = crate::sources::docker::analyze(
+                ws,
+                df,
+                None,
+                Some(dir),
+                &crate::sources::docker::dockerfile::BuildVars::new(),
+            );
+            match a.stages.len().checked_sub(1) {
+                Some(idx) => {
+                    let spec = a.closure_spec(idx);
+                    let bytes = spec
+                        .memberships
+                        .iter()
+                        .map(membership_bytes)
+                        .sum::<usize>()
+                        .saturating_add(
+                            spec.uncertainties
+                                .iter()
+                                .map(uncertainty_bytes)
+                                .sum::<usize>(),
+                        );
+                    if spec.memberships.len() > MAX_DOCKER_ACTION_MEMBERSHIPS
+                        || self.retained.get().saturating_add(bytes) > MAX_DOCKER_ACTION_BYTES
+                    {
+                        Arc::new(DockerActionInput::conservative())
+                    } else {
+                        self.retained.set(self.retained.get().saturating_add(bytes));
+                        Arc::new(DockerActionInput {
+                            memberships: spec.memberships,
+                            uncertainties: spec.uncertainties,
+                            bytes,
+                            conservative: false,
+                        })
+                    }
+                }
+                None => Arc::new(DockerActionInput::conservative()),
+            }
+        };
+        if !input.conservative || self.analyses.get() < MAX_DOCKER_ACTION_ANALYSES {
+            self.cache
+                .borrow_mut()
+                .insert(df.to_path_buf(), input.clone());
+        }
+        input
+    }
+
+    /// Adds an action's input coverage to a job, falling back to the action
+    /// directory when its exact memberships would pass the shared budget.
+    fn add(&self, spec: &mut TaskSpec, dir: &Path, input: &DockerActionInput) {
+        if input.conservative
+            || self.retained.get().saturating_add(input.bytes) > MAX_DOCKER_ACTION_BYTES
+        {
+            spec.membership(dir.to_path_buf(), "**", "gha docker action context");
+            return;
+        }
+        self.retained
+            .set(self.retained.get().saturating_add(input.bytes));
+        spec.memberships.extend(input.memberships.iter().cloned());
+        spec.uncertainties
+            .extend(input.uncertainties.iter().cloned());
+    }
+}
 
 /// `.github/workflows/*.yml`.
 pub struct Workflows;
@@ -110,8 +233,9 @@ impl TaskSource for Workflows {
             .collect();
         files.sort();
         let mut out = Vec::new();
+        let actions = DockerActions::default();
         for f in files {
-            workflow(cx.workspace, &f, &mut out);
+            workflow(cx.workspace, &actions, &f, &mut out);
         }
         script::sanitize_lines(&mut out);
         out
@@ -315,7 +439,7 @@ fn static_matrix(job: &Value) -> BTreeMap<String, String> {
 }
 
 /// Adds every task of one workflow file to `out`.
-fn workflow(ws: &Workspace, file: &Path, out: &mut Vec<DiscoveredTask>) {
+fn workflow(ws: &Workspace, actions: &DockerActions, file: &Path, out: &mut Vec<DiscoveredTask>) {
     let root = ws.root.as_path();
     let rel = repo_rel(root, file);
     let doc = fsx::read_to_string(file)
@@ -394,6 +518,8 @@ fn workflow(ws: &Workspace, file: &Path, out: &mut Vec<DiscoveredTask>) {
         let mut steps_out = Vec::new();
         let mut cx = StepsCx {
             ws,
+            actions,
+            docker_actions: BTreeSet::new(),
             root,
             id: &id,
             name: job_name,
@@ -459,6 +585,9 @@ fn reusable_workflow(root: &Path, uses: &str, t: &mut DiscoveredTask) {
 
 struct StepsCx<'a> {
     ws: &'a Workspace,
+    actions: &'a DockerActions,
+    /// Docker action Dockerfiles already contributed to the current job.
+    docker_actions: BTreeSet<PathBuf>,
     root: &'a Path,
     id: &'a TaskId,
     name: &'a str,
@@ -654,30 +783,22 @@ impl StepsCx<'_> {
                     base.spec.tool("docker", img);
                 } else if !image.is_empty() {
                     let df = fsx::join(&dir, &image);
-                    base.spec.defines(df.clone());
-                    base.spec.input(df.clone());
-                    base.spec.dep(
-                        TaskRef::Id {
-                            id: TaskId::docker(repo_rel(self.root, &df), None),
-                        },
-                        "gha docker action",
-                    );
-                    // GitHub builds a local Docker action with the action
-                    // directory as its context. Merge that analysis so copied
-                    // action-local inputs cover the job even if standalone
-                    // context inference differs.
-                    if fsx::is_file(&df) {
-                        let a = crate::sources::docker::analyze(
-                            self.ws,
-                            &df,
-                            None,
-                            Some(&dir),
-                            &crate::sources::docker::dockerfile::BuildVars::new(),
+                    if self.docker_actions.insert(df.clone()) {
+                        base.spec.defines(df.clone());
+                        base.spec.input(df.clone());
+                        base.spec.dep(
+                            TaskRef::Id {
+                                id: TaskId::docker(repo_rel(self.root, &df), None),
+                            },
+                            "gha docker action",
                         );
-                        if let Some(idx) = a.stages.len().checked_sub(1) {
-                            let spec = a.closure_spec(idx);
-                            base.spec.memberships.extend(spec.memberships);
-                            base.spec.uncertainties.extend(spec.uncertainties);
+                        // GitHub builds a local Docker action with the action
+                        // directory as its context. Merge cached analysis so
+                        // copied action-local inputs cover the job even if
+                        // standalone context inference differs.
+                        if fsx::is_file(&df) {
+                            let input = self.actions.input(self.ws, &df, &dir);
+                            self.actions.add(&mut base.spec, &dir, &input);
                         }
                     }
                 }
@@ -711,6 +832,59 @@ mod tests {
             format!("echo {UNKNOWN_EXPR}")
         );
         assert_eq!(subst_exprs("${{ unterminated", &cx), "${{ unterminated");
+    }
+
+    #[test]
+    fn repeated_docker_actions_stay_within_the_shared_budget() {
+        let root =
+            std::env::temp_dir().join(format!("turbo-gha-docker-actions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let action = root.join(".github/actions/build");
+        std::fs::create_dir_all(&action).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            action.join("action.yml"),
+            "runs:\n  using: docker\n  image: Dockerfile\n",
+        )
+        .unwrap();
+        std::fs::write(action.join("entrypoint.sh"), "#!/bin/sh\n").unwrap();
+        let mut dockerfile = String::from("FROM alpine\n");
+        for i in 0..2000 {
+            dockerfile.push_str(&format!("COPY f{i} /f{i}\n"));
+        }
+        std::fs::write(action.join("Dockerfile"), dockerfile).unwrap();
+        let mut workflow = String::from("on: [push]\njobs:\n");
+        for job in 0..40 {
+            workflow.push_str(&format!(
+                "  j{job}:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: \
+                 ./.github/actions/build\n      - uses: ./.github/actions/build\n"
+            ));
+        }
+        std::fs::create_dir_all(root.join(".github/workflows")).unwrap();
+        std::fs::write(root.join(".github/workflows/ci.yml"), workflow).unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let pkg = ws.packages.iter().find(|p| p.rel == ".").unwrap();
+        let cx = SourceCx {
+            workspace: &ws,
+            package: pkg,
+        };
+        let tasks = Workflows.discover(&cx);
+        assert_eq!(tasks.len(), 40);
+        let total: usize = tasks.iter().map(|t| t.spec.memberships.len()).sum();
+        assert!(
+            tasks.iter().all(|t| t.spec.memberships.len() <= 2
+                && t.spec
+                    .memberships
+                    .iter()
+                    .any(|m| m.reason == "gha docker action context")),
+            "{total} memberships"
+        );
+        assert!(total <= 80, "{total} memberships");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
