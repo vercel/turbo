@@ -582,6 +582,14 @@ fn explicit_unset_default_keeps_output_links() {
         "pipeline unset state",
         r#"OUT=../fixtures; unset OUT | cat; node gen.js < "$OUT/data.json" > dist/out.js"#,
     );
+    assert_generated_output_links_consumer(
+        "brace group pipeline reassignment",
+        r#"OUT=../stale; node gen.js | { OUT=../fixtures; cat "$OUT/data.json" > dist/out.js; }"#,
+    );
+    assert_generated_output_links_consumer(
+        "background unset state",
+        r#"OUT=../fixtures; unset OUT & node gen.js < "$OUT/data.json" > dist/out.js"#,
+    );
     assert_generated_output_links_consumer_at(
         "empty default with spaces",
         r#"A=; node gen.js < "${A:-../fixtures/a b.txt}" > dist/out.js"#,

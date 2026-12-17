@@ -1650,8 +1650,10 @@ impl Parser {
         // test, not of the shell, so its words stay one command.
         let mut in_test = false;
         let mut after_op = false;
-        let mut command_state = self.save_subshell_state();
-        let mut pipeline_base: Option<SubshellState> = None;
+        let mut brace_depth = 0usize;
+        let mut brace_states: Vec<SubshellState> = Vec::new();
+        let mut closed_brace_state: Option<SubshellState> = None;
+        let mut pipeline_bases: Vec<(usize, SubshellState)> = Vec::new();
         loop {
             self.lx.redirect_target = pending_redir.is_some();
             self.lx.output_option_value =
@@ -1675,7 +1677,7 @@ impl Parser {
             match tok {
                 Tok::Eof => {
                     self.finish(&mut cur, cwd, stack, start, end, Connector::Seq);
-                    if let Some(base) = pipeline_base.take() {
+                    while let Some((_, base)) = pipeline_bases.pop() {
                         self.restore_subshell_state(base);
                     }
                     if depth > 0 {
@@ -1686,7 +1688,7 @@ impl Parser {
                 Tok::RParen(_) if in_case => {}
                 Tok::RParen(_) if depth > 0 => {
                     self.finish(&mut cur, cwd, stack, start, end, Connector::Seq);
-                    if let Some(base) = pipeline_base.take() {
+                    while let Some((_, base)) = pipeline_bases.pop() {
                         self.restore_subshell_state(base);
                     }
                     return;
@@ -1717,27 +1719,58 @@ impl Parser {
                 Tok::Sep(_) => {
                     skip_to_sep = false;
                     self.finish(&mut cur, cwd, stack, start, end, Connector::Seq);
-                    if let Some(base) = pipeline_base.take() {
+                    if pipeline_bases
+                        .last()
+                        .is_some_and(|(d, _)| *d == brace_depth)
+                        && let Some((_, base)) = pipeline_bases.pop()
+                    {
                         self.restore_subshell_state(base);
                     }
+                    closed_brace_state = None;
                     start = None;
-                    command_state = self.save_subshell_state();
                 }
                 Tok::Op(c, _) => {
                     skip_to_sep = false;
+                    let pipeline_at_scope = pipeline_bases
+                        .last()
+                        .is_some_and(|(d, _)| *d == brace_depth);
+                    let pipe_base = if c == Connector::Pipe && !pipeline_at_scope {
+                        Some(
+                            closed_brace_state
+                                .take()
+                                .unwrap_or_else(|| self.save_subshell_state()),
+                        )
+                    } else {
+                        None
+                    };
+                    let background_base = if c == Connector::Background && !pipeline_at_scope {
+                        Some(
+                            closed_brace_state
+                                .take()
+                                .unwrap_or_else(|| self.save_subshell_state()),
+                        )
+                    } else {
+                        None
+                    };
                     self.finish(&mut cur, cwd, stack, start, end, c);
                     if c == Connector::Pipe {
-                        if pipeline_base.is_none() {
-                            pipeline_base = Some(command_state);
-                        }
-                        if let Some(base) = &pipeline_base {
+                        if let Some(base) = pipe_base {
+                            pipeline_bases.push((brace_depth, base.clone()));
+                            self.restore_subshell_state(base);
+                        } else if let Some((_, base)) = pipeline_bases.last() {
                             self.restore_subshell_state(base.clone());
                         }
-                    } else if let Some(base) = pipeline_base.take() {
+                    } else if c == Connector::Background {
+                        if let Some(base) = background_base {
+                            self.restore_subshell_state(base);
+                        } else if pipeline_at_scope && let Some((_, base)) = pipeline_bases.pop() {
+                            self.restore_subshell_state(base);
+                        }
+                    } else if pipeline_at_scope && let Some((_, base)) = pipeline_bases.pop() {
                         self.restore_subshell_state(base);
                     }
+                    closed_brace_state = None;
                     start = None;
-                    command_state = self.save_subshell_state();
                 }
                 Tok::Redir(op, p) => {
                     start.get_or_insert(p);
@@ -1890,6 +1923,19 @@ impl Parser {
                             "function" => {
                                 self.lx.issue("function definition");
                                 skip_to_sep = true;
+                                continue;
+                            }
+                            "{" => {
+                                brace_depth += 1;
+                                brace_states.push(self.save_subshell_state());
+                                closed_brace_state = None;
+                                continue;
+                            }
+                            "}" => {
+                                if brace_depth > 0 {
+                                    brace_depth -= 1;
+                                    closed_brace_state = brace_states.pop();
+                                }
                                 continue;
                             }
                             _ if KEYWORDS_SKIP.contains(&t) => continue,
@@ -3144,6 +3190,51 @@ mod tests {
         assert_eq!(cat.argv[1].text, "../fixtures/data.json");
         let c = r.commands.last().unwrap();
         assert_eq!(c.redirects[0].target.text, "../fixtures/data.json");
+
+        // A last-stage brace group keeps its assignments across internal
+        // separators until the pipeline stage ends.
+        let r = p(
+            r#"OUT=../stale; node gen.js | { OUT=../fixtures; cat "$OUT/data.json" > dist/out.js; }"#,
+        );
+        let cat = r
+            .commands
+            .iter()
+            .find(|c| c.program() == Some("cat"))
+            .unwrap();
+        assert_eq!(cat.argv[1].text, "../fixtures/data.json");
+        assert!(!cat.argv[1].dynamic);
+
+        // Background commands execute in a subshell and don't leak state.
+        let r = p(
+            r#"OUT=../fixtures; unset OUT & cat "$OUT/data.json"; node gen.js < "$OUT/data.json" > dist/out.js"#,
+        );
+        let cat = r
+            .commands
+            .iter()
+            .find(|c| c.program() == Some("cat"))
+            .unwrap();
+        assert_eq!(cat.argv[1].text, "../fixtures/data.json");
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.redirects[0].target.text, "../fixtures/data.json");
+        assert!(!c.redirects[0].target.dynamic);
+
+        // Many ordinary assignments mutate the environment in place.
+        let mut assignments = String::new();
+        for i in 0..10_000 {
+            assignments.push_str(&format!("V{i}={i}; "));
+        }
+        assignments.push_str("node gen.js > dist/out.js");
+        let start = std::time::Instant::now();
+        let r = p(&assignments);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "ordinary assignments took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            r.commands.last().unwrap().redirects[0].target.text,
+            "dist/out.js"
+        );
 
         // A double-quoted enclosing word preserves spaces in the default.
         let r = p(r#"A=; node gen.js < "${A:-../fixtures/a b.txt}" > dist/out.js"#);
