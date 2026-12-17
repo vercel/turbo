@@ -54,7 +54,7 @@ Each entry under `setup.additionalTools` is either a version string, an object w
 
 The built-in `aqua` registry bundles the [aqua registry](https://github.com/aquaproj/aqua-registry) recipes and short names for hundreds of common CLIs, so many tools resolve from an ID and exact version alone. Resolution supports recipes that download a GitHub release asset or URL in `raw`, `zip`, `tar.gz`, `tar.xz`, or `tar` format. A platform with no installable download is left out of the lock entry with its reason; resolution fails if the current host's platform is unavailable.
 
-A catalog entry in `turbo.lock` is reused while the declaration still asks for the same version and `from` value (when set) and its registry is still declared in `setup.registries`. The lock, not the current registries or their order, decides what an existing repository installs. Frozen mode, `--offline`, `--check`, `--force`, `--no-lock`, `turbo run`, and `turbo exec` never resolve catalog declarations. `--update-lock` resolves a catalog entry again when `turbo.lock` lacks an installable download for a platform.
+A catalog entry in `turbo.lock` is reused while the declaration still asks for the same version and `from` value (when set) and its registry is still declared in `setup.registries`. The lock, not the current registries or their order, decides what an existing repository installs. Frozen mode (including `--plan` in CI), `--offline`, `--check`, `--force`, `--no-lock`, `turbo run`, and `turbo exec` never resolve catalog declarations. `--update-lock` resolves a catalog entry again when `turbo.lock` lacks an installable download for a platform.
 
 Resolution downloads from the recipe URLs and doesn't use `TURBO_SETUP_ARTIFACT_MIRROR`. The first resolution is trust on first use: review new and changed catalog entries in `turbo.lock` like code. Later installs verify against the recorded digest.
 
@@ -335,7 +335,7 @@ Any edit to a declaration, including a new digest, URL, layout, or platform unde
 | `--update-lock`                                  | Leaves complete entries unchanged; resolves catalog entries missing a platform         | Requires `--no-frozen`     |
 | `--force`                                        | Re-hashes installed artifacts and reinstalls any that changed; never resolves it       | Same                       |
 | `--check`                                        | Re-hashes every installed file, including resources, and changes nothing               | Same                       |
-| `--plan`                                         | Reports declarations, sources, digests, and actions; may resolve catalog entries to propose a lock | Same         |
+| `--plan`                                         | Reports declarations, sources, digests, and actions; in local write mode (`--no-frozen` in CI), resolves unrecorded catalog declarations and proposes lock changes | Doesn't resolve catalog declarations; reports locked entries or fails if one isn't recorded in `turbo.lock` (use `--no-frozen` to preview resolution) |
 
 ```txt title="Terminal"
 ✓ Resolved  acme 1.4.3 (aqua:example/acme)

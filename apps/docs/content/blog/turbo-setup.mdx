@@ -27,7 +27,7 @@ Today, `turbo setup` is available as an experimental preview behind `futureFlags
 - [**Ready for CI, Docker, and dependency bots**](#ready-for-ci-docker-and-dependency-bots): Frozen installs, offline repeats, and lock updates from dependency bots
 - [**Additional tools**](#additional-tools): Pin any command-line tool by name and version, or by URL and digest
 
-Enable `futureFlags.experimentalSetup` in your root `turbo.json` or `turbo.jsonc`, install the [standalone `turbo` binary](/docs/getting-started/installation#global-installation), and run `turbo setup` in your repository:
+Enable `futureFlags.experimentalSetup` in your root `turbo.json` or `turbo.jsonc`, then install the [standalone `turbo` binary](/docs/getting-started/installation#global-installation):
 
 ```jsonc title="./turbo.json"
 {
@@ -39,6 +39,11 @@ Enable `futureFlags.experimentalSetup` in your root `turbo.json` or `turbo.jsonc
 
 ```bash title="Terminal"
 curl -fsSL https://turborepo.dev/install | sh
+```
+
+On macOS and Linux, the installer adds `~/.local/bin` to your shell profile for future shells. Open a new shell (or add `~/.local/bin` to `PATH` in the current one), then run `turbo setup` in your repository:
+
+```bash title="Terminal"
 turbo setup
 ```
 

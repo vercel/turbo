@@ -106,12 +106,13 @@ See [Registries](/docs/reference/additional-tools#registries) for the registry f
 
 ### `dependencyInstallOrder`
 
-The order in which `turbo setup` runs toolchain dependency installers. Without it, setup starts every toolchain's installer at the same time. Set it when one ecosystem's install depends on another's, such as a Python build hook that runs npm.
+The order in which `turbo setup` runs toolchain dependency installers. Without it, setup starts every toolchain's installer at the same time. Set it when one ecosystem's install depends on another's, such as a Python build hook that runs npm. For that example, declare Python at the repository root (such as in `pyproject.toml`) and enable `experimentalPythonWorkspaces` along with `experimentalSetup`:
 
 ```jsonc title="./turbo.json"
 {
   "futureFlags": {
     "experimentalSetup": true,
+    "experimentalPythonWorkspaces": true,
   },
   "setup": {
     "dependencyInstallOrder": ["javascript", "python"],

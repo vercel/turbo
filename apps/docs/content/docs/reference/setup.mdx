@@ -231,7 +231,7 @@ turbo.lock changes
   node: 24.21.0 -> 22.23.3
 ```
 
-To resolve those versions, it reads release metadata and downloads the archives to verify them, but installs nothing. For additional tools resolved by name, it resolves them like setup would, downloads their artifacts to pin digests, and lists them under `Resolved from the tool catalog`. Add [`--update-lock`](#--update-lock) to preview a refresh, or [`--force`](#--force) to preview reinstalls. `--offline` plans never contact the network and show the offline install commands.
+To resolve those versions, it reads release metadata and downloads the archives to verify them, but installs nothing. In local write mode (the default outside CI, or with [`--no-frozen`](#--no-frozen)), [additional tools](/docs/reference/additional-tools) resolved by name are resolved like setup would: it downloads their artifacts to pin digests and lists them under `Resolved from the tool catalog`. In frozen mode or CI, `--plan` doesn't resolve catalog declarations and requires them to already be recorded in `turbo.lock`. Add [`--update-lock`](#--update-lock) to preview a refresh, or [`--force`](#--force) to preview reinstalls. `--offline` plans never contact the network and show the offline install commands.
 
 ### `--force`
 
@@ -254,6 +254,8 @@ Re-resolve every declaration, including unchanged ranges and aliases like `24` o
 ### `--no-lock`
 
 Install tools for this clone without creating or updating `turbo.lock`. `--no-lock` overrides the frozen mode inferred in CI. It can't install dependencies, so combine it with `--tools-only`.
+
+`--no-lock` provisions only Node.js with an optional exact npm or pnpm, and it requires a root Node.js declaration. Bun, Yarn, native-language toolchains (Rust, Python, or Go), and [additional tools](/docs/reference/additional-tools) are outside this path: a repository declaring an enabled unsupported toolchain fails with an error naming it, and additional tools aren't provisioned. Use `turbo setup` with a committed `turbo.lock` for those repositories.
 
 ```txt title="Terminal"
 ✓ Installed  node 24.21.0, pnpm 10.18.0
