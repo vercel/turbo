@@ -276,6 +276,9 @@ struct ScanBudget {
     values: dockerfile::VarBudget,
     keys: usize,
     entries: usize,
+    /// Whether a known value was downgraded here although the analyzer's
+    /// eviction could have kept it.
+    diverged: bool,
 }
 
 impl ScanBudget {
@@ -284,6 +287,7 @@ impl ScanBudget {
             values: dockerfile::VarBudget::new(),
             keys: 0,
             entries: 0,
+            diverged: false,
         }
     }
 
@@ -304,7 +308,10 @@ impl ScanBudget {
             dockerfile::VarValue::Known(v) if self.values.take(v.len()) => {
                 dockerfile::VarValue::Known(v)
             }
-            dockerfile::VarValue::Known(_) => dockerfile::VarValue::UnknownNonEmpty,
+            dockerfile::VarValue::Known(_) => {
+                self.diverged = true;
+                dockerfile::VarValue::UnknownNonEmpty
+            }
             other => other,
         };
         vars.insert(key, value);
@@ -323,7 +330,10 @@ impl ScanBudget {
                 dockerfile::VarValue::Known(v) if self.values.take(v.len()) => {
                     dockerfile::VarValue::Known(v.clone())
                 }
-                dockerfile::VarValue::Known(_) => dockerfile::VarValue::UnknownNonEmpty,
+                dockerfile::VarValue::Known(_) => {
+                    self.diverged = true;
+                    dockerfile::VarValue::UnknownNonEmpty
+                }
                 other => other.clone(),
             };
             out.insert(key.clone(), value);
@@ -341,15 +351,21 @@ impl ScanBudget {
         true
     }
 
-    /// Refunds the budget of a map the scan no longer retains.
-    fn release(&mut self, vars: &BuildVars) {
+    /// Refunds the budget of a map the scan no longer retains, reporting
+    /// whether it held a value too large for the analyzer's evictable pool.
+    fn release(&mut self, vars: &BuildVars) -> bool {
+        let mut had_large = false;
         for (key, value) in vars {
             self.entries = self.entries.saturating_sub(1);
             self.keys = self.keys.saturating_sub(key.len());
             if let dockerfile::VarValue::Known(v) = value {
+                if v.len() > dockerfile::MAX_SMALL_VAR_BYTES {
+                    had_large = true;
+                }
                 self.values.refund(v.len());
             }
         }
+        had_large
     }
 }
 
@@ -377,7 +393,11 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
                         }
                         stages.push((Some(alias), std::mem::take(&mut vars)));
                     } else {
-                        budget.release(&vars);
+                        if budget.release(&vars) {
+                            // Large values cannot be reclaimed by eviction;
+                            // keep inference conservative when one is dropped.
+                            uncertain = true;
+                        }
                         vars.clear();
                     }
                 }
@@ -405,6 +425,12 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
                         None => BuildVars::new(),
                     }
                 } else {
+                    // A computed image may name an earlier stage and inherit
+                    // its environment, so this stage's sources cannot be
+                    // narrowed to one package when a stage is available.
+                    if !stages.is_empty() {
+                        uncertain = true;
+                    }
                     BuildVars::new()
                 };
                 current_alias = alias;
@@ -446,13 +472,17 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
                     let mut pending = Vec::new();
                     let mut pending_bytes = 0usize;
                     let mut exhausted = false;
+                    let mut short_bytes = 0usize;
+                    let mut post_work = 0usize;
                     for (k, v) in dockerfile::env_pairs(s) {
                         let value = if exhausted {
-                            if !v.contains('$') && v.len() <= dockerfile::MAX_SMALL_VAR_BYTES {
-                                dockerfile::VarValue::Known(v)
-                            } else {
-                                dockerfile::VarValue::Unknown
-                            }
+                            overflowed_env_value(
+                                &v,
+                                &vars,
+                                df.escape,
+                                &mut short_bytes,
+                                &mut post_work,
+                            )
                         } else {
                             match var_value(substitute(&v, &vars, df.escape)) {
                                 dockerfile::VarValue::Known(text)
@@ -500,7 +530,49 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
             _ => {}
         }
     }
-    (out, uncertain)
+    (out, uncertain || budget.diverged)
+}
+
+/// A binding after a batched `ENV` instruction's pending budget is exhausted:
+/// literal short bindings stay known, and expanded bindings may still resolve
+/// to a short known value within a bounded amount of work and output.
+fn overflowed_env_value(
+    raw: &str,
+    vars: &BuildVars,
+    escape: char,
+    short_bytes: &mut usize,
+    work: &mut usize,
+) -> dockerfile::VarValue {
+    if !raw.contains('$') {
+        return if raw.len() <= dockerfile::MAX_SMALL_VAR_BYTES {
+            dockerfile::VarValue::Known(raw.to_string())
+        } else {
+            dockerfile::VarValue::Unknown
+        };
+    }
+    if *work >= MAX_PENDING_BYTES {
+        return dockerfile::VarValue::Unknown;
+    }
+    let e = substitute(raw, vars, escape);
+    *work = work.saturating_add(e.text.len());
+    if e.known() {
+        let text = e.text;
+        if text.is_empty() {
+            return dockerfile::VarValue::Known(text);
+        }
+        if text.len() <= dockerfile::MAX_SMALL_VAR_BYTES
+            && short_bytes.saturating_add(text.len()) <= dockerfile::MAX_SMALL_VAR_TOTAL
+        {
+            *short_bytes = short_bytes.saturating_add(text.len());
+            dockerfile::VarValue::Known(text)
+        } else {
+            dockerfile::VarValue::UnknownNonEmpty
+        }
+    } else if e.nonempty {
+        dockerfile::VarValue::UnknownNonEmpty
+    } else {
+        dockerfile::VarValue::Unknown
+    }
 }
 
 /// The analyzed value of a substitution: known text, or an unknown value that
@@ -668,7 +740,10 @@ pub fn analyze(
     let mut cur: Option<(Stage, State)> = None;
     for ins in &df.instructions {
         if ins.keyword == "FROM" {
-            if let Some((st, s)) = cur.take() {
+            if let Some((st, mut s)) = cur.take() {
+                if st.alias.is_none() {
+                    cx.release_state(&mut s);
+                }
                 a.stages.push(st);
                 cx.push_state(s);
             }
@@ -792,6 +867,17 @@ struct Cx<'a> {
 }
 
 impl Cx<'_> {
+    /// Drops the variables of a completed stage that no later stage can
+    /// inherit, returning their bytes to the budget like the context scanner.
+    fn release_state(&mut self, state: &mut State) {
+        for value in state.vars.values() {
+            if let dockerfile::VarValue::Known(v) = value {
+                self.vars.refund(v.len());
+            }
+        }
+        state.vars = Vars::new();
+    }
+
     /// Completes `state`, indexing its eligible short values for eviction.
     fn push_state(&mut self, state: State) {
         let index = self.states.len();
@@ -981,17 +1067,21 @@ impl Cx<'_> {
                     let pairs = dockerfile::env_pairs(s);
                     let mut pending_bytes = 0usize;
                     let mut exhausted = false;
+                    let mut short_bytes = 0usize;
+                    let mut post_work = 0usize;
                     let mut values = Vec::with_capacity(pairs.len());
                     for (k, v) in pairs {
                         let value = if exhausted {
-                            // Keep later short literal bindings (task names, paths)
-                            // for the small-value pool without expanding more
-                            // potentially large values.
-                            if !v.contains('$') && v.len() <= dockerfile::MAX_SMALL_VAR_BYTES {
-                                dockerfile::VarValue::Known(v)
-                            } else {
-                                dockerfile::VarValue::Unknown
-                            }
+                            // Keep later short literal and expanded bindings
+                            // (task names, paths) for the small-value pool
+                            // within a bounded amount of expansion work.
+                            overflowed_env_value(
+                                &v,
+                                &state.vars,
+                                self.escape,
+                                &mut short_bytes,
+                                &mut post_work,
+                            )
                         } else {
                             let e = substitute(&v, &state.vars, self.escape);
                             if e.known() {
@@ -3836,6 +3926,129 @@ mod tests {
             deps.iter()
                 .all(|d| !format!("{:?}", d.target).contains("$TASK")),
             "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// After the pending budget fills, a trailing expanded binding that
+    /// resolves to a short known value still reaches the small-value pool.
+    #[test]
+    fn batched_env_overflow_keeps_short_expanded_task_bindings() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-env-batch-expanded-task-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let seed = "x".repeat(MAX_EXPANSION);
+        let mut env = String::from("ENV ");
+        for _ in 0..18 {
+            env.push_str("A=$SEED ");
+        }
+        env.push_str("TASK=$NAME\n");
+        let src = format!(
+            "FROM alpine\nARG SEED={seed}\nARG NAME=build\n{env}COPY . /repo\nWORKDIR /repo\nRUN \
+             pnpm run $TASK\n"
+        );
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[0].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        assert!(
+            deps.iter()
+                .all(|d| !format!("{:?}", d.target).contains("$TASK")),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A computed FROM might select an earlier stage, so its environment and
+    /// COPY inputs cannot be narrowed below the repository root.
+    #[test]
+    fn computed_from_inheritance_keeps_context_inference_uncertain() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-computed-from-context-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::create_dir_all(root.join("apps/web/local")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src = "ARG SRC=shared\nARG BASE\nFROM alpine AS base\nARG SRC\nCOPY shared \
+                   /base\nFROM $BASE\nCOPY ${SRC:-local} /app/\n";
+        let df = dockerfile::parse(src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert!(local_sources_scanned(&df).1);
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        std::fs::write(&dockerfile, src).unwrap();
+        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        assert_eq!(a.context, root);
+        assert!(
+            a.stages[1]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "**"),
+            "{:?}",
+            a.stages[1].spec.memberships
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// When the scanner cannot retain a short value that the analyzer keeps by
+    /// evicting a longer one, context inference stays conservative.
+    #[test]
+    fn context_inference_marks_uncertainty_when_budgets_diverge() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-budget-divergence-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web/local")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src_path = format!("local/{}", "a".repeat(1018));
+        assert_eq!(src_path.len(), dockerfile::MAX_SMALL_VAR_BYTES);
+        let filler = "y".repeat(1023);
+        let newer = "z".repeat(100);
+        let mut src = format!("FROM alpine\nENV SRC={src_path}\n");
+        for i in 0..63 {
+            src.push_str(&format!("ENV V{i}={filler}\n"));
+        }
+        src.push_str(&format!("ENV NEW={newer}\nCOPY $SRC /out\n"));
+        let df = dockerfile::parse(&src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert!(local_sources_scanned(&df).1);
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        std::fs::write(&dockerfile, &src).unwrap();
+        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        assert_eq!(a.context, root);
+        let spec = &a.stages[0].spec;
+        assert!(!spec.uncertainties.is_empty(), "{:?}", spec.memberships);
+        assert!(
+            spec.memberships.iter().any(|m| m.pattern == "**"),
+            "{:?}",
+            spec.memberships
         );
         std::fs::remove_dir_all(&root).ok();
     }
