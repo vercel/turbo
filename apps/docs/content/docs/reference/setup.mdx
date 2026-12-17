@@ -16,7 +16,11 @@ related:
 
 import { ExperimentalBadge } from "@/components/geistdocs/experimental-badge";
 
+<ExperimentalBadge>Experimental</ExperimentalBadge>
+
 Install the toolchains your repository declares, record their exact versions in [`turbo.lock`](/docs/core-concepts/managed-toolchains#turbolock), then install [dependencies](#dependencies) from your committed lockfiles.
+
+`turbo setup` is experimental and requires [`futureFlags.experimentalSetup`](/docs/reference/configuration#experimentalsetup) to be enabled in your root `turbo.json` or `turbo.jsonc`.
 
 ```bash title="Terminal"
 turbo setup [flags]
@@ -28,7 +32,7 @@ You can run `turbo setup` from any directory in your repository. It walks up to 
 
 ## Requirements
 
-- A root `turbo.json` or `turbo.jsonc`.
+- A root `turbo.json` or `turbo.jsonc` with [`futureFlags.experimentalSetup`](/docs/reference/configuration#experimentalsetup) set to `true`. Without the flag, `turbo setup` exits with an error.
 - A [supported platform](/docs/reference/managed-toolchain-platforms).
 - A [tool store](/docs/core-concepts/managed-toolchains#where-tools-are-stored) that only your user can write, outside the repository. By default, it's `turborepo/tools` in your local data directory. Set `TURBO_TOOL_STORE` to an absolute path to use another directory.
 - At least one [supported declaration](#supported-declarations) at the repository root. npm, pnpm, and Yarn also need a Node.js declaration.
@@ -118,13 +122,19 @@ Declare versions turbo setup should manage in native files such as .nvmrc, .node
 
 ### Additional tools
 
-To install a CLI that `turbo setup` has no built-in support for, such as `protoc`, declare it in [`setup.additionalTools`](/docs/reference/additional-tools).
+To install a CLI that `turbo setup` has no built-in support for, such as `protoc`, declare it in [`setup.additionalTools`](/docs/reference/additional-tools), by name and version or with explicit per-platform artifacts.
+
+## Host-provided tools
+
+By default, `turbo setup` downloads every managed runtime. If `TURBO_SETUP_HOST_TOOLS` lists one or more canonical IDs (`node`, `python`, `go`, or `rust`), `turbo setup` prefers a compatible runtime already on `PATH` for each listed tool and provisions the rest as usual. Each listed runtime is handled independently: if one is missing or incompatible, setup installs the locked runtime instead and reports why.
+
+Setup records each reused host binary and its exact version in the repository's setup record, not in `turbo.lock`. `turbo run`, `turbo exec`, and `turbo setup --check` verify the recorded host binaries and fail if one disappears or changes version; run `turbo setup` again to refresh the record. [`--plan`](#--plan) reports host tools with their host path. See [System environment variables](/docs/reference/system-environment-variables#turbo_setup_host_tools).
 
 ## Lock modes
 
 ### Local mode
 
-Local mode is the default outside of CI. `turbo setup` creates `turbo.lock` if it doesn't exist. If a declaration changed or was removed, it re-resolves only the affected tool, updates `turbo.lock`, and prints the change. Requests that didn't change keep their locked versions, even when a newer matching release exists.
+Local mode is the default outside of CI. `turbo setup` creates `turbo.lock` if it doesn't exist. If a declaration changed or was removed, it re-resolves only the affected tool, updates `turbo.lock`, and reports the change in its tool lines and commit reminder. Requests that didn't change keep their locked versions, even when a newer matching release exists.
 
 Commit `turbo.lock` after it's created or updated.
 
@@ -140,6 +150,8 @@ Pass [`--no-frozen`](#--no-frozen) to use local mode in CI.
 
 After installing tools, `turbo setup` installs each toolchain's dependencies when its [dependency policy](/docs/reference/setup-policy#dependencies) is `locked`, the default. It runs only the package manager's frozen install, with the managed package manager rather than one from your `PATH`, and with the managed tools first on `PATH`. A dependency install isn't a Turborepo task.
 
+By default, `turbo setup` starts every toolchain's dependency installer at the same time and waits for all of them to finish. If one ecosystem's install depends on another's, set [`setup.dependencyInstallOrder`](/docs/reference/setup-policy#dependencyinstallorder) to run the installers one at a time in that order and stop at the first online failure.
+
 | Package manager  | Command                           | Lockfile                                     |
 | ---------------- | --------------------------------- | -------------------------------------------- |
 | npm              | `npm ci`                          | `npm-shrinkwrap.json` or `package-lock.json` |
@@ -152,14 +164,14 @@ After installing tools, `turbo setup` installs each toolchain's dependencies whe
 | Go               | `go mod download`                 | `go.mod` and `go.sum`, read-only             |
 
 ```txt title="Terminal"
-node   24.21.0  reused
-pnpm   10.18.0  reused
+✓ Reused  node 24.21.0, pnpm 10.18.0
 
 ✓ pnpm install --frozen-lockfile  3.1s
+
 ✓ Ready in 4.2s
 ```
 
-In an interactive terminal, `turbo setup` shows the package manager's output only if the install fails. In CI, or when the output isn't a terminal, the output streams with a prefix, such as `pnpm │ `.
+In an interactive terminal, `turbo setup` shows the package manager's output only if the install fails. In CI, or when the output isn't a terminal, the output streams with a prefix, such as `pnpm │ `. Use [`--verbose`](#--verbose) to stream installer output in an interactive terminal too.
 
 - **A package manager declaration is required.** JavaScript dependencies need `packageManager` or `devEngines.packageManager` in the root `package.json`. Without one, `turbo setup` fails and asks you to declare it, or to set `setup.javascript.dependencies` to `"skip"`.
 - **A lockfile is required.** A missing lockfile is an error, reported before anything is downloaded. `turbo setup` never creates or updates a lockfile. If a package manager changes one anyway, `turbo setup` restores it and fails.
@@ -194,27 +206,32 @@ The check exits with a non-zero code if `turbo.lock` is missing, your declaratio
 Report what `turbo setup` would do, including each dependency install command, without installing, writing, or running anything.
 
 ```txt title="Terminal"
-Locked plan (turbo.lock unchanged):
-node 24.21.0: reuse (healthy installation)
-  Declaration: .nvmrc (24)
-  Source: https://nodejs.org/dist/v24.21.0/node-v24.21.0-linux-x64.tar.gz
-  SHA-256: 6e1db87ef58b8819e5d5402eff1536491b18edd8eb7bee5ef7897876e88dc5ff
-pnpm 10.18.0: reuse (healthy installation)
-  Declaration: package.json#/packageManager (pnpm@10.18.0)
-  Source: https://registry.npmjs.org/pnpm/-/pnpm-10.18.0.tgz
-  SHA-256: 3967a3efe2909df305fec4b833a304dfca17c380b6bb77672f4dac4f2cdd3788
-javascript dependencies: pnpm install --frozen-lockfile from pnpm-lock.yaml with managed tools (pnpm-lock.yaml stays unchanged)
-Tracked changes: none. No downloads or probes run.
+Using versions in turbo.lock:
+
+Toolchains
+  node 24.21.0: reuse
+    Installed: <tool store>/trees/<tree>/root/bin/node
+    Declaration: .nvmrc (24)
+    Source: https://nodejs.org/dist/v24.21.0/node-v24.21.0-linux-x64.tar.gz
+    SHA-256: 6e1db87ef58b8819e5d5402eff1536491b18edd8eb7bee5ef7897876e88dc5ff
+  pnpm 10.18.0: reuse
+    Installed: <tool store>/trees/<tree>
+    Declaration: package.json#/packageManager (pnpm@10.18.0)
+    Source: https://registry.npmjs.org/pnpm/-/pnpm-10.18.0.tgz
+    SHA-256: 3967a3efe2909df305fec4b833a304dfca17c380b6bb77672f4dac4f2cdd3788
+
+Dependencies
+  javascript: pnpm install --frozen-lockfile
 ```
 
-Each tool is marked `install`, `reuse`, `repair`, or, with `--force`, `re-verify`. When `turbo.lock` is missing or a declaration changed, the plan shows the lock changes it would make:
+Each tool is marked `install (missing installation)`, `install (not in current installation)`, `reuse`, `repair (damaged installation)`, `repair (installation does not match turbo.lock)`, or, with `--force`, `re-verify (--force)`. When `turbo.lock` is missing or a declaration changed, the heading says `No turbo.lock yet. Setup would create one with these versions:` or `Setup would update turbo.lock to these versions:`, and a `turbo.lock changes` section shows the lock changes it would make:
 
 ```txt title="Terminal"
-Proposed turbo.lock changes:
+turbo.lock changes
   node: 24.21.0 -> 22.23.3
 ```
 
-To resolve those versions, it reads release metadata and downloads the archives to verify them, but installs nothing. Add [`--update-lock`](#--update-lock) to preview a refresh, or [`--force`](#--force) to preview reinstalls. `--offline` plans never contact the network and show the offline install commands.
+To resolve those versions, it reads release metadata and downloads the archives to verify them, but installs nothing. For additional tools resolved by name, it resolves them like setup would, downloads their artifacts to pin digests, and lists them under `Resolved from the tool catalog`. Add [`--update-lock`](#--update-lock) to preview a refresh, or [`--force`](#--force) to preview reinstalls. `--offline` plans never contact the network and show the offline install commands.
 
 ### `--force`
 
@@ -230,7 +247,7 @@ Use [local mode](#local-mode), even in CI. `turbo setup` can then create or upda
 
 ### `--update-lock`
 
-Re-resolve every declaration, including unchanged ranges and aliases like `24` or `lts/*`, to the newest matching release. `turbo setup` updates `turbo.lock`, prints the changes, and installs the new versions. [Additional tools](/docs/reference/additional-tools) are already exact, so they don't change.
+Re-resolve every declaration, including unchanged ranges and aliases like `24` or `lts/*`, to the newest matching release. `turbo setup` updates `turbo.lock`, reports the changes, and installs the new versions. Hand-declared [additional tools](/docs/reference/additional-tools) are already exact, so they don't change. `--update-lock` also resolves a catalog additional tool again when `turbo.lock` lacks an installable download for a platform.
 
 `--update-lock` is rejected in frozen mode. For an intentional update in CI, pass `--no-frozen --update-lock`.
 
@@ -239,10 +256,13 @@ Re-resolve every declaration, including unchanged ranges and aliases like `24` o
 Install tools for this clone without creating or updating `turbo.lock`. `--no-lock` overrides the frozen mode inferred in CI. It can't install dependencies, so combine it with `--tools-only`.
 
 ```txt title="Terminal"
+✓ Installed  node 24.21.0, pnpm 10.18.0
 No turbo.lock written (--no-lock). Clone-local selections do not establish cross-machine reproducibility or frozen readiness.
 turbo run uses these tools in this clone only.
 
-Dependencies skipped (--tools-only).
+– Skipped dependencies  --tools-only
+
+✓ Ready in 1.2s
 ```
 
 `turbo run` and `turbo exec` use these tools in this clone, but another machine can resolve different versions. If `turbo.lock` exists, `--no-lock` fails when your declarations no longer match it.
@@ -253,14 +273,14 @@ Never contact the network. Use it after an online `turbo setup` has put the tool
 
 - **Tools.** `--offline` uses only tools already in the tool store, and re-hashes each one before it uses it. When this clone's recorded installation is current, it reuses that installation. Otherwise, it sets up the clone from the tools in the store. If a tool is missing or changed, `turbo setup` lists each one with its URL and digest, and installs nothing.
 - **Dependencies.** Each package manager runs in its own offline mode and fails on anything missing from its cache instead of downloading it.
-- **Resolution.** `--offline` can't resolve versions, so it requires an existing `turbo.lock` and can't be combined with `--update-lock`.
+- **Resolution.** `--offline` can't resolve versions, including additional tools that resolve by name, so it requires an existing `turbo.lock` and can't be combined with `--update-lock`.
 
 ```txt title="Terminal"
-node   24.21.0  reused (offline)
-pnpm   10.18.0  reused (offline)
+✓ Reused  node 24.21.0, pnpm 10.18.0
 Tools: no resolution, downloads, writes, or probes.
 
 ✓ pnpm install --frozen-lockfile --offline  2.4s
+
 ✓ Ready in 3.0s
 ```
 
@@ -289,6 +309,10 @@ Add `--tools-only` to prepare only tools offline. Offline, every dependency inst
 ✗ pnpm install --frozen-lockfile --offline failed offline (exit 1); run turbo setup without --offline to download what it needs
 ```
 
+### `--verbose`
+
+Stream each dependency installer's output live, prefixed by the program name, instead of showing a spinner. Without it, an interactive terminal shows a spinner and prints the installer's output only if the install fails. CI and non-terminal output already stream. `go mod download` output still appears only on failure, and `cargo fetch` output appears when the fetch ends. This flag is separate from the global `-v` and `--verbosity` logging flags and can be combined with them.
+
 ### Conflicting flags
 
 These flags can't be combined:
@@ -311,46 +335,46 @@ These combinations aren't supported yet. They exit with an error without changin
 
 ## Output
 
-When your root `turbo.json` sets `tools` or `dependencies` in its [setup policy](/docs/reference/setup-policy#output), `turbo setup` first prints the effective policy for each toolchain. Then it prints one line per tool:
+When your root `turbo.json` sets `tools` or `dependencies` in its [setup policy](/docs/reference/setup-policy#output), `turbo setup` first prints the effective policy for each toolchain. Then it groups tools by outcome, one line per outcome:
 
-- `installed`: The tool was downloaded, verified, and installed.
-- `reused`: The tool was already in your [tool store](/docs/core-concepts/managed-toolchains#where-tools-are-stored), installed for this repository or another one.
-- `re-verified`: With `--force`, the tool was already in the tool store and its files still match.
-- `reused (offline)` or `re-verified (offline)`: With `--offline`, this clone's recorded installation was reused.
-- `bundled with node`: npm came with the managed Node.js.
+- `Resolved`: A catalog additional tool was resolved to downloads. The line names the registry entry that answered.
+- `Upgraded`, `Downgraded`, or `Changed`: The tool's version differs from this clone's previous installation. Non-numeric versions, such as Rust's `stable`, show as `Changed`.
+- `Installed`: The tool was downloaded, verified, and installed.
+- `Verified`: With `--force`, the tool's files still match `turbo.lock`.
+- `Reused`: The tool was already in your [tool store](/docs/core-concepts/managed-toolchains#where-tools-are-stored), or `--offline` reused this clone's recorded installation.
+- `Host`: A runtime listed in [`TURBO_SETUP_HOST_TOOLS`](#host-provided-tools) was reused from `PATH`.
+- `Removed`: A tool from the previous installation is no longer selected.
 
-With `--check`, each tool prints `ready` instead when the installation matches `turbo.lock`.
+npm that ships with Node.js appears in parentheses next to Node, such as `node 24.21.0 (npm 11.19.0)`. Notes below the tool lines show offline mode, a trusted repeat, or `--no-lock`. With `--check`, each tool prints `ready` instead when the installation matches `turbo.lock`.
 
-[Additional tools](/docs/reference/additional-tools) also print the source they came from. Next, `turbo setup` reports changes to `turbo.lock`. Then it runs each toolchain's dependency install and prints one line per command with its duration. Last, it prints `✓ Ready in <time>`, or the command that failed and its exit code.
+Next, `turbo setup` prints one line per skipped dependency setup, or one line per finished dependency install with its duration. Last, it prints `✓ Ready in <time>`, or the command that failed and its exit code. When this run created or changed `turbo.lock`, the last line is `! Created turbo.lock.` or `! Updated turbo.lock.` followed by a reminder to commit it.
 
 ## Network
 
-- **Official sources.** `turbo setup` downloads each tool from its official release site, or from the [mirrors](/docs/reference/setup-policy#mirrors) you configure, and verifies every download against `turbo.lock` before installing it.
+- **Official sources.** `turbo setup` downloads each tool from its official release site, or from the [mirrors](/docs/reference/setup-policy#mirrors) you configure, and verifies every locked download against `turbo.lock` before installing it. Catalog [additional tools](/docs/reference/additional-tools) are downloaded from their registry recipe URLs when setup resolves them and pins their digests in `turbo.lock`.
+- **Host-provided tools.** When `TURBO_SETUP_HOST_TOOLS` lists a runtime, setup can reuse it from `PATH` instead of downloading it. See [Host-provided tools](#host-provided-tools).
 - **Proxies and certificates.** Downloads honor `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, and `SSL_CERT_DIR`.
 - **No credentials.** `turbo setup` never sends credentials, and neither `turbo.json` nor `turbo.lock` can contain them. Downloads that need authentication aren't supported.
 - **Everything else is yours.** `turbo setup` doesn't install system libraries, services, databases, or credentials. Tasks that need them still need them after `turbo setup`.
 
 ## Troubleshooting
 
-### No root `turbo.json`
+### `turbo setup` is disabled
 
 ```txt title="Terminal"
-  x `turbo setup` requires a root turbo.json or turbo.jsonc
-  help: Run turbo setup inside a Turborepo repository, or select it with
-        --cwd=<root>.
+  x `turbo setup` requires root futureFlags.experimentalSetup to be true
+  help: Set "futureFlags": {"experimentalSetup": true} in the root turbo.json or
+        turbo.jsonc. Select the intended repository with --cwd=<root> if necessary.
 ```
 
-`turbo setup` didn't find a `turbo.json` or `turbo.jsonc` in the current directory or its parents, up to the root of the Git repository. Run it inside a Turborepo repository, or pass [`--cwd`](/docs/reference/run#--cwd-path).
+Add `futureFlags.experimentalSetup` to your root `turbo.json` or `turbo.jsonc`. This error also appears when `turbo setup` can't find a root configuration in the current directory or its parents, up to the root of the Git repository: create a root `turbo.json` or `turbo.jsonc` with the flag, run inside a Turborepo repository, or pass [`--cwd`](/docs/reference/run#--cwd-path).
 
-### `experimentalSetup` is rejected
+The root `setup` key has its own error when the flag isn't enabled:
 
 ```txt title="Terminal"
-  x Failed to parse turbo.json.
-  `->   x The `experimentalSetup` future flag was removed because `turbo
-        | setup` graduated to stable. Remove it from `futureFlags`.
+  x The "setup" key requires "futureFlags.experimentalSetup" to be enabled.
+  help: Add `"futureFlags": { "experimentalSetup": true }` to your root turbo.json.
 ```
-
-Remove `experimentalSetup` from `futureFlags` in your root `turbo.json`. See [Upgrading from the experimental release](/docs/core-concepts/managed-toolchains#upgrading-from-the-experimental-release).
 
 ### A dependency lockfile is missing
 
@@ -381,7 +405,7 @@ Add `packageManager` to your root `package.json`, such as `"packageManager": "np
 tool-download setup rejects unsupported RootPolicy configuration
 ```
 
-`turbo setup` reads every `turbo.json` and `turbo.jsonc` in the current directory and its parents. It stops if one has a `setup` object that's empty or that uses keys `turbo setup` doesn't apply. Remove the empty `setup` object, or fix it to match [setup policy](/docs/reference/setup-policy).
+`turbo setup` reads every `turbo.json` and `turbo.jsonc` in the current directory and its parents. It stops if one has a `setup` object that's empty or that uses keys `turbo setup` doesn't apply. Remove the empty `setup` object, or fix it to match [setup policy](/docs/reference/setup-policy). A `setup` key also requires [`futureFlags.experimentalSetup`](/docs/reference/configuration#experimentalsetup).
 
 ### `turbo.lock` is missing in CI
 

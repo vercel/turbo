@@ -220,7 +220,7 @@ CMD node apps/web/server.js
 
 ## Managed toolchains
 
-In a repository with [managed toolchains](/docs/core-concepts/managed-toolchains), [`turbo setup`](/docs/reference/setup) installs the Node.js and pnpm versions that `turbo.lock` selects. Your build image doesn't need Node.js or a package manager, only the standalone `turbo` binary.
+Managed toolchains require [`futureFlags.experimentalSetup`](/docs/reference/configuration#experimentalsetup) in the root `turbo.json` or `turbo.jsonc`, with `turbo.lock` committed. In a repository with [managed toolchains](/docs/core-concepts/managed-toolchains), [`turbo setup`](/docs/reference/setup) installs the Node.js and pnpm versions that `turbo.lock` selects. Your build image doesn't need Node.js or a package manager, only the standalone `turbo` binary.
 
 <Callout type="info">
   Managed tools require a glibc-based image, such as Debian or Ubuntu. On
@@ -299,7 +299,7 @@ Add `.turbo` to your `.dockerignore`. On your machine, `.turbo/bin` links to you
 - **Standalone `turbo`**: The `base` stage downloads `turbo` and verifies its checksum, without Node.js or a package manager. Linux releases are statically linked against musl, and they detect the image's C library when they run. On a glibc image like `debian:trixie-slim`, they install and run the glibc build of Node.js.
 - **Pruned setup files**: `turbo prune --docker` copies `turbo.lock`, the declarations it records, and the root `turbo.json` into `json/`. The `builder` stage installs tools and dependencies before it copies your source code, so Docker reuses that step until a file in `json/` changes.
 - **Tool store**: `turbo setup` installs the tools into the tool store in the build user's home directory, `/root/.local/share/turborepo/tools` for `root`, not into `/app`. Only the `builder` stage uses them. The `runner` image doesn't contain them.
-- **Frozen mode**: [`--frozen`](/docs/reference/setup#--frozen) installs exactly what `turbo.lock` records and fails, without changing it, if `turbo.lock` is missing or no longer matches your declarations. `turbo setup` uses frozen mode by default in CI, but Docker doesn't pass your CI provider's environment variables into the build, so pass `--frozen` yourself.
+- **Frozen mode**: [`--frozen`](/docs/reference/setup#--frozen) installs exactly what `turbo.lock` records and fails, without changing it, if `turbo.lock` is missing or no longer matches your declarations. It never resolves [catalog additional tools](/docs/reference/additional-tools#by-name-and-version), so resolve them in `turbo.lock` before building. `turbo setup` uses frozen mode by default in CI, but Docker doesn't pass your CI provider's environment variables into the build, so pass `--frozen` yourself.
 - **Dependencies**: After installing the tools, `turbo setup` runs `pnpm install --frozen-lockfile` with the managed pnpm. pnpm's own settings decide which lifecycle scripts run.
 - **One `turbo setup` per `RUN` instruction**: `turbo setup` records each installation for the directory that it installed into, and Docker gives every `RUN` instruction a new copy of that directory. Without a new `turbo setup`, `turbo run` fails with `managed tools have no matching trusted setup record`. Run `turbo setup` again in each `RUN` instruction that uses the managed tools. Later runs reuse the tools already in the tool store instead of downloading them again. `--tools-only` skips dependencies, which the previous step installed.
 - **Runner**: The final image runs your app with Node.js from a `node` image. Use the version that `turbo.lock` selects.
@@ -307,17 +307,17 @@ Add `.turbo` to your `.dockerignore`. On your machine, `.turbo/bin` links to you
 The `builder` stage prints:
 
 ```txt title="Terminal"
-node   24.21.0  installed
-pnpm   10.18.0  installed
+✓ Installed  node 24.21.0, pnpm 10.18.0
 
 pnpm │ ...
 ✓ pnpm install --frozen-lockfile  9.8s
+
 ✓ Ready in 24.3s
 ...
-node   24.21.0  reused
-pnpm   10.18.0  reused
+✓ Reused  node 24.21.0, pnpm 10.18.0
 
-Dependencies skipped (--tools-only).
+– Skipped dependencies  --tools-only
+
 ✓ Ready in 0.4s
 ...
 ```

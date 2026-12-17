@@ -11,6 +11,8 @@ related:
   - /docs/crafting-your-repository/constructing-ci
 ---
 
+These automation steps require [`futureFlags.experimentalSetup`](/docs/reference/configuration#experimentalsetup) in your root `turbo.json` or `turbo.jsonc`.
+
 [`turbo.lock`](/docs/core-concepts/managed-toolchains#turbolock) records the exact toolchain that your declarations resolve to. When a dependency bot changes one of those declarations, the same pull request must update `turbo.lock`. Otherwise, [frozen mode](/docs/reference/setup#frozen-mode) stops `turbo setup` in CI:
 
 ```txt title="Terminal"
@@ -35,7 +37,7 @@ Only changes to the [declarations](/docs/reference/setup#supported-declarations)
 
 Updates to your dependencies and your package managers' lockfiles don't affect `turbo.lock`, so frozen `turbo setup` still passes on those pull requests.
 
-[Additional tools](/docs/reference/additional-tools) are declared in `turbo.json` with exact URLs and digests, so bots don't update them. Review those changes like code.
+[Additional tools](/docs/reference/additional-tools) are declared in `turbo.json` with exact versions (resolved from registries or pinned to explicit URLs and digests), so bots don't update them. Review those changes like code.
 
 ## Renovate
 
@@ -114,12 +116,14 @@ Replace `pnpm` with your package manager. If you use Rust, Python, or Go, add ru
 When Renovate updates a declaration, it runs `turbo setup` in its checkout. `turbo setup` re-resolves only the changed tool and installs the toolchain, and Renovate commits the updated `turbo.lock` with the declaration change:
 
 ```txt title="Terminal"
-node   24.21.0  reused
-pnpm   10.18.1  installed
-turbo.lock updated (pnpm 10.18.0 → 10.18.1), commit it to share these versions
+✓ Upgraded  pnpm 10.18.0 → 10.18.1
+✓ Reused    node 24.21.0
 
-Dependencies skipped (--tools-only).
+– Skipped dependencies  --tools-only
+
 ✓ Ready in 3.2s
+
+! Updated turbo.lock. Commit it to stabilize tooling versions for the repository.
 ```
 
 When a branch groups several updates, later runs find `turbo.lock` already current and leave it unchanged.
@@ -148,8 +152,12 @@ git push
 Outside of CI, `turbo setup` uses local mode, so it updates `turbo.lock` and prints each change:
 
 ```txt title="Terminal"
-node   24.21.0  reused
-pnpm   10.18.1  installed
-turbo.lock updated (pnpm 10.18.0 → 10.18.1), commit it to share these versions
-...
+✓ Upgraded  pnpm 10.18.0 → 10.18.1
+✓ Reused    node 24.21.0
+
+– Skipped dependencies  --tools-only
+
+✓ Ready in 3.2s
+
+! Updated turbo.lock. Commit it to stabilize tooling versions for the repository.
 ```

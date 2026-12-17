@@ -16,7 +16,13 @@ related:
   - /docs/guides/updating-turbo-lock
 ---
 
+import { ExperimentalBadge } from "@/components/geistdocs/experimental-badge";
+
+<ExperimentalBadge>Experimental</ExperimentalBadge>
+
 Tasks need more than source code. They also need the right Node.js, package manager, and language toolchain versions, plus your dependencies. With managed toolchains, your repository declares those versions in the files it already uses, [`turbo setup`](/docs/reference/setup) installs exactly those versions, and [`turbo run`](/docs/reference/run) uses them for every task.
+
+Managed toolchains are experimental and require `futureFlags.experimentalSetup` in your root `turbo.json` or `turbo.jsonc`. Without it, `turbo setup` and `turbo exec` exit with an error and `turbo.lock` has no effect on `turbo run`.
 
 A new contributor or CI job only needs the [standalone `turbo` binary](/docs/getting-started/installation#global-installation). It doesn't need Node.js, a package manager, rustup, uv, or Go installed first.
 
@@ -45,7 +51,7 @@ turbo run build
 | [Go](/docs/reference/setup#go) (experimental)        | Go                             | `go.work` or `go.mod`                             | `go mod download`                                         |
 | [Additional tools](/docs/reference/additional-tools) | Any CLI you pin, like `protoc` | `setup.additionalTools` in `turbo.json`           | None                                                      |
 
-Rust, Python, and Go follow Turborepo's [experimental support for those languages](/docs/guides/multi-language), so they need their workspace Future Flags. See [Supported declarations](/docs/reference/setup#supported-declarations) for every file `turbo setup` reads.
+Rust, Python, and Go follow Turborepo's [experimental support for those languages](/docs/guides/multi-language), so in addition to `futureFlags.experimentalSetup` they need their workspace Future Flags. See [Supported declarations](/docs/reference/setup#supported-declarations) for every file `turbo setup` reads.
 
 ## Getting started
 
@@ -54,6 +60,22 @@ Rust, Python, and Go follow Turborepo's [experimental support for those language
 ### Install `turbo` globally
 
 Install the standalone `turbo` binary. It doesn't need Node.js or a package manager. See [Global installation](/docs/getting-started/installation#global-installation).
+
+</Step>
+<Step>
+### Enable `experimentalSetup`
+
+Managed toolchains are experimental. Add `futureFlags.experimentalSetup` to your root `turbo.json` or `turbo.jsonc`:
+
+```jsonc title="./turbo.json"
+{
+  "futureFlags": {
+    "experimentalSetup": true
+  }
+}
+```
+
+Without the flag, `turbo setup` and `turbo exec` exit with an error, the root `setup` key is rejected, and `turbo run` ignores `turbo.lock`.
 
 </Step>
 <Step>
@@ -94,22 +116,22 @@ turbo setup
 The first run creates `turbo.lock`, installs the tools, and then installs your dependencies:
 
 ```txt title="Terminal"
-javascript: tools managed (inferred); dependencies locked (inferred)
-node   24.21.0  installed
-pnpm   10.18.0  installed
-turbo.lock created, commit it to share these versions
+✓ Installed  node 24.21.0, pnpm 10.18.0
 
 ✓ pnpm install --frozen-lockfile  8.4s
+
 ✓ Ready in 21.3s
+
+! Created turbo.lock. Commit it to stabilize tooling versions for the repository.
 ```
 
-The first line is the effective [setup policy](/docs/reference/setup-policy#output) for each toolchain. The tools go into your [tool store](#where-tools-are-stored), outside the repository, so another repository that selects the same versions reuses them without downloading.
+The tool lines group what happened by outcome. The tools go into your [tool store](#where-tools-are-stored), outside the repository, so another repository that selects the same versions reuses them without downloading.
 
 </Step>
 <Step>
 ### Commit `turbo.lock`
 
-Committing `turbo.lock` makes the repository managed for everyone. From then on, `turbo run` requires `turbo setup` on every machine and in every CI job. See [How `turbo run` uses managed tools](#how-turbo-run-uses-managed-tools).
+With `futureFlags.experimentalSetup` enabled, committing `turbo.lock` makes the repository managed for everyone. From then on, `turbo run` requires `turbo setup` on every machine and in every CI job. See [How `turbo run` uses managed tools](#how-turbo-run-uses-managed-tools).
 
 </Step>
 <Step>
@@ -181,6 +203,8 @@ This excerpt shows one platform:
 
 Don't edit `turbo.lock` by hand. Change your declarations and run `turbo setup` instead.
 
+Host-provided runtimes reused through `TURBO_SETUP_HOST_TOOLS` aren't download entries in `turbo.lock`; the repository's setup record in your user tool store names the exact host binaries. See [Host-provided tools](/docs/reference/setup#host-provided-tools).
+
 ### Portability
 
 `turbo.lock` records downloads for every platform its tools publish, so a lock created on macOS works unchanged on Linux and Windows. [Frozen](/docs/reference/setup#frozen-mode) setup never adds a platform to it. Installed tools live in your [tool store](#where-tools-are-stored), outside the repository, and are never committed.
@@ -197,10 +221,14 @@ Don't edit `turbo.lock` by hand. Change your declarations and run `turbo setup` 
 | [`--update-lock`](/docs/reference/setup#--update-lock)  | Re-resolves every request to the newest match              | Requires `--no-frozen`     |
 | [`--force`](/docs/reference/setup#--force)              | Re-hashes the locked tools and reinstalls any that changed | Same                       |
 
-When `turbo setup` updates the lock, it prints each change:
+When `turbo setup` updates the lock, its tool lines show version changes and the final reminder asks you to commit it:
 
 ```txt title="Terminal"
-turbo.lock updated (node 24.21.0 → 22.23.3), commit it to share these versions
+✓ Downgraded  node 24.21.0 → 22.23.3
+
+✓ Ready in 4.2s
+
+! Updated turbo.lock. Commit it to stabilize tooling versions for the repository.
 ```
 
 To keep `turbo.lock` current when Renovate or Dependabot change a declaration, see [Updating turbo.lock with dependency bots](/docs/guides/updating-turbo-lock).
@@ -215,11 +243,11 @@ In a managed repository, [`turbo prune`](/docs/reference/prune) copies `turbo.lo
 
 ## How `turbo run` uses managed tools
 
-A repository is managed when its root contains `turbo.lock`, or when [`turbo setup --no-lock`](/docs/reference/setup#--no-lock) installed tools for the clone. Otherwise, `turbo run` behaves exactly as before.
+When `futureFlags.experimentalSetup` is enabled in the root `turbo.json` or `turbo.jsonc`, a repository is managed when its root contains `turbo.lock`, or when [`turbo setup --no-lock`](/docs/reference/setup#--no-lock) installed tools for the clone. Without the flag, `turbo run` ignores `turbo.lock` and behaves exactly as before.
 
 In a managed repository, every `turbo run`:
 
-1. **Validates setup first.** Before it builds the graph, `turbo run` checks that `turbo.lock` matches your declarations, that `turbo setup` recorded an installation for your user in this clone and for this exact `turbo.lock`, and that the recorded tools are in your tool store. If anything is wrong, it fails and tells you to run `turbo setup`. It never downloads tools, and it never falls back to tools on your `PATH`.
+1. **Validates setup first.** Before it builds the graph, `turbo run` checks that `turbo.lock` matches your declarations, that `turbo setup` recorded an installation for your user in this clone and for this exact `turbo.lock`, that the recorded tools are in your tool store, and that any recorded host tools still match. If anything is wrong, it fails and tells you to run `turbo setup`. It never downloads tools, and it never falls back to whatever tools happen to be on your `PATH`.
 2. **Activates the tools.** The managed tools come first on `PATH`, together with the variables they need, such as `CARGO_HOME` for Rust or `GOROOT` for Go. `turbo`'s own probes, such as `cargo metadata` and Go workspace discovery, use them too. For tasks, this applies after [environment mode](/docs/crafting-your-repository/using-environment-variables#environment-modes) filtering, in both strict and loose mode.
 3. **Hashes the toolchain.** Task hashes include the selected toolchain. See [Caching](#caching).
 
@@ -236,7 +264,7 @@ These checks never read the installed files, and they take no lock. `turbo setup
 
 ### Caching
 
-Managed task hashes include an identity of the selected toolchain. It combines the locked downloads for the current platform with host details: operating system, architecture, C library family and version on Linux, kernel release, and CPU features. Installation paths aren't included, so moving a clone doesn't cause cache misses.
+Managed task hashes include an identity of the selected toolchain. For each tool, it uses the locked download for the current platform, or the recorded host tool's exact version when `TURBO_SETUP_HOST_TOOLS` supplies it, together with host details: operating system, architecture, C library family and version on Linux, kernel release, and CPU features. Installation paths aren't included, so moving a clone doesn't cause cache misses.
 
 As a result, changing a locked tool invalidates task caches, and [Remote Cache](/docs/core-concepts/remote-caching) hits require machines with matching host details. In [run summaries](/docs/reference/run#--summarize), the identity appears in the global hash's `rootKey`.
 
@@ -266,7 +294,7 @@ A repository-local `turbo` that you start directly, such as with `pnpm turbo` or
 
 `turbo run` activates the managed tools only for the tasks it starts. For everything else, use one of these:
 
-- **The [shell hook](/docs/reference/hook)** puts the managed tools first on `PATH`, and sets the same variables that `turbo run` gives tasks, while your bash, zsh, fish, or PowerShell session is inside the repository. It restores your own values when you leave. The standalone installers add it by default.
+- **The [shell hook](/docs/reference/hook)** puts the managed tools first on `PATH`, and sets the same variables that `turbo run` gives tasks, while your bash, zsh, fish, or PowerShell session is inside the repository. It restores your own values when you leave. The standalone installers don't add it; see [Installing the hook](/docs/reference/hook#installing-the-hook) to add it to your shell.
 - **[`turbo exec -- <command>`](/docs/reference/exec)** runs one command with the managed tools. Use it in scripts, CI steps, `cmd.exe`, and processes started by other applications. See [when to use `turbo exec`](/docs/reference/hook#when-to-use-turbo-exec).
 - **`.turbo/bin` and [`turbo exec --print-env`](/docs/reference/exec#--print-env)** give editors, direnv, and scripts the managed tools without a shell hook. `.turbo/bin` is a link to this repository's `bin` directory in the tool store, and its path stays the same when `turbo setup` changes the tools. `turbo` never reads it.
 
@@ -274,7 +302,7 @@ When `turbo.lock` changes after `turbo setup`, for example after `git pull`, the
 
 ## Using `turbo setup` in CI
 
-Install the standalone `turbo` binary in your CI job, as described in [Global `turbo` in CI](/docs/crafting-your-repository/constructing-ci#global-turbo-in-ci), then run `turbo setup` before your tasks:
+The repository must have `futureFlags.experimentalSetup` enabled in its root `turbo.json` or `turbo.jsonc` and a committed `turbo.lock`. Install the standalone `turbo` binary in your CI job, as described in [Global `turbo` in CI](/docs/crafting-your-repository/constructing-ci#global-turbo-in-ci), then run `turbo setup` before your tasks:
 
 ```yaml title=".github/workflows/ci.yml"
 steps:
@@ -298,41 +326,36 @@ To check an existing installation without changing anything, use [`turbo setup -
 
 `turbo setup` installs tools once per user, into a tool store outside your repositories. The store is in `turborepo/tools` inside your local data directory:
 
-| Platform | Tool store                                                            |
-| -------- | --------------------------------------------------------------------- |
-| macOS    | `~/Library/Application Support/turborepo/tools`                       |
-| Linux    | `$XDG_DATA_HOME/turborepo/tools`, or `~/.local/share/turborepo/tools` |
-| Windows  | `%LOCALAPPDATA%\turborepo\tools`                                      |
+| Platform | Tool store                                                                     |
+| -------- | ------------------------------------------------------------------------------ |
+| macOS    | `$XDG_DATA_HOME/turborepo/tools`, or `~/.local/share/turborepo/tools`         |
+| Linux    | `$XDG_DATA_HOME/turborepo/tools`, or `~/.local/share/turborepo/tools`         |
+| Windows  | `%LOCALAPPDATA%\turborepo\tools`                                               |
 
 To use another directory, such as one that CI caches, set `TURBO_TOOL_STORE` to its path. It must be an absolute path outside the repository, to a directory that only your user can write. `turbo setup` creates missing directories, readable only by you.
 
-The store has three parts:
+The store has four parts:
 
 - **`trees/`** holds one copy of each tool release that any repository selects, verified against `turbo.lock` when `turbo setup` installs it. On macOS and Linux, its files are read-only.
 - **`envs/`** holds a `bin` directory for each combination of tools that a `turbo.lock` selects. Repositories with the same selection share one.
 - **`repos/`** holds one directory for each repository: the record that `turbo run`, `turbo exec`, and the shell hook check, a stable `bin` link to the repository's current environment, and the repository's private `CARGO_HOME`.
+- **`tmp/`** holds temporary staging directories while `turbo setup` unpacks tools or builds an environment.
 
-A second clone, worktree, or repository that selects tools already in the store downloads nothing. `turbo setup` reports each tool as `reused` and writes only the repository's record and links. The record names the repository's directory and its `turbo.lock`. Moving or recloning a repository needs `turbo setup` again, which reuses the tools in the store.
+A second clone, worktree, or repository that selects tools already in the store downloads nothing. `turbo setup` reports each tool as `Reused` and writes only the repository's record and links. The record names the repository's directory and its `turbo.lock`. Moving or recloning a repository needs `turbo setup` again, which reuses the tools in the store.
+
+If `TURBO_SETUP_HOST_TOOLS` lists `node`, `python`, `go`, or `rust`, `turbo setup` prefers a compatible runtime already on `PATH` for each listed tool and provisions any runtime it can't reuse. Host tools aren't copied into the tool store; the repository's setup record names each reused host binary and its exact version. `turbo run`, `turbo exec`, and `turbo setup --check` fail if a recorded host binary disappears or changes version. See [Host-provided tools](/docs/reference/setup#host-provided-tools).
 
 In the repository, `turbo setup` writes `.turbo/bin`, a link to the stable `bin` link in `repos/`, for [editors and scripts](#using-managed-tools-outside-of-tasks). On Windows, `turbo setup` skips these links when your user can't create symbolic links.
 
 ### Free disk space
 
-`turbo setup` never deletes tools from the store. A tool stays after every repository stops selecting it, so the store grows as you update tools.
+After a run that installs at least one tool, `turbo setup` reclaims space in the store. It keeps the newest unreferenced environment and the trees that environment uses, so a revert can reuse them, and removes older unreferenced environments with their trees and temporary staging older than a day. Nothing younger than an hour is removed, so a burst of upgrades waits for a later run. `repos/` records are never removed.
 
-To free the space, delete the tool store directory while no task or `turbo setup` is using it. Every repository then needs `turbo setup` again.
+To free all space, delete the tool store directory while no task or `turbo setup` is using it. Every repository then needs `turbo setup` again.
 
-## Upgrading from the experimental release
+## Experimental status
 
-Before this release, managed toolchains required `futureFlags.experimentalSetup` in `turbo.json`. That flag has been removed. Setting it to any value, including `false`, is now an error, so commands that read `turbo.json`, such as `turbo run` and `turbo setup`, fail:
-
-```txt title="Terminal"
-  x Failed to parse turbo.json.
-  `->   x The `experimentalSetup` future flag was removed because `turbo
-        | setup` graduated to stable. Remove it from `futureFlags`.
-```
-
-Remove it from your root `turbo.json` or `turbo.jsonc`. A root `turbo.lock` is all a repository needs.
+Managed toolchains, `turbo setup`, `turbo exec`, the shell hook, and the `turbo.lock` schema are experimental. They require `futureFlags.experimentalSetup` in the root `turbo.json` or `turbo.jsonc`. A root `turbo.lock` alone does not enable managed toolchains: without the flag, `turbo setup` and `turbo exec` exit with an error, the root `setup` key is rejected, and `turbo run` ignores `turbo.lock`. The `turbo.lock` schema may change before these features become stable.
 
 ## Limitations
 

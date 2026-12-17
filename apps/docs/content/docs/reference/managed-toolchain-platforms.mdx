@@ -12,7 +12,7 @@ related:
   - /docs/support-policy
 ---
 
-[Managed toolchains](/docs/core-concepts/managed-toolchains) work in three steps:
+Managed toolchains require [`futureFlags.experimentalSetup`](/docs/reference/configuration#experimentalsetup) in your root `turbo.json` or `turbo.jsonc`. [Managed toolchains](/docs/core-concepts/managed-toolchains) work in three steps:
 
 1. **[`turbo setup`](/docs/reference/setup)** installs the tools that `turbo.lock` records into your [tool store](/docs/core-concepts/managed-toolchains#where-tools-are-stored), then installs dependencies.
 2. **Managed `turbo run` and [`turbo exec`](/docs/reference/exec)** run tasks and commands with those tools.
@@ -32,7 +32,7 @@ A platform is qualified when the complete journey passes there with a release bu
 | Linux with musl, like Alpine | [Not supported](#musl-linux)                   | No                                  | No                                  | No               |
 | Windows arm64                | [Not supported](#windows-arm64)                | No                                  | No                                  | No               |
 
-Rust, Python, and Go follow the same table, and need their [workspace Future Flags](/docs/reference/setup#rust). [Additional tools](/docs/reference/additional-tools#platforms) install wherever the repository declares an artifact for the platform.
+Rust, Python, and Go follow the same table, and in addition to `futureFlags.experimentalSetup` need their [workspace Future Flags](/docs/reference/setup#rust). [Additional tools](/docs/reference/additional-tools#platforms) install wherever the repository declares an artifact for the platform; catalog resolution locks the five platforms where managed tools install.
 
 ### Standalone installation
 

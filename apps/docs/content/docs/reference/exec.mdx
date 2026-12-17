@@ -3,7 +3,7 @@ title: exec
 description: API reference for the `turbo exec` command
 product: turborepo
 type: reference
-summary: Run one command outside the task graph with the tools that `turbo setup` installed for the repository.
+summary: Run one command outside the task graph with the tools that `turbo setup` installed or recorded for the repository.
 prerequisites:
   - /docs/core-concepts/managed-toolchains
 related:
@@ -13,6 +13,14 @@ related:
 ---
 
 Run one command with the repository's [managed toolchains](/docs/core-concepts/managed-toolchains).
+
+`turbo exec` is experimental and requires [`futureFlags.experimentalSetup`](/docs/reference/configuration#experimentalsetup) in your root `turbo.json` or `turbo.jsonc`. Without it, `turbo exec` exits with an error:
+
+```txt title="Terminal"
+  x `turbo exec` requires root futureFlags.experimentalSetup to be true
+  help: Set "futureFlags": {"experimentalSetup": true} in the root turbo.json or
+        turbo.jsonc. No command was run. To run a task named exec, use `turbo run exec`.
+```
 
 ```bash title="Terminal"
 turbo exec [flags] -- <command> [args...]
@@ -59,7 +67,7 @@ On macOS and Linux, the programs in that directory set the variables they need, 
 ## Behavior
 
 - **Working directory.** The command runs in your current directory, which can be anywhere inside the repository. With `--cwd`, it runs in that directory instead.
-- **Never installs.** `turbo exec` never installs or downloads tools and never changes `turbo.lock`. If the repository has no `turbo.lock`, or its managed tools are missing or out of date, it fails before running anything and tells you to run `turbo setup`. It never falls back to tools on your `PATH`.
+- **Never installs.** `turbo exec` never installs or downloads tools and never changes `turbo.lock`. If the repository has no `turbo.lock`, or its managed tools are missing or out of date, it fails before running anything and tells you to run `turbo setup`. It never falls back to whatever tools happen to be on your `PATH`; it uses only the tools recorded for this clone, including exact host binaries recorded when `TURBO_SETUP_HOST_TOOLS` reused a runtime. If a recorded host binary disappears or changes version, `turbo exec` fails until you run `turbo setup` again.
 - **Clone-local tools.** After [`turbo setup --no-lock`](/docs/reference/setup#--no-lock), `turbo exec` uses the tools it installed for this clone.
 - **No lock, no tool files.** `turbo exec` reads only the records and `bin` entries that `turbo setup` wrote in the [tool store](/docs/core-concepts/managed-toolchains#where-tools-are-stored). It never reads the installed tools' files and never waits for a running `turbo setup`.
 

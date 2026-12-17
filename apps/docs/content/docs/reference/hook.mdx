@@ -3,7 +3,7 @@ title: hook
 description: API reference for the `turbo hook` shell hook
 product: turborepo
 type: reference
-summary: How the `turbo hook` command activates the toolchains `turbo setup` installed in your interactive shell, and when to use `turbo exec` instead.
+summary: How the `turbo hook` command activates the toolchains `turbo setup` installed or recorded in your interactive shell, and when to use `turbo exec` instead.
 prerequisites:
   - /docs/core-concepts/managed-toolchains
 related:
@@ -12,6 +12,8 @@ related:
 ---
 
 Print a shell hook that puts your repository's [managed toolchains](/docs/core-concepts/managed-toolchains) first on `PATH`, along with the variables they need, while your shell is inside the repository. Commands you type, such as `node`, `pnpm install`, or `cargo build`, then use the versions in `turbo.lock`.
+
+The hook activates managed tools only when the repository's root `turbo.json` or `turbo.jsonc` sets [`futureFlags.experimentalSetup`](/docs/reference/configuration#experimentalsetup) to `true`. Without the flag, the hook leaves your shell unchanged.
 
 ```bash title="Terminal"
 turbo hook <shell>
@@ -66,7 +68,7 @@ The hook never downloads or installs tools, never writes `turbo.lock`, and never
 
 ### Trust
 
-The hook activates only tools that `turbo setup` installed and recorded for your user. `turbo setup` records each clone it sets up in your [tool store](/docs/core-concepts/managed-toolchains#where-tools-are-stored), outside the repository. The hook never reads files in the repository to find tools, including `.turbo/bin`. The record names that exact clone, so moving, copying, or recloning a repository requires `turbo setup` again.
+The hook activates only tools that `turbo setup` installed or recorded for your user, including host-provided runtimes reused through `TURBO_SETUP_HOST_TOOLS`. `turbo setup` records each clone it sets up in your [tool store](/docs/core-concepts/managed-toolchains#where-tools-are-stored), outside the repository. The hook never reads files in the repository to find tools, including `.turbo/bin`. The record names that exact clone, so moving, copying, or recloning a repository requires `turbo setup` again.
 
 ### Out-of-date and missing tools
 

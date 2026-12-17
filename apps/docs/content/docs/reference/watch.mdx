@@ -54,7 +54,7 @@ turbo watch your-tasks --experimental-write-cache
 
 ### Managed toolchains
 
-In a repository with [managed toolchains](/docs/core-concepts/managed-toolchains), `turbo watch` runs every task with the tools that [`turbo setup`](/docs/reference/setup) installed, like [`turbo run`](/docs/core-concepts/managed-toolchains#how-turbo-run-uses-managed-tools). It checks the installation when it starts and again before every rerun:
+With [`futureFlags.experimentalSetup`](/docs/reference/configuration#experimentalsetup) enabled, a repository with [managed toolchains](/docs/core-concepts/managed-toolchains) makes `turbo watch` run every task with the tools that [`turbo setup`](/docs/reference/setup) installed or recorded, like [`turbo run`](/docs/core-concepts/managed-toolchains#how-turbo-run-uses-managed-tools). It checks the installation when it starts and again before every rerun:
 
 - **At startup**, `turbo watch` fails before running any tasks if the tools are missing, damaged, or out of date, and tells you to run `turbo setup`.
 - **Before a rerun**, `turbo watch` stops with the same guidance if a declaration, such as `.nvmrc`, changed without `turbo setup`.

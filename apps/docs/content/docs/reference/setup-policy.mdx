@@ -3,18 +3,25 @@ title: Setup policy
 description: Choose how `turbo setup` prepares each toolchain with the root `setup` key.
 product: turborepo
 type: reference
-summary: Reference for the root `setup` key in `turbo.json`, including tool and dependency modes, download mirrors, and precedence with `turbo setup` flags.
+summary: Reference for the root `setup` key in `turbo.json`, including tool and dependency modes, registries, dependency install order, download mirrors, and precedence with `turbo setup` flags.
 related:
   - /docs/reference/configuration
   - /docs/reference/setup
   - /docs/reference/additional-tools
 ---
 
+import { ExperimentalBadge } from "@/components/geistdocs/experimental-badge";
+
+<ExperimentalBadge>Experimental</ExperimentalBadge>
+
 The root `setup` key in `turbo.json` or `turbo.jsonc` sets repository-wide defaults for [`turbo setup`](/docs/reference/setup). Without it, `turbo setup` infers what to prepare from your declaration files, such as `.nvmrc` and the `packageManager` field of `package.json`. Most repositories don't need a `setup` key.
 
 ```jsonc title="./turbo.json"
 {
   "$schema": "https://turborepo.dev/schema.json",
+  "futureFlags": {
+    "experimentalSetup": true,
+  },
   "setup": {
     "dependencies": "skip",
   },
@@ -23,6 +30,7 @@ The root `setup` key in `turbo.json` or `turbo.jsonc` sets repository-wide defau
 
 ## Requirements
 
+- The root configuration must set `futureFlags.experimentalSetup` to `true`. Without it, parsing the `setup` key fails with `The "setup" key requires "futureFlags.experimentalSetup" to be enabled.`
 - `setup` is only allowed in the root `turbo.json` or `turbo.jsonc`. It's an error in a [Package Configuration](/docs/reference/package-configurations).
 - The `rust`, `python`, and `go` keys also require `futureFlags.experimentalCargoWorkspaces`, `experimentalPythonWorkspaces`, and `experimentalGoWorkspaces`.
 - Unknown keys and values are errors. `turbo setup` also rejects an empty `"setup": {}`.
@@ -39,6 +47,7 @@ Set these keys at the top of `setup` to apply them to every toolchain, or inside
 ```jsonc title="./turbo.json"
 {
   "futureFlags": {
+    "experimentalSetup": true,
     "experimentalCargoWorkspaces": true,
   },
   "setup": {
@@ -48,7 +57,7 @@ Set these keys at the top of `setup` to apply them to every toolchain, or inside
 }
 ```
 
-`setup` also accepts [`mirrors`](#mirrors) and [`additionalTools`](/docs/reference/additional-tools).
+`setup` also accepts [`registries`](#registries), [`dependencyInstallOrder`](#dependencyinstallorder), [`mirrors`](#mirrors), and [`additionalTools`](/docs/reference/additional-tools).
 
 ### `tools`
 
@@ -67,6 +76,50 @@ How `turbo setup` prepares a toolchain's dependencies:
 With `locked`, a missing lockfile is an error, and `turbo setup` never creates or rewrites one. See [Dependencies](/docs/reference/setup#dependencies) for the commands it runs.
 
 `"dependencies": "locked"` can't be combined with `"tools": "skip"` for the same toolchain, because dependency installation needs a managed tool.
+
+### `registries`
+
+Where `turbo setup` looks up the downloads of [additional tools](/docs/reference/additional-tools) declared by name and version. The default is `["aqua"]`, the registry built into `turbo`. Setup asks the listed registries in order until one knows the tool.
+
+Each entry is either `"aqua"` or an object naming a YAML registry file in your repository:
+
+```jsonc title="./turbo.json"
+{
+  "futureFlags": {
+    "experimentalSetup": true,
+  },
+  "setup": {
+    "registries": [
+      { "name": "internal", "path": "tools/registry.yaml" },
+      "aqua",
+    ],
+  },
+}
+```
+
+- **`name`**: Starts with a lowercase letter and uses at most 64 lowercase letters, digits, `-`, or `_`. Names must be unique, and can't be `"aqua"`.
+- **`path`**: A portable path relative to the repository root, ending in `.yaml` or `.yml`. Each file is limited to 16 MiB.
+- Leave `"aqua"` out to stop setup from asking the built-in registry. An empty list disables catalog lookups for the repository.
+- Registries are consulted only to resolve a declaration that `turbo.lock` doesn't already record. An existing locked entry is reused while its declaration is unchanged and its registry is still listed.
+
+See [Registries](/docs/reference/additional-tools#registries) for the registry file format.
+
+### `dependencyInstallOrder`
+
+The order in which `turbo setup` runs toolchain dependency installers. Without it, setup starts every toolchain's installer at the same time. Set it when one ecosystem's install depends on another's, such as a Python build hook that runs npm.
+
+```jsonc title="./turbo.json"
+{
+  "futureFlags": {
+    "experimentalSetup": true,
+  },
+  "setup": {
+    "dependencyInstallOrder": ["javascript", "python"],
+  },
+}
+```
+
+The list must name each toolchain that setup finds in the repository exactly once. A missing, unknown, or repeated toolchain fails before any download and reports each problem. With an order, installers run one at a time and stop at the first online failure. Offline, every installer still runs to report each failure.
 
 ## Precedence
 
@@ -94,6 +147,7 @@ No flag overrides `tools`. No policy key sets frozen or offline mode. Those come
 ```jsonc title="./turbo.json"
 {
   "futureFlags": {
+    "experimentalSetup": true,
     "experimentalCargoWorkspaces": true,
   },
   "setup": {
@@ -127,6 +181,9 @@ Set `"dependencies": "skip"` to make tools-only setup the repository default, fo
 
 ```jsonc title="./turbo.json"
 {
+  "futureFlags": {
+    "experimentalSetup": true,
+  },
   "setup": {
     "dependencies": "skip",
   },
@@ -135,10 +192,10 @@ Set `"dependencies": "skip"` to make tools-only setup the repository default, fo
 
 ```txt title="Terminal"
 javascript: tools managed (inferred); dependencies skipped (turbo.json setup policy)
-node   24.21.0  reused
-pnpm   10.18.0  reused
+✓ Reused  node 24.21.0, pnpm 10.18.0
 
-Dependencies skipped (turbo.json setup policy).
+– Skipped dependencies  turbo.json setup policy
+
 ✓ Ready in 0.9s
 ```
 
@@ -175,6 +232,9 @@ If you skip `javascript` while `turbo.lock` still records its tools, `turbo setu
 
 ```jsonc title="./turbo.json"
 {
+  "futureFlags": {
+    "experimentalSetup": true,
+  },
   "setup": {
     "mirrors": {
       "node": "https://mirror.example.com/nodejs/dist",
@@ -197,7 +257,7 @@ Some public Go mirrors serve the release index but redirect archive downloads ba
 
 `rust` works like rustup's `RUSTUP_DIST_SERVER`. `turbo setup` downloads rustup itself from the mirror and runs its private rustup with `RUSTUP_DIST_SERVER` set to the mirror and `RUSTUP_UPDATE_ROOT` set to its `/rustup` path, so Rust components download from the mirror too. Serve the official channel manifests unchanged. rustup checks each component against the channel manifest, and `turbo setup` checks that manifest's `.tar.gz` and `.tar.xz` URLs and digests against `turbo.lock`, so a mirror can't substitute any bytes.
 
-[Additional tools](/docs/reference/additional-tools#mirrors-and-offline-setup) use the `TURBO_SETUP_ARTIFACT_MIRROR` environment variable instead.
+[Additional tools](/docs/reference/additional-tools#mirrors-and-offline-setup) downloaded from `turbo.lock` use the `TURBO_SETUP_ARTIFACT_MIRROR` environment variable instead. Resolving catalog declarations by name doesn't use that mirror.
 
 ### Rules
 
@@ -232,8 +292,10 @@ TURBO_SETUP_NODE_MIRROR=https://nodejs.org/dist turbo setup
 
 | Message                                                                   | Fix                                                                                                                              |
 | ------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `The "setup" key requires "futureFlags.experimentalSetup" to be enabled.` | Add `futureFlags.experimentalSetup: true` to the root `turbo.json` or `turbo.jsonc`.                                             |
 | `The "setup" key can only be used in the root turbo.json.`                | Move `setup` to the root `turbo.json`.                                                                                           |
 | `The "<toolchain>" setup policy requires`                                 | Enable the named workspace flag, or remove the toolchain key.                                                                    |
+| `setup.dependencyInstallOrder in turbo.json must list each of this repository's toolchains exactly once` | List every toolchain setup finds in the repository exactly once, with the toolchain IDs `javascript`, `rust`, `python`, and `go`. |
 | `Setup dependencies cannot be "locked" when tools are "skip".`            | Set `tools` to `managed`, or set `dependencies` to `skip`.                                                                       |
 | `dependency setup requires a committed <lockfile>`                        | Commit the lockfile, set `"dependencies": "skip"`, or pass `--tools-only`.                                                       |
 | `JavaScript skip with declared JavaScript tools and managed native tools` | Use `managed` `javascript` tools, or skip Rust, Python, and Go.                                                                  |

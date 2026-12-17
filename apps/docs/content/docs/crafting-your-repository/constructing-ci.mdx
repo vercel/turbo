@@ -207,7 +207,7 @@ irm https://turborepo.dev/install.ps1 | iex
 
 ### Managed toolchains in CI
 
-In a repository with [managed toolchains](/docs/core-concepts/managed-toolchains), install the standalone `turbo` binary, then run [`turbo setup`](/docs/reference/setup) before your tasks. Your CI image doesn't need Node.js or a package manager:
+Managed toolchains require [`futureFlags.experimentalSetup`](/docs/reference/configuration#experimentalsetup) in your root `turbo.json` or `turbo.jsonc`, with `turbo.lock` committed. In a repository with [managed toolchains](/docs/core-concepts/managed-toolchains), install the standalone `turbo` binary, then run [`turbo setup`](/docs/reference/setup) before your tasks. Your CI image doesn't need Node.js or a package manager:
 
 ```yaml title=".github/workflows/ci.yml"
 steps:
@@ -236,7 +236,7 @@ steps:
   - run: turbo run build test
 ```
 
-`TURBO_TOOL_STORE` must be an absolute path outside the repository. With a restored store, `turbo setup` reuses the tools in it and downloads nothing, but it still runs, because each checkout needs its own setup record. `turbo setup` trusts the tools in a restored store without re-hashing them. To re-hash them, run [`turbo setup --check`](/docs/reference/setup#--check) after `turbo setup`.
+`TURBO_TOOL_STORE` must be an absolute path outside the repository. With a restored store, `turbo setup` reuses the tools in it and downloads nothing, but it still runs, because each checkout needs its own setup record. `turbo setup` trusts the tools in a restored store without re-hashing them, so cache only a store you trust. To re-hash them, run [`turbo setup --check`](/docs/reference/setup#--check) after `turbo setup`.
 
 ### Use `turbo run` in CI
 
