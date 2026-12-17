@@ -40,8 +40,8 @@ use crate::{
     },
     lexer::Dialect,
     xfile::facts::{
-        Call, Callable, ELEMENT, Export, FileFacts, FnFact, Handoff, Import, RECEIVER, ReExport,
-        Read, Sink, Source, Table, Writes, X,
+        Call, Callable, Export, FileFacts, FnFact, Handoff, Import, Prop, RECEIVER, ReExport, Read,
+        Sink, Source, Table, Writes, X,
     },
 };
 
@@ -509,11 +509,10 @@ impl<'a> Cx<'a, '_> {
     // ---- values ----
 
     /// What can have changed the object the node `base` stands for before a
-    /// read of `prop` (`None`: an element, any property) through it: a
-    /// write of the file itself (unknown), or a callee the object, or one
-    /// it was reached through, is handed to ([`X::Changed`]: the callee's
-    /// facts decide).
-    fn changed(&mut self, base: u32, prop: Option<&str>, depth: u32) -> Option<X> {
+    /// read of `prop` (`None`: any property or element) through it: a write of
+    /// the file itself (unknown), or a callee the object, or one it was reached
+    /// through, is handed to ([`X::Changed`]: the callee's facts decide).
+    fn changed(&mut self, base: u32, prop: Option<&Prop>, depth: u32) -> Option<X> {
         if self.out.writes.hits(prop) {
             return Some(unknown("written elsewhere in the file"));
         }
@@ -539,7 +538,9 @@ impl<'a> Cx<'a, '_> {
                 }
             }
             match self.eng.sym_node(id) {
-                Some(Sym::Field(b, _) | Sym::Elem(b) | Sym::AnyField(b)) => id = *b,
+                Some(Sym::Field(b, _) | Sym::AsArray(b) | Sym::Elem(b) | Sym::AnyField(b)) => {
+                    id = *b
+                }
                 Some(Sym::Reach { base, .. }) => id = *base,
                 _ => break,
             }
@@ -561,7 +562,7 @@ impl<'a> Cx<'a, '_> {
         }
         Some(X::Changed {
             by,
-            prop: prop.map(str::to_owned),
+            prop: prop.cloned(),
         })
     }
 
@@ -644,7 +645,7 @@ impl<'a> Cx<'a, '_> {
 
     /// `read` (a property or element of the node `base`) with what can have
     /// changed it.
-    fn read_x(&mut self, base: u32, prop: Option<&str>, read: X, depth: u32) -> X {
+    fn read_x(&mut self, base: u32, prop: Option<&Prop>, read: X, depth: u32) -> X {
         match self.changed(base, prop, depth) {
             Some(c) => X::Alts(vec![read, c]),
             None => read,
@@ -676,12 +677,17 @@ impl<'a> Cx<'a, '_> {
         let x = match node {
             Sym::Param { func, index } => X::Param { func, index },
             Sym::Field(b, n) => {
-                let x = X::Field(Box::new(self.node_x(b, d)), n.to_string());
-                self.read_x(b, Some(&n), x, d)
+                let prop = Prop::Name(n.to_string());
+                let x = X::Field(Box::new(self.node_x(b, d)), prop.clone());
+                self.read_x(b, Some(&prop), x, d)
+            }
+            Sym::AsArray(b) => {
+                let x = X::Field(Box::new(self.node_x(b, d)), Prop::AsArray);
+                self.read_x(b, Some(&Prop::AsArray), x, d)
             }
             Sym::Elem(b) => {
                 let x = X::Elem(Box::new(self.node_x(b, d)));
-                self.read_x(b, Some(ELEMENT), x, d)
+                self.read_x(b, Some(&Prop::Elem), x, d)
             }
             Sym::AnyField(b) => {
                 let x = X::AnyField(Box::new(self.node_x(b, d)));
@@ -693,7 +699,9 @@ impl<'a> Cx<'a, '_> {
                     steps: steps
                         .into_iter()
                         .map(|s| match s {
-                            ReachStep::Field(n) => Read::Field(n.to_string()),
+                            ReachStep::Field(n) => Read::Field(Prop::Name(n.to_string())),
+                            ReachStep::AsArray => Read::Field(Prop::AsArray),
+                            ReachStep::ArrayElem => Read::Field(Prop::ArrayElem),
                             ReachStep::Elem => Read::Elem,
                             ReachStep::Any => Read::Any,
                         })
@@ -701,12 +709,12 @@ impl<'a> Cx<'a, '_> {
                 };
                 // Each of the reads on the way can see something that was changed.
                 let mut alts = vec![x];
-                let kinds: Vec<Option<String>> = match &alts[0] {
+                let kinds: Vec<Option<Prop>> = match &alts[0] {
                     X::Reach { steps, .. } => steps
                         .iter()
                         .map(|s| match s {
-                            Read::Field(n) => Some(n.clone()),
-                            Read::Elem => Some(ELEMENT.to_owned()),
+                            Read::Field(p) => Some(p.clone()),
+                            Read::Elem => Some(Prop::Elem),
                             Read::Any => None,
                         })
                         .collect(),
@@ -726,7 +734,7 @@ impl<'a> Cx<'a, '_> {
                 }
                 for k in kinds {
                     for n in &family {
-                        if let Some(c) = self.changed(*n, k.as_deref(), d)
+                        if let Some(c) = self.changed(*n, k.as_ref(), d)
                             && !alts.contains(&c)
                         {
                             alts.push(c);
@@ -2580,7 +2588,7 @@ impl<'a> Cx<'a, '_> {
         for _ in 0..64 {
             match self.eng.sym_node(id)? {
                 Sym::Param { func, index } => return Some((*func, *index)),
-                Sym::Field(b, _) | Sym::Elem(b) | Sym::AnyField(b) => id = *b,
+                Sym::Field(b, _) | Sym::AsArray(b) | Sym::Elem(b) | Sym::AnyField(b) => id = *b,
                 Sym::Reach { base, .. } => id = *base,
                 _ => return None,
             }
