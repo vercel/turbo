@@ -1092,9 +1092,12 @@ impl DiscoveryMatcher<'_> {
 /// Ranks a directory prefix using the regex's literal leading path segments;
 /// case-insensitive patterns compare lowercase segments.
 fn regex_prefix_rank(source: &str, flags: &str, subject: &str) -> Option<usize> {
-    let (anchored, mut literals) = regex_literal_segments(source);
+    let (anchored, mut literals, partial_tail) = regex_literal_segments(source);
     if literals.is_empty() {
         return Some(0);
+    }
+    if partial_tail && let Some(last) = literals.last_mut() {
+        last.push('*');
     }
     let lower_subject;
     let subject = if flags.contains('i') {
@@ -1115,7 +1118,7 @@ fn regex_prefix_rank(source: &str, flags: &str, subject: &str) -> Option<usize> 
     crate::pattern::prefix_rank(&pattern, subject).or_else(|| (!anchored).then_some(0))
 }
 
-fn regex_literal_segments(source: &str) -> (bool, Vec<String>) {
+fn regex_literal_segments(source: &str) -> (bool, Vec<String>, bool) {
     let mut source = source;
     let anchored = if let Some(rest) = source.strip_prefix('^') {
         source = rest;
@@ -1123,20 +1126,26 @@ fn regex_literal_segments(source: &str) -> (bool, Vec<String>) {
     } else {
         false
     };
-    if let Some(rest) = source.strip_suffix('$') {
+    let end_anchored = if let Some(rest) = source.strip_suffix('$') {
         source = rest;
-    }
+        true
+    } else {
+        false
+    };
     let mut segments = Vec::new();
+    let mut stopped = false;
     for segment in source.split('/') {
         if segment.is_empty() {
             continue;
         }
         let Some(literal) = regex_literal_segment(segment) else {
+            stopped = true;
             break;
         };
         segments.push(literal);
     }
-    (anchored, segments)
+    let partial_tail = !stopped && !end_anchored && !source.ends_with('/');
+    (anchored, segments, partial_tail)
 }
 
 fn regex_literal_segment(segment: &str) -> Option<String> {
@@ -1669,6 +1678,63 @@ mod tests {
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
         assert!(crate::fsx::with_fs(&fs, || d.any_test()));
+    }
+
+    fn regex_escape(s: &str) -> String {
+        let mut out = String::new();
+        for c in s.chars() {
+            if c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-') {
+                out.push(c);
+            } else {
+                out.push('\\');
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn enumerate_keeps_anchored_regex_partial_segment_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let pattern = format!(
+            "^{}/src/b/thir",
+            regex_escape(root.to_string_lossy().as_ref())
+        );
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Regex(JsRegex::new(&pattern, ""))],
+            absolute: true,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
     }
 
     #[test]
