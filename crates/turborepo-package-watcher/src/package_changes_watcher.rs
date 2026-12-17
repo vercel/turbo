@@ -783,6 +783,7 @@ impl Subscriber {
             .collect();
         let mut trie = Trie::new();
         let mut fresh = Vec::new();
+        let mut baseline_missing = false;
         for package in hash_scopes(pkg_dep_graph) {
             let hashes = self
                 .hash_watcher
@@ -806,8 +807,17 @@ impl Subscriber {
                 .get(&package.name)
                 .filter(|baseline| baseline.path == package.path)
             else {
+                // Record it now, or every later rescan reruns all tasks.
                 tracing::debug!("rescan baseline for {} missing", package.name);
-                return RescanDiff::Unknown;
+                baseline_missing = true;
+                fresh.push((
+                    package.name,
+                    PackageHashBaseline {
+                        path: package.path,
+                        hashes,
+                    },
+                ));
+                continue;
             };
             let package_root = self.repo_root.resolve(&package.path);
             let added_or_modified = hashes
@@ -840,6 +850,9 @@ impl Subscriber {
             ));
         }
         package_file_hashes.extend(fresh);
+        if baseline_missing {
+            return RescanDiff::Unknown;
+        }
         RescanDiff::Files(Box::new(trie))
     }
 
@@ -2479,6 +2492,40 @@ mod test {
         }
         let event = recv_event(rx, Duration::from_millis(500)).await;
         assert!(event.is_none(), "expected only package a, got {event:?}");
+    }
+
+    #[tokio::test]
+    async fn rescan_during_startup_rediscovers_once() {
+        let (_tmp, repo_root) = setup_git_repo();
+        let mut handle = create_test_watcher(&repo_root);
+        let rx = &mut handle.watcher.package_change_events_rx;
+
+        // Constant rescans stop hashes from finishing, so no baseline is recorded.
+        let started = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    event = rx.recv() => break event.ok(),
+                    _ = tokio::time::sleep(Duration::from_millis(1)) => {
+                        let rescan = notify::Event::new(EventKind::Other)
+                            .set_flag(notify::event::Flag::Rescan);
+                        handle.hash_events_tx.send(Ok(rescan)).unwrap();
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(matches!(started, Ok(Some(PackageChangeEvent::Rediscover))));
+
+        send_rescan(&handle.hash_events_tx, &handle.file_events_tx);
+        let event = recv_event(rx, Duration::from_secs(5)).await;
+        assert!(
+            matches!(event, Some(PackageChangeEvent::Rediscover)),
+            "expected Rediscover without a baseline, got {event:?}"
+        );
+
+        send_rescan(&handle.hash_events_tx, &handle.file_events_tx);
+        let event = recv_event(rx, Duration::from_millis(500)).await;
+        assert!(event.is_none(), "expected no second rerun, got {event:?}");
     }
 
     #[tokio::test]
