@@ -588,7 +588,9 @@ fn overflowed_env_value(raw: &str, vars: &BuildVars, escape: char) -> dockerfile
         return if raw.len() <= dockerfile::MAX_SMALL_VAR_BYTES {
             dockerfile::VarValue::Known(raw.to_string())
         } else {
-            dockerfile::VarValue::Unknown
+            // A literal that is too large for the short pool is still known
+            // non-empty, preserving `:+` and `+` modifier decisions.
+            dockerfile::VarValue::UnknownNonEmpty
         };
     }
     let e = dockerfile::substitute_limited(raw, vars, escape, dockerfile::MAX_SMALL_VAR_BYTES);
@@ -4110,6 +4112,56 @@ mod tests {
                 "{task}: {deps:?}"
             );
         }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A long literal binding that crosses the pending cap stays known
+    /// non-empty, so a later `:+` modifier still selects its real task.
+    #[test]
+    fn batched_env_overflow_crossing_long_literal_stays_nonempty() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-env-batch-literal-nonempty-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let seed = "x".repeat(MAX_EXPANSION);
+        let mut env = String::from("ENV ");
+        for _ in 0..17 {
+            env.push_str("A=$SEED ");
+        }
+        env.push_str(&format!("B={}\nENV TASK=${{B:+build}}\n", "y".repeat(1025)));
+        let src = format!(
+            "FROM alpine\nARG SEED={seed}\n{env}COPY . /repo\nWORKDIR /repo\nRUN pnpm run $TASK\n"
+        );
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[0].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        assert!(
+            deps.iter()
+                .all(|d| !format!("{:?}", d.target).contains("$TASK")),
+            "{deps:?}"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
