@@ -29,6 +29,7 @@ rkyv = "0.8"
 rustc-hash = "2"
 serde = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
 turbopath = { workspace = true }
@@ -42,9 +43,11 @@ turborepo-trace-tasks = { workspace = true }
 xxhash-rust = { workspace = true }
 zstd = { version = "0.13", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
 [dev-dependencies]
 proptest = { workspace = true }
-tempfile = { workspace = true }
 # The tests cover Go and Rust packages: their adapters are on for the tests.
 turborepo-trace-frameworks = { workspace = true, features = ["go", "rust"] }
 turborepo-trace-lang-go = { workspace = true }

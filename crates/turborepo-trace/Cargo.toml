@@ -52,6 +52,8 @@ oxc_transformer = { workspace = true }
 rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Workspace install layout (`loads`): pnpm and Yarn configuration are YAML.
+serde_yaml_ng = { workspace = true }
 # `affected --tests playwright`: the recorder stores the git blob id of each spec file.
 sha1 = { workspace = true }
 thiserror = { workspace = true }

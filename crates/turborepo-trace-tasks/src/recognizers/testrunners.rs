@@ -67,7 +67,23 @@ pub fn add_framework_inputs(fi: &FrameworkInputs, out: &mut TaskSpec) -> bool {
         // An unreadable config: its directory at least.
         out.test_run(fi.framework, dir);
     }
-    for p in &fi.projects {
+    // A config that names more projects than this is not expanded in full: the
+    // rest is an uncertainty, and the runner's own fallback covers the package.
+    const MAX_PROJECTS: usize = 256;
+    let projects = if fi.projects.len() > MAX_PROJECTS {
+        out.uncertain(
+            UncertaintyKind::PatternTooBroad,
+            format!(
+                "{}: {} projects exceed the trace budget",
+                fi.framework,
+                fi.projects.len()
+            ),
+        );
+        &fi.projects[..MAX_PROJECTS]
+    } else {
+        fi.projects.as_slice()
+    };
+    for p in projects {
         // The tests this run executes ([`crate::runs`]): everything below the discovery
         // roots (filters such as `--shard` or positional patterns only narrow it).
         if p.discovery.roots.is_empty() {
