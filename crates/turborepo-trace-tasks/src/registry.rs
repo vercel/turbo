@@ -833,12 +833,9 @@ impl Registry {
             }
         }
         if possible_unknown {
-            let root = if real.cwd.starts_with(cx.package_root) {
-                cx.package_root
-            } else {
-                cx.repo_root
-            };
-            out.output_of_kind(root.to_path_buf(), OutputKind::Generated);
+            // Unknown destinations may point into sibling packages: cover the
+            // repository rather than only the producer's package directory.
+            out.output_of_kind(cx.repo_root.to_path_buf(), OutputKind::Generated);
         }
         let program = real.program_name().map(str::to_string);
         let Some(prog) = program.clone() else {

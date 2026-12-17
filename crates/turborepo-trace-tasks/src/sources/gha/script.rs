@@ -507,7 +507,10 @@ fn outer_expand_source_at(
     let mut i = 0;
     let mut escaped_idx = 0usize;
     let mut in_single_quote = false;
+    let mut in_double_quote = false;
+    let mut escaped_prev = false;
     while i < bytes.len() {
+        let prev_escaped = std::mem::take(&mut escaped_prev);
         while escaped_idx < escaped.len() && escaped[escaped_idx] < i {
             escaped_idx += 1;
         }
@@ -631,19 +634,35 @@ fn outer_expand_source_at(
                         Some(recovered)
                     }
                 });
+                let expanded_default = if recovered_template.is_none()
+                    && !vars.unknown.contains(name)
+                    && env.get(name).is_none()
+                    && vars.unset.contains(name)
+                    && let Some((default, _)) = default_value
+                    && work.depth < MAX_TEMPLATE_DEPTH
+                {
+                    work.depth += 1;
+                    let expanded =
+                        outer_expand_source_at(default, env, vars, &[], child_env, templates, work);
+                    work.depth -= 1;
+                    Some(expanded)
+                } else {
+                    None
+                };
                 let value = if recovered_template.is_some() {
                     recovered_template.as_deref()
                 } else if vars.unknown.contains(name) {
                     // A dynamic assignment may hold anything, including the
                     // empty string or a value the default would change.
                     None
+                } else if let Some(expanded) = expanded_default.as_deref() {
+                    Some(expanded)
                 } else {
                     match (env.get(name), default_value) {
                         (Some(v), Some((d, true))) if v.is_empty() => Some(d),
                         (Some(v), _) => Some(v.as_str()),
-                        // An explicitly unset variable uses the default for both
-                        // `:-` and `-`; an absent ambient name is unknown.
-                        (None, Some((d, _))) if vars.unset.contains(name) => Some(d),
+                        // An absent ambient name is unknown; an explicitly unset
+                        // name without a resolvable default expands to nothing.
                         (None, _) if vars.unset.contains(name) => Some(""),
                         (None, _) => None,
                     }
@@ -691,8 +710,25 @@ fn outer_expand_source_at(
         let Some(c) = s[i..].chars().next() else {
             break;
         };
-        if c == '\'' {
-            in_single_quote = !in_single_quote;
+        if !prev_escaped {
+            if in_single_quote {
+                if c == '\'' {
+                    in_single_quote = false;
+                }
+            } else if in_double_quote {
+                if c == '\\' {
+                    escaped_prev = true;
+                } else if c == '"' {
+                    in_double_quote = false;
+                }
+            } else {
+                match c {
+                    '\\' => escaped_prev = true,
+                    '\'' => in_single_quote = true,
+                    '"' => in_double_quote = true,
+                    _ => {}
+                }
+            }
         }
         out.push(c);
         i += c.len_utf8();
@@ -1475,6 +1511,54 @@ mod tests {
             out.outputs
                 .iter()
                 .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        // A nested known variable in a proven-unset default is expanded, not
+        // copied as a literal filename.
+        let out = run("F=../fixtures/data.json; unset OUT; cat < ${OUT:-$F} > dist/out.js");
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        assert!(
+            out.inputs.iter().any(|p| p.ends_with("fixtures/data.json")),
+            "{:?}",
+            out.inputs
+        );
+        let out = run("unset OUT; cat < ${OUT:-$UNKNOWN} > dist/out.js");
+        assert!(
+            !out.inputs
+                .iter()
+                .any(|p| p.to_string_lossy().contains("$UNKNOWN")),
+            "{:?}",
+            out.inputs
+        );
+        let out = run("unset F; D=src/input.txt; cat ${F:-$D} > dist/out.js");
+        assert!(
+            out.inputs.iter().any(|p| p.ends_with("src/input.txt")),
+            "{:?}",
+            out.inputs
+        );
+
+        // Double quotes and backslash escapes in child text must not make an
+        // apostrophe look like a single-quoted placeholder.
+        let out = run(r#"X=$(mktemp -d); sh -c "echo \"don't\" > $X/out.js""#);
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path.to_string_lossy().contains("__TURBO_TRACE_UNKNOWN")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(r#"X=$(mktemp -d); sh -c "echo don\'t > $X/out.js""#);
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path.to_string_lossy().contains("__TURBO_TRACE_UNKNOWN")),
             "{:?}",
             out.outputs
         );

@@ -384,6 +384,22 @@ fn assert_generated_output_links_consumer(label: &str, script: &str) {
 }
 
 fn assert_generated_output_links_consumer_changed(label: &str, script: &str, changed: &str) {
+    assert_generated_output_links_consumer_at(
+        label,
+        script,
+        changed,
+        "packages/app/dist/out.js",
+        "../../../packages/app/dist/out.js",
+    );
+}
+
+fn assert_generated_output_links_consumer_at(
+    label: &str,
+    script: &str,
+    changed: &str,
+    generated: &str,
+    require_spec: &str,
+) {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
     write(
@@ -414,11 +430,14 @@ fn assert_generated_output_links_consumer_changed(label: &str, script: &str, cha
         "packages/app/gen.js",
         "require('node:fs').writeFileSync('dist/out.js', 'module.exports = { value: 1 };\\n');\n",
     );
-    write(
-        r,
-        "packages/app/dist/out.js",
-        "module.exports = { value: 1 };\n",
-    );
+    if generated.starts_with("packages/shared/") {
+        write(
+            r,
+            "packages/shared/package.json",
+            r#"{"name":"@acme/shared","version":"1.0.0"}"#,
+        );
+    }
+    write(r, generated, "module.exports = { value: 1 };\n");
     write(
         r,
         "apps/web/package.json",
@@ -428,8 +447,10 @@ fn assert_generated_output_links_consumer_changed(label: &str, script: &str, cha
     write(
         r,
         "apps/web/lib/entry.test.js",
-        "const { value } = require('../../../packages/app/dist/out.js');\ntest('value', () => \
-         expect(value).toBe(1));\n",
+        &format!(
+            "const {{ value }} = require('{require_spec}');\ntest('value', () => \
+             expect(value).toBe(1));\n"
+        ),
     );
     write(
         r,
@@ -528,6 +549,14 @@ fn explicit_unset_default_keeps_output_links() {
         "explicit unset default",
         r#"unset OUT; sh -c "node gen.js < ../fixtures/data.json > ${OUT:-dist}/out.js""#,
     );
+    assert_generated_output_links_consumer(
+        "explicit unset nested default",
+        "F=../fixtures/data.json; unset OUT; cat < ${OUT:-$F} > dist/out.js",
+    );
+    assert_generated_output_links_consumer(
+        "explicit unset default argument",
+        "unset F; D=../fixtures/data.json; cat ${F:-$D} > dist/out.js",
+    );
 }
 
 #[test]
@@ -588,4 +617,56 @@ fn single_quoted_unresolved_substitution_stays_dynamic() {
         "single-quoted substitution",
         r#"OUT=$(mktemp); bash -c "node gen.js < ../fixtures/data.json > '$OUT'""#,
     );
+}
+
+#[test]
+fn partial_array_copy_keeps_all_output_summaries() {
+    let pad = "x".repeat(4096);
+    let define = "y".repeat(2000);
+    let mut script = format!("PAD={pad}; noise=(echo \"$PAD\"); ");
+    for _ in 0..255 {
+        script.push_str("\"${noise[@]}\"; ");
+    }
+    script.push_str(&format!(
+        "cmd=(esbuild src/index.js --outfile=dist/first.js \"--define:PAD={define}\"); \
+         cmd=(esbuild src/index.js --outfile=dist/out.js \"--define:PAD={define}\"); \
+         \"${{cmd[@]}}\""
+    ));
+    assert_generated_output_links_consumer_changed(
+        "partial array copy output",
+        &script,
+        "packages/app/src/index.js",
+    );
+}
+
+#[test]
+fn unknown_capped_output_covers_sibling_package() {
+    let pad = "x".repeat(40_000);
+    let mut script =
+        format!("PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD > ../shared/generated.js\"; ");
+    for _ in 0..33 {
+        script.push_str("CMD=\"$CMD\"; ");
+    }
+    script.push_str("bash -c \"$CMD\"");
+    assert_generated_output_links_consumer_at(
+        "sibling unknown output",
+        &script,
+        "packages/app/src/index.js",
+        "packages/shared/generated.js",
+        "../../../packages/shared/generated.js",
+    );
+}
+
+#[test]
+fn apostrophe_quote_tracking_keeps_unknown_output_links() {
+    for script in [
+        r#"X=$(mktemp -d); sh -c "echo \"don't\" > $X/out.js""#,
+        r#"X=$(mktemp -d); sh -c "echo don\'t > $X/out.js""#,
+    ] {
+        assert_generated_output_links_consumer_changed(
+            "apostrophe quote tracking",
+            script,
+            "packages/app/src/index.js",
+        );
+    }
 }

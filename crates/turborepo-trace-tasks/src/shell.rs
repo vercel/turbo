@@ -175,7 +175,7 @@ struct Lexer {
 
 #[derive(Clone, Debug, Default)]
 struct ArrayOutputSummary {
-    paths: Vec<Word>,
+    paths: BTreeSet<String>,
     unknown: bool,
 }
 
@@ -198,6 +198,8 @@ struct ExpansionBudget {
     /// Reserved bytes of referenced command-environment snapshots kept after
     /// the general snapshot allowance is spent.
     command_snapshot_used: Cell<usize>,
+    /// Bytes scanned/retained while collecting array output summaries.
+    array_output_used: Cell<usize>,
     /// Whether any expansion limit was reached.
     exhausted: Cell<bool>,
 }
@@ -241,6 +243,9 @@ const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 /// Reserved snapshot allowance for variables referenced by dynamic commands,
 /// so unrelated snapshots cannot erase a known command value and its redirect.
 const MAX_COMMAND_SNAPSHOT_BYTES: usize = 512 * 1024;
+/// Total bytes one parse may scan or retain while collecting literal output
+/// summaries from arrays, so unused large arrays cannot force unbounded work.
+const MAX_ARRAY_OUTPUT_SUMMARY_BYTES: usize = 256 * 1024;
 /// Total bytes copied by repeated `${NAME[@]}` array expansions in one parse.
 const MAX_ARRAY_EXPANSION_BYTES: usize = 1024 * 1024;
 /// Total bytes scanned by path-like value classification in one parse.
@@ -811,9 +816,9 @@ impl Lexer {
                     } else {
                         let mut summary = ArrayOutputSummary::default();
                         for alt in &alts {
-                            collect_array_outputs(alt, &mut summary);
+                            collect_array_outputs(alt, &mut summary, &self.budget);
                         }
-                        collect_array_outputs(&w, &mut summary);
+                        collect_array_outputs(&w, &mut summary, &self.budget);
                         if summary.paths.is_empty() {
                             summary.unknown = true;
                         }
@@ -839,9 +844,9 @@ impl Lexer {
                     if overflow {
                         let mut summary = ArrayOutputSummary::default();
                         for alt in &alts {
-                            collect_array_outputs(alt, &mut summary);
+                            collect_array_outputs(alt, &mut summary, &self.budget);
                         }
-                        collect_array_outputs(&w, &mut summary);
+                        collect_array_outputs(&w, &mut summary, &self.budget);
                         if summary.paths.is_empty() {
                             summary.unknown = true;
                         }
@@ -858,7 +863,7 @@ impl Lexer {
             } else if let Some(alts) = &known {
                 let mut summary = ArrayOutputSummary::default();
                 for alt in alts {
-                    collect_array_outputs(alt, &mut summary);
+                    collect_array_outputs(alt, &mut summary, &self.budget);
                 }
                 self.array_outputs.insert(name.clone(), summary);
             } else {
@@ -1103,7 +1108,7 @@ impl Lexer {
                     (Some(v), "") => self.expand(w, v, a..self.i),
                     (Some(v), r) if r.starts_with(":-") || r.starts_with('-') => {
                         if v.is_empty() && r.starts_with(":-") {
-                            w.text.push_str(r.trim_start_matches(":-"));
+                            self.expand_default(&r[2..], env, w);
                         } else {
                             self.expand(w, v, a..self.i);
                         }
@@ -1115,7 +1120,7 @@ impl Lexer {
                         } else {
                             r.strip_prefix('-').unwrap_or(r)
                         };
-                        w.text.push_str(default);
+                        self.expand_default(default, env, w);
                     }
                     _ => {
                         self.issue(format!("unknown variable `${{{inner}}}`"));
@@ -1167,6 +1172,63 @@ impl Lexer {
     /// target or assignment value) is past its budget. The word is then
     /// dynamic: the shell may expand it to anything, so the parser stops
     /// copying the value and reports it as a shell uncertainty.
+    /// Evaluates a parameter-default word with shell expansion semantics and
+    /// the shared parse budgets. Unresolved text stays dynamic with an issue so
+    /// callers retain conservative input coverage.
+    fn expand_default(&mut self, default: &str, env: &Env, w: &mut Word) {
+        if default.is_empty() {
+            return;
+        }
+        if self.depth >= MAX_NEST {
+            self.issue("parameter default nesting too deep");
+            w.text.push_str(default);
+            w.dynamic = true;
+            w.explicit = false;
+            return;
+        }
+        let mut inner = Lexer {
+            s: default.chars().collect(),
+            i: 0,
+            issues: Vec::new(),
+            heredocs: Vec::new(),
+            depth: self.depth + 1,
+            arrays: BTreeMap::new(),
+            budget: Rc::clone(&self.budget),
+            redirect_target: self.redirect_target,
+            assignment_value: self.assignment_value,
+            output_option_value: self.output_option_value,
+            unknown: Rc::clone(&self.unknown),
+            unset: Rc::clone(&self.unset),
+            shell_templates: Rc::clone(&self.shell_templates),
+            array_outputs: BTreeMap::new(),
+        };
+        let mut resolved = false;
+        if let Tok::Word {
+            word: mut expanded, ..
+        } = inner.word(env, 0)
+            && inner
+                .s
+                .get(inner.i.min(inner.s.len())..)
+                .is_some_and(|rest| rest.iter().all(|c| c.is_whitespace()))
+        {
+            resolved = true;
+            let base = w.text.len();
+            w.text.push_str(&expanded.text);
+            w.escaped_dollars
+                .extend(expanded.escaped_dollars.drain(..).map(|p| base + p));
+            w.dynamic |= expanded.dynamic;
+            w.glob |= expanded.glob;
+            w.explicit = false;
+        }
+        self.issues.append(&mut inner.issues);
+        if !resolved {
+            self.issue(format!("unresolved parameter default `{default}`"));
+            w.text.push_str(default);
+            w.dynamic = true;
+            w.explicit = false;
+        }
+    }
+
     fn expand(&mut self, w: &mut Word, v: &str, src: Range<usize>) {
         let len = w.text.len().saturating_add(v.len());
         let fits_word = len <= MAX_WORD;
@@ -1463,30 +1525,65 @@ fn is_output_path_option(flag: &str) -> bool {
     )
 }
 
-/// Collects literal output-path words from one set of array alternatives.
-fn collect_array_outputs(words: &[Word], summary: &mut ArrayOutputSummary) {
+fn charge_array_output_summary(budget: &ExpansionBudget, bytes: usize) -> bool {
+    let used = budget.array_output_used.get();
+    if used.saturating_add(bytes) > MAX_ARRAY_OUTPUT_SUMMARY_BYTES {
+        return false;
+    }
+    budget.array_output_used.set(used.saturating_add(bytes));
+    true
+}
+
+/// Collects literal output-path words from one set of array alternatives,
+/// bounded by the parse-wide summary scan/retention allowance.
+fn collect_array_outputs(
+    words: &[Word],
+    summary: &mut ArrayOutputSummary,
+    budget: &ExpansionBudget,
+) {
+    if summary.unknown {
+        return;
+    }
     let mut i = 0;
     while i < words.len() {
         let word = &words[i];
+        if !charge_array_output_summary(budget, word.text.len()) {
+            summary.paths.clear();
+            summary.unknown = true;
+            return;
+        }
         if let Some((flag, value)) = word.text.split_once('=')
             && is_output_path_option(flag)
         {
             if word.dynamic || value.is_empty() {
                 summary.unknown = true;
-            } else if !summary.paths.iter().any(|p| p.text == value) {
-                summary.paths.push(Word::lit(value));
+            } else if summary.paths.insert(value.to_string())
+                && !charge_array_output_summary(budget, value.len())
+            {
+                summary.paths.clear();
+                summary.unknown = true;
+                return;
             }
         } else if is_output_path_option(&word.text) {
             if let Some(next) = words.get(i + 1) {
                 if next.dynamic || next.text.is_empty() || next.text.starts_with('-') {
                     summary.unknown = true;
-                } else if !summary.paths.iter().any(|p| p.text == next.text) {
-                    summary.paths.push(Word::lit(next.text.clone()));
+                } else if !charge_array_output_summary(budget, next.text.len())
+                    || (summary.paths.insert(next.text.clone())
+                        && !charge_array_output_summary(budget, next.text.len()))
+                {
+                    summary.paths.clear();
+                    summary.unknown = true;
+                    return;
                 }
                 i += 1;
             } else {
                 summary.unknown = true;
             }
+        }
+        if summary.unknown {
+            summary.paths.clear();
+            return;
         }
         i += 1;
     }
@@ -1622,7 +1719,9 @@ impl Parser {
                             && target.dynamic
                             && (self.lx.budget.exhausted.get()
                                 || target.text.contains(":-")
-                                || target.text.contains("__TURBO_TRACE_UNKNOWN"))
+                                || target.text.contains("__TURBO_TRACE_UNKNOWN")
+                                || target.text.contains("$(")
+                                || target.text.contains('`'))
                         {
                             // A capped, default-ambiguous, or explicitly
                             // unresolved output redirect may name generated
@@ -1648,10 +1747,27 @@ impl Parser {
                     // `"${NAME[@]}"`: the words of the array, when it was assigned as a
                     // literal (`cmd=(tool --flag); "${cmd[@]}" file`).
                     let mut array_truncated = false;
+                    let mut array_summary_applied = false;
                     if assign.is_none()
                         && let Some((mut alts, truncated)) = self.array_expansion(&word)
                     {
                         array_truncated = truncated;
+                        if truncated {
+                            array_summary_applied = true;
+                            if let Some(name) = array_ref_name(&word)
+                                && let Some(summary) = self.lx.array_outputs.get(name).cloned()
+                            {
+                                let empty = summary.paths.is_empty();
+                                let unknown = summary.unknown;
+                                cur.possible_outputs
+                                    .extend(summary.paths.into_iter().map(Word::lit));
+                                if unknown || empty {
+                                    cur.possible_outputs_unknown = true;
+                                }
+                            } else {
+                                cur.possible_outputs_unknown = true;
+                            }
+                        }
                         if (alts.len() == 1 || cur.argv.is_empty())
                             && let Some(last) = alts.pop()
                         {
@@ -1677,15 +1793,17 @@ impl Parser {
                             continue;
                         }
                     }
-                    if assign.is_none()
+                    if !array_summary_applied
+                        && assign.is_none()
                         && let Some(name) = array_ref_name(&word)
                         && let Some(summary) = self.lx.array_outputs.get(name).cloned()
                     {
-                        cur.possible_outputs.extend(summary.paths);
+                        cur.possible_outputs
+                            .extend(summary.paths.into_iter().map(Word::lit));
                         if summary.unknown || (array_truncated && cur.possible_outputs.is_empty()) {
                             cur.possible_outputs_unknown = true;
                         }
-                    } else if array_truncated {
+                    } else if array_truncated && !array_summary_applied {
                         cur.possible_outputs_unknown = true;
                     }
                     let at_cmd_start = cur.argv.is_empty();
@@ -2892,5 +3010,72 @@ mod tests {
             c.possible_outputs
         );
         assert!(!c.possible_outputs_unknown);
+
+        // A large literal array's summary collection is bounded and turns into
+        // a conservative unknown-output summary instead of retaining all paths.
+        let mut src = String::from("arr=(");
+        let padding = "x".repeat(130);
+        for i in 0..8_000 {
+            src.push_str(&format!("--outfile=dist/out{i}{padding}.js "));
+        }
+        src.push_str("); \"${arr[@]}\"");
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert!(
+            c.possible_outputs.is_empty(),
+            "{}",
+            c.possible_outputs.len()
+        );
+        assert!(c.possible_outputs_unknown);
+
+        // Explicitly unset defaults expand their referenced variables and
+        // quoting with the shared budgets.
+        let r = p("unset OUT; F=../fixtures/data.json; cat < ${OUT:-$F} > dist/out.js");
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.redirects[0].target.text, "../fixtures/data.json");
+        assert!(!c.redirects[0].target.dynamic);
+        assert_eq!(c.redirects[1].target.text, "dist/out.js");
+        assert!(!c.redirects[1].target.dynamic);
+
+        let r = p("unset OUT; F=../fixtures/data.json; cat < ${OUT:-\"$F\"} > dist/out.js");
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.redirects[0].target.text, "../fixtures/data.json");
+        assert!(!c.redirects[0].target.dynamic);
+
+        let r = p("unset OUT; cat < ${OUT:-$UNKNOWN} > dist/out.js");
+        let c = r.commands.last().unwrap();
+        assert!(c.redirects[0].target.dynamic);
+        assert!(!r.uncertainties.is_empty());
+
+        let r = p("unset F; D=src/input.txt; cat ${F:-$D} > dist/out.js");
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.argv[1].text, "src/input.txt");
+        assert!(!c.argv[1].dynamic);
+
+        // When only a prefix of array alternatives fits the copy budget, the
+        // output summary for all known alternatives is still retained.
+        let pad = "x".repeat(4096);
+        let define = "y".repeat(2000);
+        let mut src = format!("PAD={pad}; noise=(echo \"$PAD\"); ");
+        for _ in 0..255 {
+            src.push_str("\"${noise[@]}\"; ");
+        }
+        src.push_str(&format!(
+            "cmd=(esbuild src/index.js --outfile=dist/first.js \"--define:PAD={define}\"); \
+             cmd=(esbuild src/index.js --outfile=dist/out.js \"--define:PAD={define}\"); \
+             \"${{cmd[@]}}\""
+        ));
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert!(
+            c.possible_outputs.iter().any(|w| w.text == "dist/out.js"),
+            "{:?}",
+            c.possible_outputs
+        );
+        assert!(
+            c.possible_outputs.iter().any(|w| w.text == "dist/first.js"),
+            "{:?}",
+            c.possible_outputs
+        );
     }
 }
