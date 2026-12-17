@@ -18,21 +18,24 @@ use turborepo_lockfiles::Lockfile;
 use crate::{
     discovery::LocalPackageDiscoveryBuilder,
     external_resolution::{
-        ExternalDeclarations, ExternalPackageIdentity, ExternalResolutionData,
-        ExternalResolutionDomainId, ExternalResolutionGeneration, JAVASCRIPT_RESOLUTION_DOMAIN,
-        PYTHON_RESOLUTION_DOMAIN, PackageExternalDeclarations, PackageResolutionState,
-        ResolutionFingerprint,
+        CARGO_RESOLUTION_DOMAIN, ExternalDeclarations, ExternalPackageIdentity,
+        ExternalResolutionChanges, ExternalResolutionData, ExternalResolutionDomainId,
+        ExternalResolutionGeneration, JAVASCRIPT_RESOLUTION_DOMAIN, PYTHON_RESOLUTION_DOMAIN,
+        PackageExternalDeclarations, PackageResolution, PackageResolutionState,
+        ResolutionCompleteness, ResolutionFingerprint, compare_resolution_data,
     },
     knowledge::{RelationshipKnowledge, RepositoryKnowledge},
     package_json::PackageJson,
     package_manager::PackageManager,
     relationships::RelationshipTarget,
+    toolchain::RootDependencyInputs,
 };
 
 pub mod builder;
 mod dep_splitter;
 mod javascript;
 pub mod lockfile_closure;
+mod lockfile_snapshot;
 mod projections;
 
 pub use builder::{Error, LazyPackageGraph, LazyPlan, PackageGraphBuilder};
@@ -121,8 +124,11 @@ pub struct PackageGraph {
     /// toolchains. Resolution is complete when the package graph is returned
     /// from construction.
     external_resolution: Mutex<ExternalResolutionKnowledge>,
+    /// Unique external identities from the resolution generation, collected
+    /// without the reverse dependents index.
+    external_package_identities: OnceLock<Vec<ExternalPackageIdentity>>,
     /// Lazy reverse index from exact external identities to internal
-    /// dependents. Built once from the resolution generation.
+    /// dependents.
     external_dep_to_internal_dependents: OnceLock<ExternalDependencyIndex>,
     /// Lazily computed internal dependencies of the root package. They are
     /// implied dependencies of every package, so per-package operations like
@@ -399,6 +405,13 @@ impl<'a> PackageTaskContext<'a> {
     pub fn toolchain(&self) -> Option<&'a crate::toolchain::ToolchainId> {
         self.toolchain
     }
+
+    pub fn root_dependency_inputs(&self) -> RootDependencyInputs {
+        RootDependencyInputs::for_namespace(
+            self.kind == PackageTaskContextKind::Root,
+            self.toolchain,
+        )
+    }
 }
 
 impl<'a> PackageGraphNodeView<'a> {
@@ -455,10 +468,47 @@ pub struct ExternalDependencyChange {
 /// Lazy reverse index from exact external identities to internal dependents.
 #[derive(Debug, Default)]
 struct ExternalDependencyIndex {
-    /// Unique identities retaining producer-supplied display names.
-    identities: Vec<ExternalPackageIdentity>,
-    /// Exact identity -> internal workspace dependents (including transitive).
-    dependents: HashMap<ExternalPackageIdentity, HashSet<PackageNode>>,
+    /// Exact identity -> the nodes that declare it.
+    declarations: HashMap<ExternalPackageIdentity, Declarations>,
+    /// Dependents computed so far, one entry per identity asked for.
+    dependents: Mutex<HashMap<ExternalPackageIdentity, Arc<HashSet<PackageNode>>>>,
+    /// The whole graph, shared by every identity whose dependents are all
+    /// nodes.
+    every_node: OnceLock<Arc<HashSet<PackageNode>>>,
+}
+
+impl ExternalDependencyIndex {
+    fn cached_dependents(
+        &self,
+        identity: &ExternalPackageIdentity,
+    ) -> Option<Arc<HashSet<PackageNode>>> {
+        self.dependents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(identity)
+            .cloned()
+    }
+
+    fn cache_dependents(
+        &self,
+        identity: &ExternalPackageIdentity,
+        dependents: Arc<HashSet<PackageNode>>,
+    ) {
+        self.dependents
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(identity.clone(), dependents);
+    }
+}
+
+/// The nodes that declare one external identity.
+#[derive(Debug, Default)]
+struct Declarations {
+    /// The root package declares it, so every node that inherits root
+    /// dependency inputs depends on it.
+    root: bool,
+    /// Nodes that declare it directly.
+    nodes: HashSet<PackageNode>,
 }
 
 impl PackageGraph {
@@ -1126,6 +1176,38 @@ impl PackageGraph {
         self.package_view(package)?.toolchain()
     }
 
+    /// Both public spellings of one concrete graph node. The root namespace
+    /// is always addressed as `//`, never via a toolchain selector.
+    pub fn package_selectors<'a>(&'a self, package: &'a PackageName) -> Option<(&'a str, String)> {
+        let identity = package.as_str();
+        let owner = self.knowledge.scope(identity)?.toolchain();
+        let name = self.knowledge.manifest_name(identity);
+        Some((name, format!("{owner}:{name}")))
+    }
+
+    /// Resolve an exact user selector to concrete graph identities. A bare
+    /// name includes every toolchain; a qualified name always selects one.
+    pub fn resolve_package_selector(&self, selector: &str) -> Vec<PackageName> {
+        if selector == ROOT_PKG_NAME {
+            return vec![PackageName::Root];
+        }
+        let mut matches = Vec::new();
+        if let Some(ids) = self.knowledge.qualified_scopes.get(selector) {
+            matches.extend(ids.iter().cloned().map(PackageName::Other));
+        }
+        if self.knowledge.scope(selector).is_some() {
+            matches.push(PackageName::from(selector));
+        } else if let Some((owner, name)) = selector.split_once(':')
+            && let Some(scope) = self.knowledge.scope(name)
+            && scope.toolchain().as_str() == owner
+            && self.knowledge.manifest_name(name) == name
+        {
+            matches.push(PackageName::from(name));
+        }
+        matches.sort_unstable();
+        matches
+    }
+
     /// The owning, not-yet-loaded toolchain for a scope that this graph
     /// carries as inventory-only metadata.
     ///
@@ -1185,6 +1267,9 @@ impl PackageGraph {
         path: &AnchoredSystemPath,
         previous_contents: &[u8],
     ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
+        if path.as_str() == crate::cargo::CARGO_LOCK {
+            return self.changed_cargo_packages_from_lockfile_contents(previous_contents);
+        }
         if path.as_str() != "uv.lock" {
             return self.changed_javascript_packages_from_lockfile_contents(previous_contents);
         }
@@ -1245,6 +1330,113 @@ impl PackageGraph {
             });
         }
         Ok(changes)
+    }
+
+    /// Resolves the previous and current Cargo.lock into per-crate external
+    /// closures and compares them, so only crates whose closure changed (and
+    /// the workspace aggregate, which carries every crate's externals) are
+    /// affected. The compiler identity is left out of both sides: it does not
+    /// come from the lockfile, so it cannot differ between them.
+    fn changed_cargo_packages_from_lockfile_contents(
+        &self,
+        previous_contents: &[u8],
+    ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
+        let previous = std::str::from_utf8(previous_contents)
+            .map_err(|_| ChangedPackagesError::NonUtf8Lockfile)?;
+        let current = self
+            .repo_root()
+            .join_component(crate::cargo::CARGO_LOCK)
+            .read_to_string()
+            .map_err(crate::package_manager::Error::Io)?;
+
+        let (crates, aggregates): (Vec<String>, Vec<String>) =
+            {
+                let resolution = self
+                    .external_resolution
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let domain = resolution
+                    .generation
+                    .as_deref()
+                    .and_then(|generation| generation.domain(&CARGO_RESOLUTION_DOMAIN))
+                    .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
+                // A domain resolved without the lockfile has no closures to
+                // compare against.
+                if !matches!(
+                    domain.data(),
+                    ExternalResolutionData::Resolved {
+                        completeness: ResolutionCompleteness::Complete,
+                        ..
+                    }
+                ) {
+                    return Err(ChangedPackagesError::ResolutionUnavailable);
+                }
+                domain.members().iter().cloned().partition(|member| {
+                    !self.is_aggregate_scope(&PackageName::from(member.as_str()))
+                })
+            };
+
+        fn to_identities<'a>(
+            packages: impl IntoIterator<Item = &'a turborepo_lockfiles::Package>,
+        ) -> Vec<ExternalPackageIdentity> {
+            packages
+                .into_iter()
+                .map(|package| {
+                    ExternalPackageIdentity::new(package.key.clone(), package.version.clone())
+                })
+                .collect()
+        }
+        let resolve = |contents: &str| -> Result<ExternalResolutionData, ChangedPackagesError> {
+            let closures = turborepo_lockfiles::cargo_external_closures(contents, &crates)?;
+            let workspace_identities = to_identities(closures.values().flatten());
+            let mut packages = closures
+                .iter()
+                .map(|(name, closure)| PackageResolution::new(name.clone(), to_identities(closure)))
+                .chain(aggregates.iter().map(|name| {
+                    PackageResolution::new(name.clone(), workspace_identities.iter().cloned())
+                }))
+                .collect::<Vec<_>>();
+            packages.sort_by(|a, b| a.package().cmp(b.package()));
+            Ok(ExternalResolutionData::Resolved {
+                completeness: ResolutionCompleteness::Complete,
+                packages,
+            })
+        };
+        let changes = compare_resolution_data(
+            &resolve(&current)?,
+            &resolve(previous)?,
+            false,
+            ROOT_PKG_NAME,
+        )
+        .map_err(|_| ChangedPackagesError::ResolutionUnavailable)?;
+        let ExternalResolutionChanges::Packages(changes) = changes else {
+            return Err(ChangedPackagesError::ResolutionUnavailable);
+        };
+
+        let to_lockfile_package = |identity: ExternalPackageIdentity| {
+            turborepo_lockfiles::Package::new(identity.key(), identity.version())
+        };
+        changes
+            .into_iter()
+            .map(|change| {
+                let name = PackageName::from(change.package);
+                let context = self
+                    .package_task_context(&name)
+                    .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
+                Ok(ExternalDependencyChange {
+                    package: WorkspacePackage {
+                        name,
+                        path: context.directory().to_owned(),
+                    },
+                    added: change.added.into_iter().map(to_lockfile_package).collect(),
+                    removed: change
+                        .removed
+                        .into_iter()
+                        .map(to_lockfile_package)
+                        .collect(),
+                })
+            })
+            .collect()
     }
 
     pub fn package_resolution_states(&self) -> HashMap<String, PackageResolutionState> {
@@ -1505,9 +1697,9 @@ impl PackageGraph {
             self.node_lookup.get(node).cloned(),
             petgraph::Direction::Outgoing,
         );
-        // Add in all root dependencies as they're implied dependencies for every
-        // package in the graph.
-        dependencies.extend(self.root_internal_dependencies());
+        if self.node_root_dependency_inputs(node) == RootDependencyInputs::Inherited {
+            dependencies.extend(self.root_internal_dependencies());
+        }
         dependencies.remove(node);
         dependencies
     }
@@ -1524,9 +1716,8 @@ impl PackageGraph {
     /// If the package graph contains cycles, the returned set will include
     /// all members of any cycle reachable from `node`.
     pub fn ancestors(&self, node: &PackageNode) -> HashSet<&PackageNode> {
-        // If node is a root dep, then *every* package is an ancestor of this one
         let mut dependents = if self.root_internal_dependencies().contains(node) {
-            return self.graph.node_weights().collect();
+            return self.inheriting_nodes_and_dependents(&self.inheriting_node_indices(), [node]);
         } else {
             turborepo_graph_utils::transitive_closure(
                 &self.graph,
@@ -1553,6 +1744,84 @@ impl PackageGraph {
                 PackageNode::Root => None,
             })
             .collect()
+    }
+
+    /// Whether `package` inherits the root JavaScript package's dependency
+    /// closure. Unknown names inherit.
+    pub fn root_dependency_inputs(&self, package: &PackageName) -> RootDependencyInputs {
+        self.package_task_context(package)
+            .map_or(RootDependencyInputs::Inherited, |context| {
+                context.root_dependency_inputs()
+            })
+    }
+
+    fn node_root_dependency_inputs(&self, node: &PackageNode) -> RootDependencyInputs {
+        match node {
+            PackageNode::Root => RootDependencyInputs::Inherited,
+            PackageNode::Workspace(package) => self.root_dependency_inputs(package),
+        }
+    }
+
+    /// Every task namespace that inherits root dependency inputs, root first.
+    pub fn packages_with_root_dependency_inputs(&self) -> impl Iterator<Item = PackageName> + '_ {
+        self.package_task_contexts()
+            .filter(|context| context.root_dependency_inputs() == RootDependencyInputs::Inherited)
+            .map(|context| context.package().clone())
+    }
+
+    pub fn every_package_inherits_root_dependencies(&self) -> bool {
+        self.package_task_contexts()
+            .all(|context| context.root_dependency_inputs() == RootDependencyInputs::Inherited)
+    }
+
+    /// Marks every inheriting namespace changed by `root_internal_dep`,
+    /// replacing any existing reason.
+    pub fn mark_root_dependency_change(
+        &self,
+        changed: &mut HashMap<WorkspacePackage, crate::change_mapper::PackageInclusionReason>,
+        root_internal_dep: &PackageName,
+    ) {
+        for context in self.package_task_contexts() {
+            if context.root_dependency_inputs() == RootDependencyInputs::Inherited {
+                changed.insert(
+                    WorkspacePackage {
+                        name: context.package().clone(),
+                        path: context.directory().to_owned(),
+                    },
+                    crate::change_mapper::PackageInclusionReason::RootInternalDepChanged {
+                        root_internal_dep: root_internal_dep.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn inheriting_node_indices(&self) -> Vec<petgraph::graph::NodeIndex> {
+        self.graph
+            .node_indices()
+            .filter(|index| {
+                self.node_root_dependency_inputs(&self.graph[*index])
+                    == RootDependencyInputs::Inherited
+            })
+            .collect()
+    }
+
+    fn inheriting_nodes_and_dependents<'b>(
+        &self,
+        inheriting: &[petgraph::graph::NodeIndex],
+        seeds: impl IntoIterator<Item = &'b PackageNode>,
+    ) -> HashSet<&PackageNode> {
+        if inheriting.len() == self.graph.node_count() {
+            return self.graph.node_weights().collect();
+        }
+        let seeds = seeds
+            .into_iter()
+            .filter_map(|node| self.node_lookup.get(node).copied());
+        turborepo_graph_utils::transitive_closure(
+            &self.graph,
+            inheriting.iter().copied().chain(seeds),
+            petgraph::Direction::Incoming,
+        )
     }
 
     pub fn root_internal_package_dependencies_paths(&self) -> Vec<&AnchoredSystemPath> {
@@ -1669,7 +1938,32 @@ impl PackageGraph {
     /// Display names are the producer-supplied human names captured during
     /// observation. This is the query authority for external package listing.
     pub fn external_package_identities(&self) -> &[ExternalPackageIdentity] {
-        &self.external_dependency_index().identities
+        self.external_package_identities
+            .get_or_init(|| self.build_external_package_identities())
+    }
+
+    fn build_external_package_identities(&self) -> Vec<ExternalPackageIdentity> {
+        let Some(generation) = self.resolution_generation() else {
+            return Vec::new();
+        };
+
+        let mut seen_identities = HashSet::new();
+        let mut identities = Vec::new();
+        for domain in generation.domains() {
+            let ExternalResolutionData::Resolved { packages, .. } = domain.data() else {
+                continue;
+            };
+            for package_resolution in packages {
+                for identity in package_resolution.identities() {
+                    if seen_identities.insert(identity.clone()) {
+                        identities.push(identity.clone());
+                    }
+                }
+            }
+        }
+
+        identities.sort();
+        identities
     }
 
     /// Exact external identities attributed to the given packages by the
@@ -1775,17 +2069,42 @@ impl PackageGraph {
         (!paths.is_empty()).then_some(paths)
     }
 
+    /// The changed file that this graph hashes as a conservative
+    /// external-resolution fallback, if any.
+    ///
+    /// A fallback input is a global hash input, so its change moves every task
+    /// hash. Affected detection reads the same inputs to stay consistent with
+    /// hashing when no lockfile path changed, as in a workspace whose lockfile
+    /// cannot be read and whose root `package.json` is the fallback.
+    pub fn changed_external_resolution_fallback<'a>(
+        &self,
+        changed_files: &'a HashSet<AnchoredSystemPathBuf>,
+    ) -> Option<&'a AnchoredSystemPath> {
+        let repo_root = self.repo_root();
+        let fallback_inputs: HashSet<AnchoredSystemPathBuf> = self
+            .external_resolution_fallback_inputs()?
+            .iter()
+            .filter_map(|path| repo_root.anchor(path).ok())
+            .collect();
+        changed_files
+            .iter()
+            .find(|changed| fallback_inputs.contains(*changed))
+            .map(|changed| &**changed)
+    }
+
     /// Resolve a lockfile package to the generation identity that shares its
     /// exact `(key, version)`, retaining any stored human name.
+    ///
+    /// A lockfile `Package` names the entry only, while an identity also
+    /// records the artifact that entry installs, so the match is on key and
+    /// version.
     pub fn resolve_external_package_identity(
         &self,
         package: &turborepo_lockfiles::Package,
     ) -> Option<&ExternalPackageIdentity> {
-        let needle = ExternalPackageIdentity::new(package.key.clone(), package.version.clone());
-        self.external_dependency_index()
-            .identities
-            .iter()
-            .find(|identity| *identity == &needle)
+        self.external_package_identities().iter().find(|identity| {
+            identity.key() == package.key.as_str() && identity.version() == package.version.as_str()
+        })
     }
 
     /// JavaScript-domain external resolution outcome, preserving the reason a
@@ -1855,19 +2174,83 @@ impl PackageGraph {
     pub fn internal_dependencies_for_external_dependency(
         &self,
         external_package: &turborepo_lockfiles::Package,
-    ) -> Option<&HashSet<PackageNode>> {
-        let identity = ExternalPackageIdentity::new(
-            external_package.key.clone(),
-            external_package.version.clone(),
-        );
-        self.internal_dependencies_for_external_identity(&identity)
+    ) -> Option<Arc<HashSet<PackageNode>>> {
+        let identity = self.resolve_external_package_identity(external_package)?;
+        self.internal_dependencies_for_external_identity(identity)
     }
 
+    /// Internal dependents of one external identity, computed on first request
+    /// and retained for later ones.
     pub fn internal_dependencies_for_external_identity(
         &self,
         identity: &ExternalPackageIdentity,
-    ) -> Option<&HashSet<PackageNode>> {
-        self.external_dependency_index().dependents.get(identity)
+    ) -> Option<Arc<HashSet<PackageNode>>> {
+        let index = self.external_dependency_index();
+        if let Some(cached) = index.cached_dependents(identity) {
+            return Some(cached);
+        }
+        let declarations = index.declarations.get(identity)?;
+        let dependents = self.external_identity_dependents(declarations, &index.every_node);
+        index.cache_dependents(identity, Arc::clone(&dependents));
+        Some(dependents)
+    }
+
+    /// The nodes that depend on one external identity, computed once and never
+    /// retained per identity when every node is a dependent.
+    fn external_identity_dependents(
+        &self,
+        declarations: &Declarations,
+        every_node: &OnceLock<Arc<HashSet<PackageNode>>>,
+    ) -> Arc<HashSet<PackageNode>> {
+        if declarations.root
+            || !self
+                .root_internal_dependencies()
+                .is_disjoint(&declarations.nodes)
+        {
+            let inheriting = self.inheriting_node_indices();
+            if self.every_node_depends(&inheriting, declarations) {
+                return Arc::clone(
+                    every_node
+                        .get_or_init(|| Arc::new(self.graph.node_weights().cloned().collect())),
+                );
+            }
+            let mut dependents = declarations.nodes.clone();
+            dependents.extend(
+                self.inheriting_nodes_and_dependents(&inheriting, declarations.nodes.iter())
+                    .into_iter()
+                    .cloned(),
+            );
+            return Arc::new(dependents);
+        }
+
+        let mut dependents = declarations.nodes.clone();
+        dependents.extend(
+            turborepo_graph_utils::transitive_closure(
+                &self.graph,
+                declarations
+                    .nodes
+                    .iter()
+                    .filter_map(|node| self.node_lookup.get(node).copied()),
+                petgraph::Direction::Incoming,
+            )
+            .into_iter()
+            .cloned(),
+        );
+        Arc::new(dependents)
+    }
+
+    /// Whether every node in the graph depends on these declarations.
+    fn every_node_depends(
+        &self,
+        inheriting: &[petgraph::graph::NodeIndex],
+        declarations: &Declarations,
+    ) -> bool {
+        // A declaring node outside the graph keeps its own entry in the set.
+        declarations
+            .nodes
+            .iter()
+            .all(|node| self.node_lookup.contains_key(node))
+            && inheriting.len() == self.graph.node_count()
     }
 
     fn external_dependency_index(&self) -> &ExternalDependencyIndex {
@@ -1883,16 +2266,12 @@ impl PackageGraph {
             .clone()
     }
 
-    /// Builds a compact reverse index from the resolution generation.
     fn build_external_dependency_index(&self) -> ExternalDependencyIndex {
         let Some(generation) = self.resolution_generation() else {
             return ExternalDependencyIndex::default();
         };
 
-        let mut dependents: HashMap<ExternalPackageIdentity, HashSet<PackageNode>> = HashMap::new();
-        let mut identity_order: Vec<ExternalPackageIdentity> = Vec::new();
-        let mut seen_identities = HashSet::new();
-        let mut root_external_dependencies = HashSet::new();
+        let mut declarations: HashMap<ExternalPackageIdentity, Declarations> = HashMap::new();
 
         for domain in generation.domains() {
             let ExternalResolutionData::Resolved { packages, .. } = domain.data() else {
@@ -1905,43 +2284,16 @@ impl PackageGraph {
                 let is_root = package_resolution.package() == ROOT_PKG_NAME
                     || package_resolution.package() == "//";
                 for identity in package_resolution.identities() {
-                    if seen_identities.insert(identity.clone()) {
-                        identity_order.push(identity.clone());
-                    }
-                    if is_root {
-                        root_external_dependencies.insert(identity.clone());
-                    }
-                    dependents
-                        .entry(identity.clone())
-                        .or_default()
-                        .insert(workspace.clone());
+                    let declarations = declarations.entry(identity.clone()).or_default();
+                    declarations.root |= is_root;
+                    declarations.nodes.insert(workspace.clone());
                 }
             }
         }
 
-        identity_order.sort();
-
-        let root_internal_dependencies = self.root_internal_dependencies();
-        for (external_pkg, rdeps) in dependents.iter_mut() {
-            if root_external_dependencies.contains(external_pkg)
-                || !root_internal_dependencies.is_disjoint(rdeps)
-            {
-                rdeps.extend(self.graph.node_weights().cloned());
-            } else {
-                let transitive_rdeps = turborepo_graph_utils::transitive_closure(
-                    &self.graph,
-                    rdeps
-                        .iter()
-                        .filter_map(|node| self.node_lookup.get(node).copied()),
-                    petgraph::Direction::Incoming,
-                );
-                rdeps.extend(transitive_rdeps.into_iter().cloned());
-            }
-        }
-
         ExternalDependencyIndex {
-            identities: identity_order,
-            dependents,
+            declarations,
+            ..Default::default()
         }
     }
 }
@@ -2015,8 +2367,8 @@ mod test {
     use super::*;
     use crate::{
         change_mapper::{
-            AllPackageChangeReason, ChangeMapper, GlobalDepsPackageChangeMapper, LockfileContents,
-            PackageChanges,
+            AllPackageChangeReason, ChangeMapper, ChangedResolutionFile,
+            GlobalDepsPackageChangeMapper, LockfileContents, PackageChanges,
         },
         discovery::PackageDiscovery,
     };
@@ -2189,6 +2541,13 @@ mod test {
                 "bun-lock.patch",
                 "turbo-bump.patch",
             ),
+            (
+                PackageManager::Vlt,
+                "vlt",
+                "vlt-lock.json",
+                "vlt-lock.patch",
+                "turbo-bump.patch",
+            ),
         ];
 
         for (package_manager, pm_name, lockfile, dep_patch, root_patch) in cases {
@@ -2228,10 +2587,10 @@ mod test {
                     mapper
                         .changed_packages(
                             HashSet::new(),
-                            LockfileContents::Changed {
+                            LockfileContents::Changed(vec![ChangedResolutionFile {
                                 path: AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
                                 previous_contents: b"invalid lockfile".to_vec(),
-                            },
+                            }]),
                         )
                         .unwrap(),
                     PackageChanges::All(AllPackageChangeReason::LockfileChangeDetectionFailed)
@@ -2257,10 +2616,10 @@ mod test {
                 mapper
                     .changed_packages(
                         HashSet::new(),
-                        LockfileContents::Changed {
+                        LockfileContents::Changed(vec![ChangedResolutionFile {
                             path: AnchoredSystemPathBuf::from_raw(lockfile).unwrap(),
                             previous_contents,
-                        },
+                        }]),
                     )
                     .unwrap(),
                 PackageChanges::All(AllPackageChangeReason::LockfileChangeDetectionFailed)
@@ -2286,6 +2645,510 @@ mod test {
                     && root_changed_names.contains(&PackageName::from("b")),
                 "{pm_name}: root lockfile change should affect all workspaces: \
                  {root_changed_names:?}"
+            );
+        }
+    }
+
+    fn pnpm_v9_lockfile(patch: Option<(&str, &str)>) -> String {
+        let suffix = |name: &str| match patch {
+            Some((patched, hash)) if patched == name => format!("(patch_hash={hash})"),
+            _ => String::new(),
+        };
+        let patched_dependencies = patch.map_or_else(String::new, |(name, hash)| {
+            let version = if name == "function-bind" {
+                "1.1.1"
+            } else {
+                "1.0.0"
+            };
+            format!("patchedDependencies:\n  {name}@{version}: {hash}\n\n")
+        });
+        let function_bind = suffix("function-bind");
+        let inner = suffix("inner");
+        format!(
+            r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+{patched_dependencies}importers:
+
+  .: {{}}
+
+  apps/a:
+    dependencies:
+      has-symbols:
+        specifier: ^1.0.3
+        version: 1.0.3
+
+  apps/b:
+    dependencies:
+      function-bind:
+        specifier: ^1.1.1
+        version: 1.1.1{function_bind}
+
+packages:
+
+  function-bind@1.1.1:
+    resolution: {{integrity: sha512-function-bind}}
+
+  has-symbols@1.0.3:
+    resolution: {{integrity: sha512-has-symbols}}
+
+  inner@1.0.0:
+    resolution: {{integrity: sha512-inner}}
+
+snapshots:
+
+  function-bind@1.1.1{function_bind}: {{}}
+
+  has-symbols@1.0.3:
+    dependencies:
+      inner: 1.0.0{inner}
+
+  inner@1.0.0{inner}: {{}}
+"#
+        )
+    }
+
+    #[test]
+    fn pnpm_v9_patched_dependencies_only_affect_consumers() {
+        // (patch, expected changed workspaces): a direct patch affects only
+        // its direct consumer, a transitive patch affects only the workspace
+        // that reaches it, and editing a patch keeps the same scope.
+        let cases = [
+            (None, Some(("function-bind", "aaaa")), vec!["b"]),
+            (None, Some(("inner", "aaaa")), vec!["a"]),
+            (Some(("function-bind", "aaaa")), None, vec!["b"]),
+            (
+                Some(("function-bind", "aaaa")),
+                Some(("function-bind", "bbbb")),
+                vec!["b"],
+            ),
+        ];
+
+        for (before, after, expected) in cases {
+            let tempdir = tempfile::tempdir().unwrap();
+            setup_lockfile_aware_fixture(tempdir.path(), "pnpm");
+            fs::write(
+                tempdir.path().join("package.json"),
+                r#"{"name": "monorepo", "packageManager": "pnpm@9.15.0"}"#,
+            )
+            .unwrap();
+            let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+            let root_package_json =
+                PackageJson::load(&root.join_component("package.json")).unwrap();
+
+            fs::write(
+                tempdir.path().join("pnpm-lock.yaml"),
+                pnpm_v9_lockfile(before),
+            )
+            .unwrap();
+            let previous = PackageManager::Pnpm9
+                .read_lockfile(&root, &root_package_json)
+                .unwrap();
+
+            fs::write(
+                tempdir.path().join("pnpm-lock.yaml"),
+                pnpm_v9_lockfile(after),
+            )
+            .unwrap();
+            let graph = build_lockfile_aware_graph(&root, PackageManager::Pnpm9);
+            assert!(
+                !graph.lockfile().unwrap().global_change(previous.as_ref()),
+                "{before:?} -> {after:?}: patch changes must not be global"
+            );
+            let mut changed = graph
+                .changed_packages_from_lockfile(previous.as_ref())
+                .unwrap()
+                .into_iter()
+                .map(|change| change.package.name)
+                .collect::<Vec<_>>();
+            changed.sort();
+
+            assert_eq!(
+                changed,
+                expected
+                    .into_iter()
+                    .map(PackageName::from)
+                    .collect::<Vec<_>>(),
+                "{before:?} -> {after:?}"
+            );
+        }
+    }
+
+    // `overrides` is the lockfile's override map. `function_bind` and `inner`
+    // are the versions pnpm resolved after applying it.
+    fn pnpm_v9_lockfile_with_overrides(
+        overrides: &[(&str, &str)],
+        function_bind: &str,
+        inner: &str,
+    ) -> String {
+        let overrides = if overrides.is_empty() {
+            String::new()
+        } else {
+            let entries = overrides
+                .iter()
+                .map(|(selector, version)| format!("  {selector}: {version}\n"))
+                .collect::<String>();
+            format!("overrides:\n{entries}\n")
+        };
+        let function_bind_specifier = if function_bind == "1.1.1" {
+            "^1.1.1"
+        } else {
+            function_bind
+        };
+        format!(
+            r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+{overrides}importers:
+
+  .: {{}}
+
+  apps/a:
+    dependencies:
+      has-symbols:
+        specifier: ^1.0.3
+        version: 1.0.3
+
+  apps/b:
+    dependencies:
+      function-bind:
+        specifier: {function_bind_specifier}
+        version: {function_bind}
+
+packages:
+
+  function-bind@{function_bind}:
+    resolution: {{integrity: sha512-function-bind}}
+
+  has-symbols@1.0.3:
+    resolution: {{integrity: sha512-has-symbols}}
+
+  inner@{inner}:
+    resolution: {{integrity: sha512-inner}}
+
+snapshots:
+
+  function-bind@{function_bind}: {{}}
+
+  has-symbols@1.0.3:
+    dependencies:
+      inner: {inner}
+
+  inner@{inner}: {{}}
+"#
+        )
+    }
+
+    #[test]
+    fn pnpm_v9_overrides_only_affect_consumers() {
+        let base = pnpm_v9_lockfile_with_overrides(&[], "1.1.1", "1.0.0");
+        // (lockfile after the override change, expected changed workspaces): a
+        // scoped override of a direct dependency affects only that workspace,
+        // an override of a transitive dependency affects only the workspace
+        // that reaches it, and an override that changes no resolution affects
+        // nothing.
+        let cases = [
+            (
+                pnpm_v9_lockfile_with_overrides(&[("b>function-bind", "1.1.2")], "1.1.2", "1.0.0"),
+                vec!["b"],
+            ),
+            (
+                pnpm_v9_lockfile_with_overrides(&[("inner", "1.0.1")], "1.1.1", "1.0.1"),
+                vec!["a"],
+            ),
+            (
+                pnpm_v9_lockfile_with_overrides(&[("left-pad", "1.3.0")], "1.1.1", "1.0.0"),
+                vec![],
+            ),
+        ];
+
+        for (after, expected) in cases {
+            assert_eq!(
+                pnpm_v9_changed_packages(&base, &after),
+                expected
+                    .into_iter()
+                    .map(PackageName::from)
+                    .collect::<Vec<_>>(),
+                "{after}"
+            );
+        }
+    }
+
+    #[test]
+    fn pnpm_v9_override_rewritten_range_specifier_affects_consumer() {
+        let lockfile = |override_value: &str, version: &str, inner: &str| {
+            format!(
+                r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+overrides:
+  has-symbols@>=1 <1.2.0: {override_value}
+
+importers:
+
+  .: {{}}
+
+  apps/a:
+    dependencies:
+      has-symbols:
+        specifier: {override_value}
+        version: {version}
+
+  apps/b:
+    dependencies:
+      function-bind:
+        specifier: ^1.1.1
+        version: 1.1.1
+
+packages:
+
+  function-bind@1.1.1:
+    resolution: {{integrity: sha512-function-bind}}
+
+  has-symbols@{version}:
+    resolution: {{integrity: sha512-has-symbols}}
+
+  inner@{inner}:
+    resolution: {{integrity: sha512-inner}}
+
+snapshots:
+
+  function-bind@1.1.1: {{}}
+
+  has-symbols@{version}:
+    dependencies:
+      inner: {inner}
+
+  inner@{inner}: {{}}
+"#
+            )
+        };
+        let expected = vec![PackageName::from("a")];
+        assert_eq!(
+            pnpm_v9_changed_packages(
+                &lockfile("^1.2.0", "1.2.0", "1.0.0"),
+                &lockfile("^1.2.0", "1.2.0", "1.0.1")
+            ),
+            expected
+        );
+        assert_eq!(
+            pnpm_v9_changed_packages(
+                &lockfile("^1.2.0", "1.2.0", "1.0.0"),
+                &lockfile("^1.2.1", "1.2.1", "1.0.0")
+            ),
+            expected
+        );
+    }
+
+    // The workspaces `changed_packages_from_lockfile` reports, sorted, when the
+    // lockfile_aware_caching fixture's pnpm v9 lockfile changes from `before`
+    // to `after`.
+    fn pnpm_v9_changed_packages(before: &str, after: &str) -> Vec<PackageName> {
+        let tempdir = tempfile::tempdir().unwrap();
+        setup_lockfile_aware_fixture(tempdir.path(), "pnpm");
+        fs::write(
+            tempdir.path().join("package.json"),
+            r#"{"name": "monorepo", "packageManager": "pnpm@9.15.0"}"#,
+        )
+        .unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        let root_package_json = PackageJson::load(&root.join_component("package.json")).unwrap();
+
+        fs::write(tempdir.path().join("pnpm-lock.yaml"), before).unwrap();
+        let previous = PackageManager::Pnpm9
+            .read_lockfile(&root, &root_package_json)
+            .unwrap();
+
+        fs::write(tempdir.path().join("pnpm-lock.yaml"), after).unwrap();
+        let graph = build_lockfile_aware_graph(&root, PackageManager::Pnpm9);
+        assert!(
+            !graph.lockfile().unwrap().global_change(previous.as_ref()),
+            "override changes must not be global:\n{after}"
+        );
+        let names = |changes: Vec<ExternalDependencyChange>| {
+            let mut names = changes
+                .into_iter()
+                .map(|change| change.package.name)
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let changed = names(
+            graph
+                .changed_packages_from_lockfile(previous.as_ref())
+                .unwrap(),
+        );
+        // Comparing two refs' lockfiles directly must agree with comparing
+        // against the checkout.
+        let between_refs = names(
+            graph
+                .changed_packages_from_lockfile_snapshots(
+                    AnchoredSystemPath::new("pnpm-lock.yaml").unwrap(),
+                    before.as_bytes(),
+                    after.as_bytes(),
+                    |path| fs::read(path.as_std_path()).ok(),
+                )
+                .unwrap(),
+        );
+        assert_eq!(between_refs, changed, "comparing refs:\n{after}");
+        changed
+    }
+
+    // `a` reaches both `inner@1.0.0` and `inner@2.0.0` no matter which one
+    // `mid` gets, so moving `mid` between them leaves `a`'s package set as is.
+    // `b` reaches `inner` but not `mid`. `root` is the root importer's entry
+    // and `mid_dependency` is `mid`'s single dependency line.
+    fn pnpm_v9_lockfile_with_installed_override(
+        overrides: &str,
+        root: &str,
+        mid_dependency: &str,
+    ) -> String {
+        format!(
+            r#"lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+{overrides}importers:
+
+  .:{root}
+
+  apps/a:
+    dependencies:
+      has-symbols:
+        specifier: ^1.0.3
+        version: 1.0.3
+
+  apps/b:
+    dependencies:
+      function-bind:
+        specifier: ^1.1.1
+        version: 1.1.1
+
+packages:
+
+  function-bind@1.1.1:
+    resolution: {{integrity: sha512-function-bind}}
+
+  has-symbols@1.0.3:
+    resolution: {{integrity: sha512-has-symbols}}
+
+  inner@1.0.0:
+    resolution: {{integrity: sha512-inner-1}}
+
+  inner@2.0.0:
+    resolution: {{integrity: sha512-inner-2}}
+
+  mid@1.0.0:
+    resolution: {{integrity: sha512-mid}}
+
+  other@1.0.0:
+    resolution: {{integrity: sha512-other}}
+
+snapshots:
+
+  function-bind@1.1.1:
+    dependencies:
+      inner: 1.0.0
+
+  has-symbols@1.0.3:
+    dependencies:
+      inner: 1.0.0
+      mid: 1.0.0
+      other: 1.0.0
+
+  inner@1.0.0: {{}}
+
+  inner@2.0.0: {{}}
+
+  mid@1.0.0:
+    dependencies:
+      {mid_dependency}
+
+  other@1.0.0:
+    dependencies:
+      inner: 2.0.0
+"#
+        )
+    }
+
+    #[test]
+    fn pnpm_v9_override_to_installed_version_affects_consumers() {
+        let lockfile = pnpm_v9_lockfile_with_installed_override;
+        let no_root = " {}";
+        let root_with_has_symbols = "\n    devDependencies:\n      has-symbols:\n        \
+                                     specifier: ^1.0.3\n        version: 1.0.3";
+        // (lockfile before, lockfile after the override change, expected
+        // changed workspaces): a scoped override that rewires `mid` to an
+        // installed `inner` affects the workspace that reaches `mid`, also
+        // when the root reaches it or the override is an `npm:` alias, and an
+        // unscoped override affects every workspace that reaches its target.
+        let cases = [
+            (
+                lockfile("", no_root, "inner: 1.0.0"),
+                lockfile(
+                    "overrides:\n  mid>inner: 2.0.0\n\n",
+                    no_root,
+                    "inner: 2.0.0",
+                ),
+                vec!["a"],
+            ),
+            (
+                lockfile("", root_with_has_symbols, "inner: 1.0.0"),
+                lockfile(
+                    "overrides:\n  mid>inner: 2.0.0\n\n",
+                    root_with_has_symbols,
+                    "inner: 2.0.0",
+                ),
+                vec!["a"],
+            ),
+            (
+                lockfile(
+                    "overrides:\n  mid>alias: npm:inner@1.0.0\n\n",
+                    no_root,
+                    "alias: inner@1.0.0",
+                ),
+                lockfile(
+                    "overrides:\n  mid>alias: npm:inner@2.0.0\n\n",
+                    no_root,
+                    "alias: inner@2.0.0",
+                ),
+                vec!["a"],
+            ),
+            (
+                lockfile("", no_root, "inner: 1.0.0"),
+                lockfile(
+                    "overrides:\n  '@scope/x@^1>mid@>=1': 1.0.0\n  function-bind@^1: 1.1.1\n\n",
+                    no_root,
+                    "inner: 1.0.0",
+                ),
+                vec!["b"],
+            ),
+        ];
+        for (before, after, expected) in cases {
+            let expected = expected
+                .into_iter()
+                .map(PackageName::from)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                pnpm_v9_changed_packages(&before, &after),
+                expected,
+                "{after}"
+            );
+            assert_eq!(
+                pnpm_v9_changed_packages(&after, &before),
+                expected,
+                "{after}"
             );
         }
     }
@@ -2645,7 +3508,7 @@ mod test {
             .expect("cached reverse index should resolve key:a");
         let second_elapsed = start.elapsed();
 
-        assert!(std::ptr::eq(first, second));
+        assert!(Arc::ptr_eq(&first, &second));
         assert!(
             second_elapsed * 10 < first_elapsed.max(std::time::Duration::from_micros(50)),
             "cached reverse-index lookup should be much cheaper than the first build \
@@ -4010,14 +4873,128 @@ version = "0.1.0"
         assert_eq!(root_context.repository_root(), root.as_ref());
     }
 
-    /// A crate and a JS package sharing a name is a hard error, like any
-    /// other duplicate package name.
+    /// A Cargo.lock change is attributed to the crates whose external closure
+    /// changed, the same way JavaScript and uv lockfile changes are, instead of
+    /// failing detection and marking every package changed.
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_cargo_js_name_collision_hard_errors() {
+    async fn test_cargo_lockfile_change_affects_only_crates_whose_closure_changed() {
+        let (_tmp, root) = canonical_tempdir();
+        let write = |rel: &[&str], contents: &str| {
+            let path = root.join_components(rel);
+            std::fs::create_dir_all(path.parent().unwrap().as_std_path()).unwrap();
+            std::fs::write(path.as_std_path(), contents).unwrap();
+        };
+        write(
+            &["Cargo.toml"],
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \
+             \"2\"\n\n[workspace.metadata]\nname = \"acme\"\n",
+        );
+        for (name, dependency) in [("app", "reg-a"), ("lib", "reg-b")] {
+            write(
+                &["crates", name, "Cargo.toml"],
+                &format!(
+                    "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \
+                     \"2021\"\n\n[dependencies]\n{dependency} = \"1\"\n"
+                ),
+            );
+            write(&["crates", name, "src", "lib.rs"], "");
+        }
+        let lockfile = |reg_a_version: &str| {
+            format!(
+                r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["reg-a"]
+
+[[package]]
+name = "lib"
+version = "0.1.0"
+dependencies = ["reg-b"]
+
+[[package]]
+name = "reg-a"
+version = "{reg_a_version}"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "reg-a-{reg_a_version}"
+
+[[package]]
+name = "reg-b"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "reg-b-1.0.0"
+"#
+            )
+        };
+        let initial_lock = lockfile("1.0.0");
+        let lock_path = AnchoredSystemPathBuf::from_raw("Cargo.lock").unwrap();
+
+        let classify = |current: String| {
+            let root = root.clone();
+            let lock_path = lock_path.clone();
+            let previous_contents = initial_lock.as_bytes().to_vec();
+            async move {
+                root.join_component("Cargo.lock")
+                    .create_with_contents(&current)
+                    .unwrap();
+                let graph = PackageGraph::builder_optional(&root, None)
+                    .with_contributor(
+                        crate::cargo::CargoContributor::new_without_external_dependencies(
+                            root.clone(),
+                        ),
+                    )
+                    .build()
+                    .await
+                    .unwrap();
+                let detector =
+                    GlobalDepsPackageChangeMapper::new(&graph, std::iter::empty::<&str>()).unwrap();
+                ChangeMapper::new(&graph, Vec::new(), detector)
+                    .changed_packages(
+                        HashSet::from([lock_path.clone()]),
+                        LockfileContents::Changed(vec![ChangedResolutionFile {
+                            path: lock_path,
+                            previous_contents,
+                        }]),
+                    )
+                    .unwrap()
+            }
+        };
+        let changed_names = |changes: PackageChanges| match changes {
+            PackageChanges::Some(changes) => changes
+                .into_keys()
+                .map(|package| package.name)
+                .collect::<HashSet<_>>(),
+            PackageChanges::All(reason) => {
+                panic!("a Cargo.lock change must not invalidate every package: {reason:?}")
+            }
+        };
+
+        let comment_only = changed_names(classify(format!("{initial_lock}\n# comment\n")).await);
+        assert_eq!(
+            comment_only,
+            HashSet::from([PackageName::Root]),
+            "a Cargo.lock edit that changes no closure affects no crate"
+        );
+
+        let upgraded = changed_names(classify(lockfile("1.0.1")).await);
+        assert!(upgraded.contains(&PackageName::from("app")), "{upgraded:?}");
+        assert!(
+            upgraded.contains(&PackageName::from("acme")),
+            "the workspace aggregate depends on every crate: {upgraded:?}"
+        );
+        assert!(
+            !upgraded.contains(&PackageName::from("lib")),
+            "lib's closure did not change: {upgraded:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cargo_and_javascript_keep_separate_dependency_graphs() {
         let (_tmp, root) = canonical_tempdir();
         write_cargo_workspace_fixture(&root);
 
-        let result = PackageGraph::builder(
+        let graph = PackageGraph::builder(
             &root,
             PackageJson::from_value(json!({ "name": "root" })).unwrap(),
         )
@@ -4026,20 +5003,49 @@ version = "0.1.0"
             let mut map = HashMap::new();
             map.insert(
                 root.join_components(&["js-app", "package.json"]),
-                PackageJson::from_value(json!({ "name": "app" })).unwrap(),
+                PackageJson::from_value(json!({ "name": "app", "dependencies": {"lib-a": "*"} }))
+                    .unwrap(),
+            );
+            map.insert(
+                root.join_components(&["js-lib", "package.json"]),
+                PackageJson::from_value(json!({ "name": "lib-a", "version": "1.0.0" })).unwrap(),
             );
             map
         }))
         .with_lockfile(Some(Box::new(MockLockfile {})))
         .with_cargo()
         .build()
-        .await;
-
-        let err = result.expect_err("cross-toolchain name collision must error");
-        assert!(
-            err.to_string().contains("app"),
-            "error should name the colliding package: {err}"
+        .await
+        .unwrap();
+        let app = PackageName::from("rust:app");
+        let context = graph.package_task_context(&app).unwrap();
+        assert_eq!(
+            context.native_tasks().get("build").unwrap().display(),
+            Some("cargo build --package=app --locked")
         );
+        assert_eq!(
+            graph
+                .filtering_relationships()
+                .transitive_dependencies(&PackageName::from("javascript:app"))
+                .unwrap(),
+            [PackageName::from("javascript:lib-a")]
+        );
+        assert_eq!(
+            graph
+                .filtering_relationships()
+                .transitive_dependencies(&app)
+                .unwrap(),
+            [PackageName::from("lib-b"), PackageName::from("rust:lib-a")]
+        );
+        assert!(graph.package_resolution_states().contains_key("rust:app"));
+        let plan = graph
+            .prune_plan(
+                &crate::prune_knowledge::CARGO_PRUNE_DOMAIN,
+                &["rust:app".into()],
+            )
+            .unwrap()
+            .unwrap();
+        assert!(plan.extra_packages.contains(&"rust:lib-a".to_owned()));
     }
 
     #[tokio::test]

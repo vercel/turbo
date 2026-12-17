@@ -1,5 +1,5 @@
 use tracing::{debug, trace};
-use turbopath::RelativeUnixPathBuf;
+use turbopath::{MAX_CONFIG_FILE_BYTES, RelativeUnixPathBuf, read_regular_file_bounded};
 
 use crate::{
     Error, GitHashes, GitRepo, OidHash,
@@ -20,11 +20,8 @@ pub struct RepoGitIndex {
     /// Sorted by path so per-package filtering can use binary-search range
     /// queries instead of linear scans.
     status_entries: Vec<RepoStatusEntry>,
-    /// Untracked symlinks discovered by the working-tree walk. Kept out of
-    /// `status_entries` so per-package hashing never attempts to hash them,
-    /// while dirty-hash provenance still reflects them (git tracks symlinks).
-    /// Only populated by [`Self::populate_untracked_for_prefixes`] /
-    /// [`Self::populate_all_untracked`].
+    /// Untracked symlink paths used by package hashing and dirty-hash
+    /// provenance.
     untracked_symlinks: Vec<RelativeUnixPathBuf>,
     unsupported_paths: Vec<UnsupportedGitPath>,
     untracked_entries_populated: bool,
@@ -91,7 +88,7 @@ impl RepoGitIndex {
     fn new_from_gix_index(git: &GitRepo) -> Result<Self, Error> {
         use rayon::prelude::*;
 
-        let git_dir = crate::worktree::resolve_git_dir(&git.root)?;
+        let git_dir = crate::worktree::resolve_git_dir(git.root())?;
         let index_path = git_dir.join_component("index");
 
         if !index_path.exists() {
@@ -155,6 +152,14 @@ impl RepoGitIndex {
 
         let attrs = git.git_attrs();
 
+        // On Windows a per-entry stat opens a handle to every tracked file
+        // (CreateFileW, a metadata query, and CloseHandle), which dominates this
+        // pass on NTFS. A directory listing returns every field gix's Windows
+        // `Stat` uses, so list each parent directory once instead. Entries a
+        // listing doesn't cover, or that don't match it, take the per-file path.
+        #[cfg(windows)]
+        let listed_stats = listed_stats(git.root(), &index);
+
         // Classify entries in parallel: stat each file, compare with index,
         // and carry the raw ObjectId (20 bytes, Copy) instead of a heap-allocated
         // hex String. Hex conversion uses a thread-local stack buffer to avoid
@@ -169,18 +174,28 @@ impl RepoGitIndex {
         let classified: Vec<Result<EntryClassification, Error>> = index
             .entries()
             .par_iter()
-            .filter(|e| !e.mode.is_submodule())
+            .enumerate()
+            .filter(|(_, e)| !e.mode.is_submodule())
             .map_init(
                 || attrs.map(|a| a.new_outcome()),
-                |attr_outcome, e| {
+                |attr_outcome, (_entry_index, e)| {
                     let path_bytes = e.path(&index);
                     let rel_path = match parse_git_path(path_bytes, "git index path")? {
                         Ok(path) => path,
                         Err(path) => return Ok(EntryClassification::Unsupported(path)),
                     };
+
+                    #[cfg(windows)]
+                    if let Some(fs_stat) = &listed_stats[_entry_index]
+                        && e.stat.matches(fs_stat, stat_opts)
+                        && !e.stat.is_racy(index_timestamp, stat_opts)
+                    {
+                        return clean_entry(e, rel_path);
+                    }
+
                     // Git index paths are normalized repo-relative paths, so avoid
                     // per-entry path_clean normalization before stat calls.
-                    let abs_path = git.root.join_unix_path_unchecked(&rel_path);
+                    let abs_path = git.root().join_unix_path_unchecked(&rel_path);
 
                     match gix_index::fs::Metadata::from_path_no_follow(abs_path.as_std_path()) {
                         Ok(fs_meta) => {
@@ -207,17 +222,7 @@ impl RepoGitIndex {
                                 ));
                             }
 
-                            let mut hex_buf = [0u8; 40];
-                            hex::encode_to_slice(e.id.as_bytes(), &mut hex_buf).map_err(|err| {
-                                Error::git_error(format!(
-                                    "failed to encode object id for {rel_path}: {err}"
-                                ))
-                            })?;
-                            Ok(EntryClassification::Clean {
-                                path: rel_path,
-                                oid: OidHash::from_hex_buf(hex_buf),
-                                diff_safe: DiffSafety::Safe,
-                            })
+                            clean_entry(e, rel_path)
                         }
                         Err(_) => Ok(EntryClassification::Deleted { path: rel_path }),
                     }
@@ -341,7 +346,7 @@ impl RepoGitIndex {
         let git1 = git.clone();
         let git2 = git.clone();
         let git3 = git.clone();
-        let walk_root = git.root.as_std_path().to_path_buf();
+        let walk_root = git.root().as_std_path().to_path_buf();
         let walk_prefixes: Vec<_> = prefixes.to_vec();
 
         let ls_tree_handle =
@@ -687,6 +692,13 @@ impl RepoGitIndex {
             }
         }
 
+        to_hash.extend(
+            self.untracked_symlinks
+                .iter()
+                .filter(|path| prefix_is_empty || path.as_str().starts_with(&range_start))
+                .cloned(),
+        );
+
         trace!(
             "filtered repo index for package: pkg_prefix={:?}, ls_tree_matched={}, \
              to_hash_count={}",
@@ -696,6 +708,19 @@ impl RepoGitIndex {
         );
 
         Ok((hashes, to_hash))
+    }
+
+    pub(crate) fn is_tracked(&self, path: &RelativeUnixPathBuf) -> bool {
+        if let Ok(idx) = self
+            .status_entries
+            .binary_search_by(|entry| entry.path.cmp(path))
+        {
+            let entry = &self.status_entries[idx];
+            return !entry.is_untracked && !entry.is_delete;
+        }
+        self.ls_tree_hashes
+            .binary_search_by(|(entry_path, _)| entry_path.cmp(path))
+            .is_ok()
     }
 
     /// Partition a set of existing git-root-relative file paths into:
@@ -740,9 +765,7 @@ impl RepoGitIndex {
 
 struct WalkedPaths {
     paths: Vec<RelativeUnixPathBuf>,
-    /// Untracked symlinks. Kept separate from `paths` because per-package
-    /// hashing intentionally ignores symlinks, while dirty-hash provenance
-    /// must still account for them (git treats symlinks as trackable).
+    /// Symlinks discovered without following their referents.
     symlink_paths: Vec<RelativeUnixPathBuf>,
     unsupported_paths: Vec<UnsupportedGitPath>,
 }
@@ -921,6 +944,24 @@ fn filter_untracked_from_candidates(
         .collect()
 }
 
+/// Feeds an ignore file's lines into `builder`, reading it through a
+/// regular-file, bounded reader instead of the builder's own `add`: the file
+/// comes from the checkout, so a committed link to a host stream is refused
+/// rather than read until memory runs out.
+fn add_gitignore_lines(builder: &mut ignore::gitignore::GitignoreBuilder, path: &std::path::Path) {
+    let Ok(contents) = read_regular_file_bounded(path, MAX_CONFIG_FILE_BYTES) else {
+        return;
+    };
+    for (i, line) in contents.lines().enumerate() {
+        let line = if i == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            line
+        };
+        let _ = builder.add_line(None, line);
+    }
+}
+
 /// Walk the working tree to find untracked files (files on disk that are
 /// not in the git index). Uses the `ignore` crate's parallel walker to
 /// respect .gitignore rules. Binary searches directly on the sorted
@@ -946,7 +987,7 @@ fn find_untracked_files(
 
     use ignore::WalkBuilder;
 
-    let root = std::sync::Arc::new(git.root.as_std_path().to_path_buf());
+    let root = std::sync::Arc::new(git.root().as_std_path().to_path_buf());
     let scope = std::sync::Arc::new(UntrackedScope::new(prefixes));
 
     // Pre-build gitignore matchers from all tracked .gitignore files.
@@ -1005,7 +1046,10 @@ fn find_untracked_files(
             // global and info/exclude rules
             let abs_path = root.join(s);
             if abs_path.exists() {
-                let _ = root_builder.add(&abs_path);
+                // The ignore file comes from the checkout, so it is read through
+                // a regular-file, bounded reader instead of `add`, which reads the
+                // path itself and would follow a link into a host stream.
+                add_gitignore_lines(&mut root_builder, &abs_path);
                 has_root_rules = true;
             }
         }
@@ -1022,7 +1066,7 @@ fn find_untracked_files(
                 }
                 let gi_dir = abs_path.parent()?;
                 let mut builder = ignore::gitignore::GitignoreBuilder::new(gi_dir);
-                let _ = builder.add(&abs_path);
+                add_gitignore_lines(&mut builder, &abs_path);
                 let gi = builder.build().ok()?;
                 if gi.is_empty() {
                     return None;
@@ -1518,6 +1562,104 @@ enum EntryClassification {
     Unsupported(UnsupportedGitPath),
 }
 
+/// Classifies an index entry whose working-tree stat matches the index.
+fn clean_entry(
+    entry: &gix_index::Entry,
+    rel_path: RelativeUnixPathBuf,
+) -> Result<EntryClassification, Error> {
+    let mut hex_buf = [0u8; 40];
+    hex::encode_to_slice(entry.id.as_bytes(), &mut hex_buf).map_err(|err| {
+        Error::git_error(format!("failed to encode object id for {rel_path}: {err}"))
+    })?;
+    Ok(EntryClassification::Clean {
+        path: rel_path,
+        oid: OidHash::from_hex_buf(hex_buf),
+        diff_safe: DiffSafety::Safe,
+    })
+}
+
+/// Working-tree stats for index entries, read from one listing of each parent
+/// directory, indexed like `index.entries()`. `None` means the listing didn't
+/// produce the entry (missing, renamed by case only, or unreadable directory),
+/// so the caller falls back to a per-file stat.
+#[cfg(windows)]
+fn listed_stats(
+    root: &turbopath::AbsoluteSystemPath,
+    index: &gix_index::File,
+) -> Vec<Option<gix_index::entry::Stat>> {
+    use std::collections::HashMap;
+
+    use rayon::prelude::*;
+
+    let entries = index.entries();
+    let mut by_dir: HashMap<&[u8], Vec<usize>> = HashMap::new();
+    for (i, entry) in entries.iter().enumerate() {
+        if entry.mode.is_submodule() {
+            continue;
+        }
+        let path: &[u8] = entry.path(index);
+        let dir = path
+            .iter()
+            .rposition(|&b| b == b'/')
+            .map_or(&path[..0], |slash| &path[..slash]);
+        by_dir.entry(dir).or_default().push(i);
+    }
+
+    let listed: Vec<(usize, gix_index::entry::Stat)> = by_dir
+        .par_iter()
+        .flat_map_iter(|(dir, indices)| {
+            let mut found = Vec::new();
+            let Ok(dir) = std::str::from_utf8(dir) else {
+                return found;
+            };
+            let abs_dir = root.as_std_path().join(dir.replace('/', "\\"));
+            let Ok(read_dir) = std::fs::read_dir(&abs_dir) else {
+                return found;
+            };
+            // `DirEntry::metadata` comes from the listing itself on Windows and,
+            // like `symlink_metadata`, describes links rather than their targets.
+            let listing: HashMap<std::ffi::OsString, gix_index::entry::Stat> = read_dir
+                .flatten()
+                .filter_map(|dir_entry| {
+                    let stat = listed_stat(&dir_entry.metadata().ok()?)?;
+                    Some((dir_entry.file_name(), stat))
+                })
+                .collect();
+            for &i in indices {
+                let path: &[u8] = entries[i].path(index);
+                let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
+                if let Ok(name) = std::str::from_utf8(name)
+                    && let Some(stat) = listing.get(std::ffi::OsStr::new(name))
+                {
+                    found.push((i, *stat));
+                }
+            }
+            found
+        })
+        .collect();
+
+    let mut stats = vec![None; entries.len()];
+    for (i, stat) in listed {
+        stats[i] = Some(stat);
+    }
+    stats
+}
+
+/// Mirrors `gix_index::entry::Stat::from_fs` on Windows, which only uses the
+/// last-write time, creation time, and size.
+#[cfg(windows)]
+fn listed_stat(metadata: &std::fs::Metadata) -> Option<gix_index::entry::Stat> {
+    Some(gix_index::entry::Stat {
+        mtime: metadata.modified().ok()?.try_into().ok()?,
+        ctime: metadata.created().ok()?.try_into().ok()?,
+        dev: 0,
+        ino: 0,
+        uid: 0,
+        gid: 0,
+        size: metadata.len() as u32,
+    })
+}
+
 /// Content-verify a stat-stale (or racy) index entry against its recorded
 /// oid. Returns `Clean` when the working-tree content still hashes to the
 /// index oid, `Modified` otherwise — including every case we can't verify
@@ -1647,10 +1789,7 @@ fn verify_candidate(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::{BTreeMap, HashMap},
-        sync::OnceLock,
-    };
+    use std::collections::{BTreeMap, HashMap};
 
     use tempfile::TempDir;
     use turbopath::{AbsoluteSystemPathBuf, RelativeUnixPathBuf};
@@ -1709,13 +1848,7 @@ mod tests {
 
     fn test_git_repo(root: &std::path::Path) -> GitRepo {
         let root = AbsoluteSystemPathBuf::try_from(root).unwrap();
-        GitRepo {
-            root: root.clone(),
-            bin: root,
-            attrs: OnceLock::new(),
-            github_actions_remote_base_ref_fallback: false,
-            slowest_files: None,
-        }
+        GitRepo::with_bin_and_root(root.clone(), root)
     }
 
     fn git(root: &std::path::Path, args: &[&str]) {
@@ -2538,5 +2671,51 @@ mod tests {
         index.populate_untracked_from_candidates(vec![path("pkg/new-c.ts")]);
         let (_, to_hash_after_second_populate) = index.get_package_hashes(&path("pkg")).unwrap();
         assert_eq!(to_hash_after_second_populate, to_hash);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod listed_stats_tests {
+    use super::*;
+    use crate::test_utils::{commit_all, init_repo, tmp_dir};
+
+    #[test]
+    fn listed_stats_match_per_file_stats() {
+        let (_tmp, root) = tmp_dir();
+        init_repo(&root);
+        root.join_component("root.txt")
+            .create_with_contents("root")
+            .unwrap();
+        root.join_components(&["a", "b"]).create_dir_all().unwrap();
+        root.join_components(&["a", "b", "nested.txt"])
+            .create_with_contents("nested")
+            .unwrap();
+        root.join_components(&["a", "sibling.txt"])
+            .create_with_contents("sibling")
+            .unwrap();
+        root.join_component("deleted.txt")
+            .create_with_contents("deleted")
+            .unwrap();
+        commit_all(&root);
+        root.join_component("deleted.txt").remove_file().unwrap();
+
+        let index = gix_index::File::at(
+            root.join_components(&[".git", "index"]).as_std_path(),
+            gix_index::hash::Kind::Sha1,
+            true,
+            gix_index::decode::Options::default(),
+        )
+        .unwrap();
+        let listed = listed_stats(&root, &index);
+        assert_eq!(listed.len(), index.entries().len());
+        for (entry, listed) in index.entries().iter().zip(&listed) {
+            let rel = std::str::from_utf8(entry.path(&index)).unwrap();
+            let abs = root.as_std_path().join(rel.replace('/', "\\"));
+            let per_file = gix_index::fs::Metadata::from_path_no_follow(&abs)
+                .ok()
+                .map(|meta| gix_index::entry::Stat::from_fs(&meta).unwrap());
+            assert_eq!(*listed, per_file, "{rel}");
+        }
+        assert_eq!(listed.iter().filter(|stat| stat.is_none()).count(), 1);
     }
 }

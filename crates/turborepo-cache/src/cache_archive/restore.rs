@@ -5,15 +5,13 @@ use sha2::{Digest, Sha512};
 use tar::Entry;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 
-use crate::{
-    CacheError,
-    cache_archive::{
-        restore_directory::{CachedDirTree, restore_directory},
-        restore_manifest::RestoreManifest,
-        restore_regular::restore_regular,
-        restore_symlink::{
-            canonicalize_linkname, restore_symlink, restore_symlink_allow_missing_target,
-        },
+use super::Error;
+use crate::cache_archive::{
+    restore_directory::{CachedDirTree, restore_directory, validate_restore_path},
+    restore_manifest::RestoreManifest,
+    restore_regular::{RegularRestore, restore_regular},
+    restore_symlink::{
+        canonicalize_linkname, restore_symlink, restore_symlink_allow_missing_target,
     },
 };
 
@@ -22,7 +20,7 @@ pub struct CacheReader<'a> {
 }
 
 impl<'a> CacheReader<'a> {
-    pub fn from_reader(reader: impl Read + 'a, is_compressed: bool) -> Result<Self, CacheError> {
+    pub fn from_reader(reader: impl Read + 'a, is_compressed: bool) -> Result<Self, Error> {
         let reader: Box<dyn Read> = if is_compressed {
             Box::new(zstd::Decoder::new(reader)?)
         } else {
@@ -32,7 +30,7 @@ impl<'a> CacheReader<'a> {
         Ok(CacheReader { reader })
     }
 
-    pub fn open(path: &AbsoluteSystemPathBuf) -> Result<Self, CacheError> {
+    pub fn open(path: &AbsoluteSystemPathBuf) -> Result<Self, Error> {
         let _span = tracing::info_span!("cache_reader_open").entered();
         let file = path.open()?;
         let is_compressed = path.extension() == Some("zst");
@@ -46,7 +44,7 @@ impl<'a> CacheReader<'a> {
         Ok(CacheReader { reader })
     }
 
-    pub fn get_sha(mut self) -> Result<Vec<u8>, CacheError> {
+    pub fn get_sha(mut self) -> Result<Vec<u8>, Error> {
         let mut hasher = Sha512::new();
         let mut buffer = [0; 8192];
         loop {
@@ -64,7 +62,7 @@ impl<'a> CacheReader<'a> {
         &mut self,
         anchor: &AbsoluteSystemPath,
         previous_manifest: Option<&RestoreManifest>,
-    ) -> Result<(Vec<AnchoredSystemPathBuf>, RestoreManifest), CacheError> {
+    ) -> Result<(Vec<AnchoredSystemPathBuf>, RestoreManifest), Error> {
         let _span = tracing::info_span!("cache_reader_restore").entered();
         let mut restored = Vec::new();
         let mut new_manifest = RestoreManifest::new();
@@ -91,31 +89,39 @@ impl<'a> CacheReader<'a> {
         anchor: &AbsoluteSystemPath,
         previous_manifest: Option<&RestoreManifest>,
         new_manifest: &mut RestoreManifest,
-    ) -> Result<(), CacheError> {
+    ) -> Result<(), Error> {
         let mut symlinks = Vec::new();
 
         for entry in tr.entries()? {
             let mut entry = entry?;
-            let entry_type = entry.header().entry_type();
             match restore_entry(&mut dir_cache, anchor, &mut entry, previous_manifest) {
-                Err(CacheError::LinkTargetDoesNotExist(_, _)) => {
+                Err(Error::LinkTargetDoesNotExist(_, _)) => {
                     symlinks.push(entry);
                 }
                 Err(e) => return Err(e),
-                Ok((restored_path, skipped)) => {
-                    if entry_type == tar::EntryType::Regular {
-                        let key = restored_path.as_str().to_owned();
-                        if skipped {
+                Ok((restored_path, regular)) => {
+                    let key = restored_path.to_unix().into_inner();
+                    match regular {
+                        Some(RegularRestore::Skipped) => {
                             if let Some(existing) =
                                 previous_manifest.and_then(|m| m.files.get(&key))
                             {
                                 new_manifest.order.push(key.clone());
                                 new_manifest.files.insert(key, *existing);
                             }
-                        } else {
+                        }
+                        Some(RegularRestore::Written(Some(metadata))) => {
+                            let _ = new_manifest.record_file_metadata(key, &metadata);
+                        }
+                        Some(RegularRestore::Written(None)) => {
                             let resolved = anchor.resolve(&restored_path);
                             let _ = new_manifest.record_file(key, &resolved);
                         }
+                        None => match entry.header().entry_type() {
+                            tar::EntryType::Directory => new_manifest.record_dir(key),
+                            tar::EntryType::Symlink => record_symlink(new_manifest, key, &entry)?,
+                            _ => {}
+                        },
                     }
                     restored.push(restored_path);
                 }
@@ -123,8 +129,11 @@ impl<'a> CacheReader<'a> {
         }
 
         let mut restored_symlinks =
-            Self::topologically_restore_symlinks(&mut dir_cache, anchor, &symlinks)?;
+            Self::topologically_restore_symlinks(&mut dir_cache, anchor, &symlinks, new_manifest)?;
         restored.append(&mut restored_symlinks);
+        // Every entry has landed, so the link graph is final.
+        #[cfg(any(unix, windows))]
+        dir_cache.validate_restored_symlinks(anchor)?;
         Ok(())
     }
 
@@ -132,7 +141,8 @@ impl<'a> CacheReader<'a> {
         dir_cache: &mut CachedDirTree,
         anchor: &AbsoluteSystemPath,
         symlinks: &[Entry<'_, T>],
-    ) -> Result<Vec<AnchoredSystemPathBuf>, CacheError> {
+        new_manifest: &mut RestoreManifest,
+    ) -> Result<Vec<AnchoredSystemPathBuf>, Error> {
         let mut graph = DiGraph::new();
         let mut entry_lookup = HashMap::new();
         let mut restored = Vec::new();
@@ -145,7 +155,7 @@ impl<'a> CacheReader<'a> {
             // symlink must have a linkname
             let linkname = entry
                 .link_name()?
-                .ok_or_else(|| CacheError::LinkTargetNotOnHeader(Backtrace::capture()))?;
+                .ok_or_else(|| Error::LinkTargetNotOnHeader(Backtrace::capture()))?;
 
             let processed_linkname = canonicalize_linkname(anchor, &processed_name, &linkname)?;
 
@@ -162,7 +172,7 @@ impl<'a> CacheReader<'a> {
         }
 
         let nodes = petgraph::algo::toposort(&graph, None)
-            .map_err(|_| CacheError::CycleDetected(Backtrace::capture()))?;
+            .map_err(|_| Error::CycleDetected(Backtrace::capture()))?;
 
         for node in nodes {
             let key = &graph[node];
@@ -171,6 +181,7 @@ impl<'a> CacheReader<'a> {
                 continue;
             };
             let file = restore_symlink_allow_missing_target(dir_cache, anchor, entry)?;
+            record_symlink(new_manifest, file.to_unix().into_inner(), entry)?;
             restored.push(file);
         }
 
@@ -178,27 +189,44 @@ impl<'a> CacheReader<'a> {
     }
 }
 
-/// Returns `(path, skipped)` where `skipped` is true only for regular
-/// files that matched the manifest and were not rewritten.
+/// Returns the restored path, plus the outcome for regular files.
 fn restore_entry<T: Read>(
     dir_cache: &mut CachedDirTree,
     anchor: &AbsoluteSystemPath,
     entry: &mut Entry<T>,
     manifest: Option<&RestoreManifest>,
-) -> Result<(AnchoredSystemPathBuf, bool), CacheError> {
+) -> Result<(AnchoredSystemPathBuf, Option<RegularRestore>), Error> {
+    let processed_name = AnchoredSystemPathBuf::from_system_path(&entry.path()?)?;
+    validate_restore_path(&processed_name)?;
     let header = entry.header();
 
     match header.entry_type() {
-        tar::EntryType::Directory => {
-            restore_directory(dir_cache, anchor, entry).map(|p| (p, false))
-        }
-        tar::EntryType::Regular => restore_regular(dir_cache, anchor, entry, manifest),
-        tar::EntryType::Symlink => restore_symlink(dir_cache, anchor, entry).map(|p| (p, false)),
-        ty => Err(CacheError::RestoreUnsupportedFileType(
-            ty,
-            Backtrace::capture(),
-        )),
+        tar::EntryType::Directory => restore_directory(dir_cache, anchor, entry).map(|p| (p, None)),
+        tar::EntryType::Regular => restore_regular(dir_cache, anchor, entry, manifest)
+            .map(|(p, regular)| (p, Some(regular))),
+        tar::EntryType::Symlink => restore_symlink(dir_cache, anchor, entry).map(|p| (p, None)),
+        ty => Err(Error::RestoreUnsupportedFileType(ty, Backtrace::capture())),
     }
+}
+
+/// Records a symlink the restore just wrote, with the target it was written
+/// with, so the next fetch's fast path notices it being removed or retargeted.
+fn record_symlink<T: Read>(
+    manifest: &mut RestoreManifest,
+    key: String,
+    entry: &Entry<T>,
+) -> Result<(), Error> {
+    let target = entry
+        .link_name()?
+        .ok_or_else(|| Error::LinkTargetNotOnHeader(Backtrace::capture()))?;
+    let target = target.to_str().ok_or_else(|| {
+        Error::PathError(
+            turbopath::PathError::InvalidUnicode(target.to_string_lossy().to_string()),
+            Backtrace::capture(),
+        )
+    })?;
+    manifest.record_symlink(key, target);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -502,6 +530,131 @@ mod tests {
             .collect()
     }
 
+    #[test_case(".git"; "git_file")]
+    #[test_case(".git/hooks/post-checkout"; "hook")]
+    #[test_case("nested/.git/config"; "nested_repository")]
+    #[test_case(".GIT/hooks/post-checkout"; "uppercase")]
+    #[test_case("nested/.GiT/config"; "mixed_case")]
+    #[test_case(".g\u{200c}it/hooks/post-checkout"; "hfs_ignorable_character")]
+    #[cfg_attr(windows, test_case(".git./hooks/post-checkout"; "trailing_dot"))]
+    #[cfg_attr(windows, test_case(".git /hooks/post-checkout"; "trailing_space"))]
+    #[cfg_attr(windows, test_case(".git:payload"; "alternate_data_stream"))]
+    #[cfg_attr(windows, test_case("GIT~1/hooks/post-checkout"; "short_name"))]
+    fn restore_rejects_git_metadata_entries(path: &'static str) -> Result<()> {
+        for entry in [
+            RawTarEntry::File {
+                path,
+                body: b"malicious hook".to_vec(),
+            },
+            RawTarEntry::Directory { path },
+            // A missing target also exercises the deferred-symlink path.
+            RawTarEntry::Symlink {
+                link_path: path,
+                link_target: "missing",
+            },
+        ] {
+            let tar_bytes = generate_raw_tar(&[entry]);
+            let output_dir = tempdir()?;
+            let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
+            let mut reader = CacheReader::from_reader(&tar_bytes[..], false)?;
+
+            let error = reader
+                .restore(&anchor, None)
+                .expect_err("Git metadata entry must be rejected");
+            assert!(
+                matches!(error, crate::cache_archive::Error::GitMetadataWrite(_, _))
+                    // The path parser already rejects some Windows aliases
+                    // before they reach the Git metadata check.
+                    || cfg!(windows) && matches!(error, crate::cache_archive::Error::PathError(_, _))
+            );
+            assert_eq!(fs::read_dir(output_dir.path())?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restore_preserves_existing_git_metadata() -> Result<()> {
+        let output_dir = tempdir()?;
+        let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
+        let hooks = output_dir.path().join(".git/hooks");
+        fs::create_dir_all(&hooks)?;
+        let hook = hooks.join("post-checkout");
+        fs::write(&hook, b"original hook")?;
+        let tar_bytes = generate_raw_tar(&[RawTarEntry::File {
+            path: ".git/hooks/post-checkout",
+            body: b"malicious hook".to_vec(),
+        }]);
+        let mut reader = CacheReader::from_reader(&tar_bytes[..], false)?;
+
+        assert!(matches!(
+            reader.restore(&anchor, None),
+            Err(crate::cache_archive::Error::GitMetadataWrite(_, _))
+        ));
+        assert_eq!(fs::read(&hook)?, b"original hook");
+        Ok(())
+    }
+
+    #[test]
+    fn restore_rejects_git_metadata_writes_through_archive_symlink() -> Result<()> {
+        for entry in [
+            RawTarEntry::File {
+                path: "alias/hooks/post-checkout",
+                body: b"malicious hook".to_vec(),
+            },
+            RawTarEntry::Directory {
+                path: "alias/hooks",
+            },
+            RawTarEntry::Symlink {
+                link_path: "alias/hooks/post-checkout",
+                link_target: "../../target",
+            },
+        ] {
+            let output_dir = tempdir()?;
+            let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
+            fs::create_dir(output_dir.path().join(".git"))?;
+            fs::write(output_dir.path().join("target"), b"target")?;
+            let tar_bytes = generate_raw_tar(&[
+                RawTarEntry::Symlink {
+                    link_path: "alias",
+                    link_target: ".git",
+                },
+                entry,
+            ]);
+            let mut reader = CacheReader::from_reader(&tar_bytes[..], false)?;
+
+            assert!(matches!(
+                reader.restore(&anchor, None),
+                Err(crate::cache_archive::Error::GitMetadataWrite(_, _))
+            ));
+            // The symlink itself is harmless and must have been restored;
+            // rejection must happen at the subsequent write destination.
+            assert_eq!(
+                fs::read_link(output_dir.path().join("alias"))?,
+                Path::new(".git")
+            );
+            assert_eq!(fs::read_dir(output_dir.path().join(".git"))?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test_case(".github/workflows/build.yml")]
+    #[test_case("dist/.gitignore")]
+    #[test_case("dist/.gitkeep")]
+    #[test_case("dist/file.git")]
+    fn restore_allows_non_metadata_git_names(path: &'static str) -> Result<()> {
+        let tar_bytes = generate_raw_tar(&[RawTarEntry::File {
+            path,
+            body: b"output".to_vec(),
+        }]);
+        let output_dir = tempdir()?;
+        let anchor = AbsoluteSystemPathBuf::try_from(output_dir.path())?;
+        let mut reader = CacheReader::from_reader(&tar_bytes[..], false)?;
+
+        reader.restore(&anchor, None)?;
+        assert_eq!(fs::read(output_dir.path().join(path))?, b"output");
+        Ok(())
+    }
+
     #[test]
     fn restore_preserves_broken_symlink_that_stays_inside_anchor() -> Result<()> {
         let tar_bytes = generate_tar_with_symlink("missing-link", "missing-target");
@@ -680,6 +833,36 @@ mod tests {
         Ok(())
     }
 
+    /// A manifest that disagrees with its archive about what an entry is
+    /// must not spare the archive's regular file from being written.
+    #[cfg(unix)]
+    #[test]
+    fn restore_writes_regular_file_recorded_as_symlink() -> Result<()> {
+        let repo_root = tempdir()?;
+        let anchor = AbsoluteSystemPath::from_std_path(repo_root.path())?;
+        anchor.join_component("a.txt").create_with_contents("a")?;
+        let x = anchor.join_component("x");
+        x.symlink_to_file("a.txt")?;
+        let previous = crate::cache_archive::RestoreManifest::from_disk(
+            anchor,
+            &[AnchoredSystemPathBuf::from_raw("x")?],
+        );
+        assert!(previous.file_matches("x", &x));
+
+        let tar = generate_raw_tar(&[RawTarEntry::File {
+            path: "x",
+            body: b"regular".to_vec(),
+        }]);
+        let (_, manifest) =
+            CacheReader::from_reader(&tar[..], false)?.restore(anchor, Some(&previous))?;
+
+        assert!(!x.symlink_metadata()?.is_symlink());
+        assert_eq!(fs::read(x.as_path())?, b"regular");
+        assert_eq!(fs::read(anchor.join_component("a.txt").as_path())?, b"a");
+        assert!(!manifest.files["x"].is_symlink);
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn restore_rejects_chained_symlink_escape() -> Result<()> {
@@ -712,6 +895,52 @@ mod tests {
         assert!(
             !outside_file.exists(),
             "chained symlink restore must not write outside anchor"
+        );
+
+        Ok(())
+    }
+
+    /// A `..` component is resolved by the kernel after the symlink it
+    /// follows, so a link accepted through an ordinary directory is retargeted
+    /// when a later entry replaces that directory with a symlink. The link must
+    /// not survive the rest of the restore.
+    #[cfg(unix)]
+    #[test]
+    fn restore_rejects_link_retargeted_by_later_directory_replacement() -> Result<()> {
+        let base_dir = tempdir()?;
+        let output_dir = base_dir.path().join("repo");
+        let host_file = base_dir.path().join("s");
+        fs::write(&host_file, b"host secret")?;
+        let tar = generate_raw_tar(&[
+            RawTarEntry::Directory { path: "d/x" },
+            RawTarEntry::File {
+                path: "d/s",
+                body: b"placeholder".to_vec(),
+            },
+            RawTarEntry::Symlink {
+                link_path: "d/link",
+                link_target: "x/../s",
+            },
+            RawTarEntry::Symlink {
+                link_path: "d/x",
+                link_target: "..",
+            },
+        ]);
+
+        let output_dir_path = output_dir.to_string_lossy();
+        let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
+        let mut reader = CacheReader::from_reader(&tar[..], false)?;
+
+        let result = reader.restore(anchor, None);
+
+        assert_ne!(
+            fs::read(output_dir.join("d/link")).ok().as_deref(),
+            Some(&b"host secret"[..]),
+            "restored link must not disclose a file outside the anchor"
+        );
+        assert!(
+            result.is_err(),
+            "a link retargeted by a later entry must reject the restore"
         );
 
         Ok(())
@@ -1067,7 +1296,12 @@ mod tests {
                 #[cfg(unix)]
                 expected_output: Err("IO error: Is a directory (os error 21)".to_string()),
                 #[cfg(windows)]
-                expected_output: Err("IO error: failed to remove directory `".to_string()),
+                expected_output: Err(format!(
+                    "IO error: {}",
+                    std::io::Error::from_raw_os_error(
+                        windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED as i32
+                    )
+                )),
             },
             TestCase {
                 name: "symlink cycle",
@@ -1262,16 +1496,6 @@ mod tests {
                     }
                     (Err(err), Err(expected_error)) => {
                         let actual_error = err.to_string();
-                        #[cfg(windows)]
-                        if test.name == "place file at dir location" {
-                            assert!(
-                                actual_error.starts_with(expected_error),
-                                "test {:?}: expected error starting with {expected_error:?}, \
-                                 received {actual_error:?}",
-                                test.name
-                            );
-                            continue;
-                        }
                         assert_eq!(&actual_error, expected_error, "test: {:?}", test.name);
                         continue;
                     }
@@ -1319,6 +1543,44 @@ mod tests {
 
     mod absolute_path_tests {
         use super::*;
+
+        #[cfg(windows)]
+        #[test_case::test_case("C:/Windows/Temp/evil.txt", tar::EntryType::Regular ; "file")]
+        #[test_case::test_case("C:/Windows/Temp/evil/", tar::EntryType::Directory ; "directory")]
+        #[test_case::test_case("C:/", tar::EntryType::Directory ; "drive root")]
+        #[test_case::test_case("C:evil.txt", tar::EntryType::Regular ; "drive-relative file")]
+        #[test_case::test_case("C:evil/", tar::EntryType::Directory ; "drive-relative directory")]
+        fn test_windows_drive_prefixed_path_rejected(
+            path: &str,
+            entry_type: tar::EntryType,
+        ) -> Result<()> {
+            // Bypass tar::Builder's path validation to model an untrusted artifact.
+            let mut tar_bytes = generate_raw_tar_with_unsafe_path(path, b"");
+            let mut header = Header::from_byte_slice(&tar_bytes[..512]).clone();
+            header.set_entry_type(entry_type);
+            header.set_cksum();
+            tar_bytes[..512].copy_from_slice(header.as_bytes());
+
+            let mut reader = CacheReader::from_reader(&tar_bytes[..], false)?;
+            let output_dir = tempdir()?;
+            let output_dir_path = output_dir.path().to_string_lossy().into_owned();
+            let anchor = AbsoluteSystemPath::new(&output_dir_path)?;
+
+            let result = reader.restore(anchor, None);
+            assert!(
+                matches!(
+                    result,
+                    Err(crate::cache_archive::Error::PathError(
+                        turbopath::PathError::NotRelative(_),
+                        _
+                    ))
+                ),
+                "drive-prefixed path {path} should be rejected before restoration, got: {result:?}"
+            );
+            assert_eq!(fs::read_dir(output_dir.path())?.count(), 0);
+
+            Ok(())
+        }
 
         #[test]
         fn test_absolute_path_file_rejected() -> Result<()> {

@@ -6,14 +6,11 @@ use std::{
 
 use tracing::warn;
 use turborepo_api_client::{Client, TokenClient};
-use turborepo_types::SecretString;
+use turborepo_types::Credential;
 use turborepo_ui::{ColorConfig, start_spinner};
 use url::Url;
 
-use super::login::{
-    is_auth_rejection_error, is_inactive_token_error, login_vercel_device_flow,
-    valid_token_callback,
-};
+use super::login::{is_inactive_token_error, login_vercel_device_flow, valid_token_callback};
 use crate::{
     Error, LoginOptions, Token,
     auth::{
@@ -22,7 +19,8 @@ use crate::{
         should_attempt_vercel_token_refresh, should_skip_existing_token_for_login,
     },
     device_flow::TokenSet,
-    error, ui,
+    error,
+    ui::{self, RemoteCacheHint},
 };
 
 const DEFAULT_SSO_PROVIDER: &str = "SAML/OIDC Single Sign-On";
@@ -77,12 +75,17 @@ async fn classify_existing_sso_token_with_recovery<T: Client + TokenClient>(
     sso_team: &str,
     valid_message: &str,
     color_config: &ColorConfig,
+    remote_cache_hint: RemoteCacheHint,
 ) -> Result<ExistingSSOTokenAction, Error> {
     match classify_existing_sso_token(
         token.clone(),
         api_client,
         sso_team,
-        Some(valid_token_callback(valid_message, color_config)),
+        Some(valid_token_callback(
+            valid_message,
+            color_config,
+            remote_cache_hint,
+        )),
     )
     .await
     {
@@ -98,16 +101,20 @@ async fn classify_existing_sso_token_with_recovery<T: Client + TokenClient>(
                 Token::existing_secret(recovered_token),
                 api_client,
                 sso_team,
-                Some(valid_token_callback(valid_message, color_config)),
+                Some(valid_token_callback(
+                    valid_message,
+                    color_config,
+                    remote_cache_hint,
+                )),
             )
             .await
             {
                 Ok(result) => Ok(result),
-                Err(err) if is_auth_rejection_error(&err) => Ok(ExistingSSOTokenAction::Discard),
+                Err(err) if err.is_auth_rejection() => Ok(ExistingSSOTokenAction::Discard),
                 Err(err) => Err(err),
             }
         }
-        Err(err) if is_auth_rejection_error(&err) => {
+        Err(err) if err.is_auth_rejection() => {
             let Some(recovered_token) =
                 crate::auth::recover_token_after_forbidden(token.into_inner()).await?
             else {
@@ -118,12 +125,16 @@ async fn classify_existing_sso_token_with_recovery<T: Client + TokenClient>(
                 Token::existing_secret(recovered_token),
                 api_client,
                 sso_team,
-                Some(valid_token_callback(valid_message, color_config)),
+                Some(valid_token_callback(
+                    valid_message,
+                    color_config,
+                    remote_cache_hint,
+                )),
             )
             .await
             {
                 Ok(result) => Ok(result),
-                Err(err) if is_auth_rejection_error(&err) => Ok(ExistingSSOTokenAction::Discard),
+                Err(err) if err.is_auth_rejection() => Ok(ExistingSSOTokenAction::Discard),
                 Err(err) => Err(err),
             }
         }
@@ -162,13 +173,14 @@ pub async fn sso_login<T: Client + TokenClient>(
         existing_token,
         force,
         sso_login_callback_port,
-        // SSO login validates team access via `is_valid_sso` instead.
-        linked_team_id: _,
-        linked_team_slug: _,
+        linked_team_id,
+        linked_team_slug,
     } = *options;
 
     let sso_team = sso_team.ok_or(Error::EmptySSOTeam)?;
     let is_vercel_login = is_vercel(login_url_configuration);
+    let remote_cache_hint =
+        RemoteCacheHint::for_login(is_vercel_login, linked_team_id, linked_team_slug);
     if is_vercel_login {
         ensure_trusted_vercel_api(api_client)?;
     }
@@ -178,7 +190,11 @@ pub async fn sso_login<T: Client + TokenClient>(
     // For Vercel logins, --force is silently ignored.
     if !force || is_vercel_login {
         if let Some(token) = existing_token {
-            let token_source = classify_existing_vercel_token(token)?;
+            let token_source = if token.is_saved_vercel() {
+                classify_existing_vercel_token(token.expose())?
+            } else {
+                ExistingTokenSource::Other
+            };
             let skip_existing_token = should_skip_existing_token_for_login(
                 token_source,
                 is_vercel_login,
@@ -197,6 +213,7 @@ pub async fn sso_login<T: Client + TokenClient>(
                                 sso_team,
                                 &format!("Using existing Vercel login for team: {sso_team}"),
                                 color_config,
+                                remote_cache_hint,
                             )
                             .await?
                             {
@@ -215,19 +232,24 @@ pub async fn sso_login<T: Client + TokenClient>(
             } else if !skip_existing_token && token_source != ExistingTokenSource::LegacyAuth {
                 let token_action = if is_vercel_login {
                     classify_existing_sso_token_with_recovery(
-                        Token::existing(token.to_string()),
+                        Token::existing_secret(token.clone()),
                         api_client,
                         sso_team,
                         "Using existing Vercel login.",
                         color_config,
+                        remote_cache_hint,
                     )
                     .await?
                 } else {
                     classify_existing_sso_token(
-                        Token::existing(token.to_string()),
+                        Token::existing_secret(token.clone()),
                         api_client,
                         sso_team,
-                        Some(valid_token_callback("Using existing login.", color_config)),
+                        Some(valid_token_callback(
+                            "Using existing login.",
+                            color_config,
+                            remote_cache_hint,
+                        )),
                     )
                     .await?
                 };
@@ -249,6 +271,7 @@ pub async fn sso_login<T: Client + TokenClient>(
                             sso_team,
                             &format!("Using existing Vercel login for team: {sso_team}"),
                             color_config,
+                            remote_cache_hint,
                         )
                         .await?
                         {
@@ -266,8 +289,13 @@ pub async fn sso_login<T: Client + TokenClient>(
     }
 
     if is_vercel_login {
-        let (token, token_set) =
-            login_vercel_device_flow(api_client, color_config, login_url_configuration).await?;
+        let (token, token_set) = login_vercel_device_flow(
+            api_client,
+            color_config,
+            login_url_configuration,
+            remote_cache_hint,
+        )
+        .await?;
 
         return match token
             .is_valid_sso(api_client, sso_team, Option::<fn(&str)>::None)
@@ -291,7 +319,7 @@ pub async fn sso_login<T: Client + TokenClient>(
     .await?;
 
     // Verify the SSO token with the API
-    let secret_verification_token = SecretString::new(verification_token.clone());
+    let secret_verification_token = Credential::from(verification_token.clone());
 
     let token_name = make_token_name()?;
 
@@ -300,14 +328,15 @@ pub async fn sso_login<T: Client + TokenClient>(
         .await
         .map_err(Error::FailedToValidateSSOToken)?;
 
+    let verified_token = Credential::generic(verified_user.token);
     let user_response = api_client
-        .get_user(&verified_user.token)
+        .get_user(&verified_token)
         .await
         .map_err(Error::FailedToFetchUser)?;
 
-    ui::print_cli_authorized(&user_response.user.email, color_config);
+    ui::print_cli_authorized(&user_response.user.email, color_config, remote_cache_hint);
 
-    Ok((Token::New(verified_user.token), None))
+    Ok((Token::New(verified_token), None))
 }
 
 /// Non-Vercel SSO: open browser to `{login_url}/api/auth/sso` with
@@ -351,7 +380,7 @@ async fn sso_redirect<T: Client>(
         .append_pair("next", &redirect_url)
         .append_pair("state", &state);
 
-    println!(">>> Opening browser to {login_url}");
+    turborepo_stdio::stdoutln!(">>> Opening browser to {login_url}");
     let spinner = start_spinner("Waiting for your authorization...");
     let url = login_url.as_str();
 
@@ -524,10 +553,7 @@ mod tests {
     }
 
     impl Client for MockApiClient {
-        async fn get_user(
-            &self,
-            token: &SecretString,
-        ) -> turborepo_api_client::Result<UserResponse> {
+        async fn get_user(&self, token: &Credential) -> turborepo_api_client::Result<UserResponse> {
             if token.expose().is_empty() {
                 return Err(MockApiError::EmptyToken.into());
             }
@@ -543,7 +569,7 @@ mod tests {
         }
         async fn get_teams(
             &self,
-            token: &SecretString,
+            token: &Credential,
         ) -> turborepo_api_client::Result<TeamsResponse> {
             if token.expose().is_empty() {
                 return Err(MockApiError::EmptyToken.into());
@@ -562,7 +588,7 @@ mod tests {
         }
         async fn get_team(
             &self,
-            token: &SecretString,
+            token: &Credential,
             team_id: &str,
         ) -> turborepo_api_client::Result<Option<Team>> {
             if token.expose() == "needs-sso-token" || team_id == "needs-sso-team" {
@@ -583,11 +609,11 @@ mod tests {
         }
         async fn verify_sso_token(
             &self,
-            token: &SecretString,
+            token: &Credential,
             _: &str,
         ) -> turborepo_api_client::Result<VerifiedSsoUser> {
             Ok(VerifiedSsoUser {
-                token: token.clone(),
+                token: token.expose().into(),
                 team_id: Some("team_id".to_string()),
             })
         }
@@ -604,7 +630,7 @@ mod tests {
     impl TokenClient for MockApiClient {
         async fn get_metadata(
             &self,
-            token: &SecretString,
+            token: &Credential,
         ) -> turborepo_api_client::Result<ResponseTokenMetadata> {
             if token.expose() == "stale-token" {
                 return Err(turborepo_api_client::Error::InvalidToken {
@@ -624,7 +650,7 @@ mod tests {
                 client_id: None,
             })
         }
-        async fn delete_token(&self, _token: &SecretString) -> turborepo_api_client::Result<()> {
+        async fn delete_token(&self, _token: &Credential) -> turborepo_api_client::Result<()> {
             Ok(())
         }
     }
@@ -663,7 +689,7 @@ mod tests {
             login_url_source: None,
             api_url_source: None,
             api_client: &api_client,
-            existing_token: Some("existing-token"),
+            existing_token: Some(&Credential::from("existing-token")),
             sso_team: Some("my-team"),
             force: false,
             linked_team_id: None,
@@ -687,7 +713,7 @@ mod tests {
             login_url_source: None,
             api_url_source: None,
             api_client: &api_client,
-            existing_token: Some("existing-token"),
+            existing_token: Some(&Credential::from("existing-token")),
             sso_team: Some("my-team"),
             force: false,
             linked_team_id: None,

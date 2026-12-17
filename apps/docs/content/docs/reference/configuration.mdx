@@ -43,7 +43,7 @@ Extend from the root `turbo.json` to create specific configuration for a package
 
 A list of globs that you want to include in all task hashes. **If any file matching these globs changes, all tasks will miss cache.** Globs are relative to the location of `turbo.json`.
 
-By default, the root `package.json`, lockfile, and source files in internal packages that the root package depends on are included in [the global hash](/docs/crafting-your-repository/caching#root-workspace-dependencies) and can't be ignored. Any added `globalDependencies` will also be included in the global hash.
+By default, the root `package.json`, lockfile, and source files in internal packages that the root package depends on are included in [the global hash](/docs/crafting-your-repository/caching#root-workspace-dependencies) and can't be ignored. Tasks in Rust, Python, and Go packages don't include the root package's internal or external dependencies. Any added `globalDependencies` will also be included in the global hash.
 
 <Callout type="error">
   Globs must be in the repository's source control root. Globs outside of the
@@ -117,19 +117,19 @@ When set to `true`, disables the update notification that appears when a new ver
 
 ### `agentGuidance`
 
-Default: `true`
+Default: `false`
 
-When an AI coding agent is detected, `turbo` maintains a managed block in the repository-root `AGENTS.md` that points to the documentation bundled with the installed `turbo` package. The guidance is refreshed before repository-scoped commands, and only Turborepo's own block is updated. Existing instructions and other tools' blocks are preserved.
+When an AI coding agent is detected, `turbo` can maintain a managed block in the repository-root `AGENTS.md` that points to the documentation bundled with the installed `turbo` package. The guidance is refreshed before repository-scoped commands, and only Turborepo's own block is updated. Existing instructions and other tools' blocks are preserved.
 
-This is a root-only option; it cannot be set in package-level `turbo.json` files. Use it in either `turbo.json` or `turbo.jsonc` to stop future automatic updates:
+This is a root-only option; it cannot be set in package-level `turbo.json` files. Use it in either `turbo.json` or `turbo.jsonc` to opt in to automatic updates:
 
 ```json title="./turbo.json"
 {
-  "agentGuidance": false
+  "agentGuidance": true
 }
 ```
 
-Opting out does not delete an existing `AGENTS.md` file or Turborepo block. Existing repositories receive the guidance on a later `turbo` invocation when an agent is detected. New projects created from the default starter include it immediately.
+Opting out does not delete an existing `AGENTS.md` file or Turborepo block. Existing repositories receive or refresh the guidance only after opting in. New projects created from the default starter include it immediately.
 
 ### `concurrency`
 
@@ -307,6 +307,24 @@ Enable experimental features that will become the default behavior in future ver
   Future flags that change behavior can invalidate the [task
   cache](/docs/crafting-your-repository/caching).
 </Callout>
+
+#### `hashFilePermissions`
+
+Default: `false`
+
+Include executable permissions in file hashes for task inputs and global dependencies. With this flag enabled, changing an input file from non-executable to executable, or back, changes the task hash even when its contents stay the same.
+
+On Unix, a regular file is executable if any owner, group, or other executable bit is set. On Windows, regular files are treated as non-executable. Symlink permissions and read or write permission bits do not affect hashes.
+
+Enabling this flag changes all task hashes. Existing cache entries are not reused. With the flag disabled, Turborepo preserves content-only file hashing.
+
+```jsonc title="./turbo.json"
+{
+  "futureFlags": {
+    "hashFilePermissions": true,
+  },
+}
+```
 
 #### `errorsOnlyShowHash`
 
@@ -803,6 +821,22 @@ Specify a task dependency between specific package tasks.
 ```
 
 In this `turbo.json`, the `web#lint` task will wait for the `utils#build` task to complete.
+
+#### Package names shared across toolchains
+
+A `package#task` key applies to all packages with that name. In `dependsOn`, the same selector waits for all matching tasks. Prefix the package name with [a toolchain](/docs/reference/run#filtering-by-toolchain) to target one package.
+
+```json title="./turbo.json"
+{
+  "tasks": {
+    "vercel-blob#build": { "cache": true },
+    "rust:vercel-blob#build": { "cache": false },
+    "docs#build": { "dependsOn": ["vercel-blob#build"] }
+  }
+}
+```
+
+Here, `docs#build` waits for every `vercel-blob` build. The Rust definition overrides `cache` only for the Rust crate. To wait for just that crate, use `"dependsOn": ["rust:vercel-blob#build"]`.
 
 ### `env`
 
@@ -1417,6 +1451,7 @@ The OTLP protocol to use. Supported values:
 
 The OTLP collector endpoint URL. For example:
 
+- Axiom: Send metrics to `"https://<edge-domain>/v1/metrics"` with `protocol: "http/protobuf"` and the headers `Authorization: Bearer <API token>` and `x-axiom-metrics-dataset: <metrics dataset>`. Use your dataset's [edge domain](https://axiom.co/docs/reference/edge-deployments), such as `us-east-1.aws.edge.axiom.co`.
 - Datadog: `"https://api.datadoghq.com/api/v2/otlp"`
 - Custom collector: `"https://otel-collector.example.com:4317"` (gRPC) or `"https://otel-collector.example.com:4318"` (HTTP)
 

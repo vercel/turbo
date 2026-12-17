@@ -3,7 +3,7 @@ use std::{fs, sync::mpsc, thread, time::Duration};
 use serde_json::json;
 
 use super::*;
-use crate::lock::{Document, SCHEMA_VERSION, Tool};
+use crate::lock::{Document, Installation, SCHEMA_VERSION, Tool};
 
 #[path = "edge_tests.rs"]
 mod edge_tests;
@@ -21,9 +21,7 @@ pub(super) fn selection(declarations: DeclarationMap, version: &str) -> Lock {
                         version: version.into(),
                         declarations,
                         options: BTreeMap::new(),
-                        installation: Installation::VerifySystem {
-                            executables: vec![name],
-                        },
+                        installation: serde_json::from_value(serde_json::json!({"kind":"managed","artifacts":{"any":{"distribution":{"url":"https://example.test/tool.tgz","sha256":"a".repeat(64),"format":"tar-gz","executables":{name.clone():"bin/tool"}}}}})).unwrap(),
                     },
                 )
             })
@@ -48,14 +46,7 @@ fn fixture(version: &str) -> Lock {
 
 pub(super) fn writer_root() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
-    assert!(
-        std::process::Command::new("git")
-            .args(["init", "--quiet"])
-            .arg(root.path())
-            .status()
-            .unwrap()
-            .success()
-    );
+    crate::git::fake_repository(root.path()).unwrap();
     fs::write(root.path().join(".gitignore"), "/.turbo/\n").unwrap();
     root
 }
@@ -87,15 +78,10 @@ fn stable_bytes_include_canonical_provenance_platforms_and_no_credentials() {
                 "windows-x64":{"distribution":{"url":"https://example.test/node.zip", "sha256":"b".repeat(64),
                     "format":"zip","executables":{"node":"node.exe"}}}}}},
         "rust":{"adapter":"rust","version":"1.90.0","declarations":[{"file":"rust-toolchain.toml"}],
-            "installation":{"kind":"verify-system","executables":["rustc","cargo"]}}
+            "installation":{"kind":"managed","artifacts":{"any":{"distribution":{"url":"https://example.test/rust.tgz", "sha256":"c".repeat(64), "format":"tar-gz", "executables":{"rustc":"bin/rustc","cargo":"bin/cargo"}}}}}}
     }})).unwrap();
     let bytes = Lock::new(doc.clone()).unwrap().canonical_bytes().unwrap();
     doc.tools.get_mut("node").unwrap().declarations.reverse();
-    if let Installation::VerifySystem { executables } =
-        &mut doc.tools.get_mut("rust").unwrap().installation
-    {
-        executables.reverse();
-    }
     assert_eq!(
         bytes,
         Lock::new(doc.clone()).unwrap().canonical_bytes().unwrap()
@@ -150,6 +136,62 @@ fn identical_write_does_not_touch_existing_file_and_changed_write_is_readable() 
 }
 
 #[test]
+fn writes_indented_json_and_leaves_an_equivalent_compact_lock_untouched() {
+    let golden = r#"{
+  "schemaVersion": 0,
+  "tools": {
+    "node": {
+      "adapter": "node",
+      "version": "24.0.0",
+      "declarations": [
+        {
+          "file": ".nvmrc",
+          "request": "lts/*"
+        }
+      ],
+      "installation": {
+        "kind": "managed",
+        "artifacts": {
+          "any": {
+            "distribution": {
+              "url": "https://example.test/tool.tgz",
+              "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "format": "tar-gz",
+              "executables": {
+                "node": "bin/tool"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"#;
+    assert_eq!(
+        fixture("24.0.0").canonical_bytes().unwrap(),
+        golden.as_bytes()
+    );
+    let root = writer_root();
+    let compact = serde_json::to_vec(fixture("24.0.0").document()).unwrap();
+    fs::write(root.path().join(LOCK_NAME), &compact).unwrap();
+    assert_eq!(Lock::read(root.path()).unwrap().unwrap(), fixture("24.0.0"));
+    assert_eq!(
+        write(root.path(), &fixture("24.0.0")).unwrap(),
+        WriteOutcome::Unchanged
+    );
+    assert_eq!(fs::read(root.path().join(LOCK_NAME)).unwrap(), compact);
+    assert_eq!(
+        write(root.path(), &fixture("25.0.0")).unwrap(),
+        WriteOutcome::Written
+    );
+    assert_eq!(
+        fs::read(root.path().join(LOCK_NAME)).unwrap(),
+        golden.replace("24.0.0", "25.0.0").as_bytes()
+    );
+}
+
+#[test]
 fn publication_failure_preserves_previous_bytes_and_ignored_state() {
     let root = writer_root();
     write(root.path(), &fixture("24.0.0")).unwrap();
@@ -157,7 +199,7 @@ fn publication_failure_preserves_previous_bytes_and_ignored_state() {
     assert!(
         write_with(root.path(), &fixture("25.0.0"), || {
             Err(io::Error::other("injected failure"))
-        })
+        },)
         .is_err()
     );
     assert_eq!(fs::read(root.path().join(LOCK_NAME)).unwrap(), previous);
@@ -334,6 +376,14 @@ fn presence_integrity_policy_and_invalid_sources_do_not_fall_back() {
 }
 
 #[test]
+fn a_manifest_that_is_not_utf8_is_named_in_the_error() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("package.json"), [b'{', 0xff, b'}']).unwrap();
+    let error = probe_native(root.path()).unwrap_err().to_string();
+    assert!(error.contains("package.json"), "{error}");
+}
+
+#[test]
 fn own_inputs_are_bounded_and_no_partial_probe_or_write_succeeds() {
     let root = writer_root();
     fs::write(root.path().join(".nvmrc"), "lts/*").unwrap();
@@ -366,6 +416,54 @@ fn own_inputs_are_bounded_and_no_partial_probe_or_write_succeeds() {
     )
     .unwrap();
     assert!(probe_native(root.path()).is_err());
+}
+
+#[test]
+fn nested_repository_files_are_read_bounded_and_only_below_the_root() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("tools/nested")).unwrap();
+    fs::write(root.path().join("tools/nested/registry.yaml"), "packages").unwrap();
+    fs::write(root.path().join("registry.yaml"), "root").unwrap();
+    fs::write(outside.path().join("registry.yaml"), "outside").unwrap();
+    let read = |path: &str| read_nested(root.path(), path, 8);
+
+    let nested = read("tools/nested/registry.yaml").unwrap();
+    assert_eq!(nested.unwrap(), b"packages");
+    assert_eq!(read("registry.yaml").unwrap().unwrap(), b"root");
+    assert_eq!(read("tools/missing.yaml").unwrap(), None);
+    assert_eq!(read("missing/registry.yaml").unwrap(), None);
+    fs::write(root.path().join("tools/large.yaml"), "123456789").unwrap();
+    let large = read("tools/large.yaml").unwrap_err();
+    assert_eq!(large.kind(), std::io::ErrorKind::FileTooLarge);
+    assert!(read("tools/nested").is_err());
+    assert!(read("registry.yaml/registry.yaml").is_err());
+    let absolute = format!("{}/registry.yaml", outside.path().display());
+    for path in [
+        "../registry.yaml",
+        "tools/../registry.yaml",
+        "./registry.yaml",
+        "",
+        &absolute,
+    ] {
+        assert!(read(path).is_err(), "{path}");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink(outside.path(), root.path().join("linked")).unwrap();
+        symlink(outside.path(), root.path().join("tools/linked")).unwrap();
+        let target = outside.path().join("registry.yaml");
+        symlink(target, root.path().join("tools/link.yaml")).unwrap();
+        for path in [
+            "linked/registry.yaml",
+            "tools/linked/registry.yaml",
+            "tools/link.yaml",
+        ] {
+            assert!(read(path).is_err(), "{path}");
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -429,4 +527,41 @@ fn read_only_probe_and_symlink_directory_fifo_safety() {
         .unwrap();
     assert!(status.success());
     assert!(probe_native(root.path()).is_err());
+}
+
+#[test]
+fn rust_toolchain_files_declare_rustup_only_when_enabled_and_unambiguous() {
+    let root = tempfile::tempdir().unwrap();
+    let rust = Ecosystems {
+        rust: true,
+        ..Default::default()
+    };
+    assert!(probe_native_in(root.path(), rust).unwrap().is_empty());
+    let channel = |file: &str, channel: &str| match file {
+        "rust-toolchain" => format!("{channel}\n"),
+        _ => format!("[toolchain]\nchannel = \"{channel}\"\n"),
+    };
+    for file in RUST_TOOLCHAIN_FILES {
+        fs::write(root.path().join(file), channel(file, "stable")).unwrap();
+        assert!(probe_native(root.path()).unwrap().is_empty());
+        let declared = probe_native_in(root.path(), rust).unwrap();
+        assert_eq!(
+            declared["rustup"],
+            [Declaration {
+                file: file.into(),
+                field: None,
+                request: None,
+            }]
+        );
+        // Content changes are the channel's provenance, not the installer's.
+        fs::write(root.path().join(file), channel(file, "nightly")).unwrap();
+        let changed = probe_native_in(root.path(), rust).unwrap();
+        assert_eq!(changed["rustup"], declared["rustup"]);
+        fs::remove_file(root.path().join(file)).unwrap();
+    }
+    for file in RUST_TOOLCHAIN_FILES {
+        fs::write(root.path().join(file), channel(file, "stable")).unwrap();
+    }
+    assert!(probe_native_in(root.path(), rust).is_err());
+    assert!(probe_native(root.path()).unwrap().is_empty());
 }

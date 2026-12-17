@@ -1790,6 +1790,199 @@ fn test_all_transitive_closures_deterministic_with_workspace_scoped_packages() {
         prev_app_a = Some(app_a_pkgs.clone());
         prev_app_b = Some(app_b_pkgs.clone());
     }
+
+    // `lib` is nested under workspace names, so its edges must be reported
+    // as workspace-sensitive (forcing the per-workspace walk above).
+    let resolver = lockfile
+        .transitive_edge_resolver()
+        .expect("bun supports edge resolution");
+    assert!(matches!(
+        resolver.resolve_edge("lib", ">=1.0.0").unwrap(),
+        crate::TransitiveEdgeResolution::WorkspaceSensitive
+    ));
+    assert!(matches!(
+        resolver.resolve_edge("shared", "^1.0.0").unwrap(),
+        crate::TransitiveEdgeResolution::Global(Some(_))
+    ));
+}
+
+// Without workspace-scoped entries every transitive edge resolves the same way
+// for every workspace, so closures come from the shared DP. They must match
+// independent per-workspace walks, including nested, overridden, and
+// workspace-protocol edges.
+#[test]
+fn test_all_transitive_closures_dp_matches_per_workspace_walk() {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    let lockfile_content = r#"{
+            "lockfileVersion": 1,
+            "workspaces": {
+                "": { "name": "test-monorepo" },
+                "apps/app-a": {
+                    "name": "app-a",
+                    "dependencies": { "shared": "^1.0.0", "pkg-b": "workspace:packages/pkg-b" }
+                },
+                "apps/app-b": {
+                    "name": "app-b",
+                    "dependencies": { "chalk": "^4.0.0", "lib": "^2.0.0" }
+                },
+                "packages/pkg-b": {
+                    "name": "pkg-b",
+                    "version": "0.1.0"
+                }
+            },
+            "overrides": { "pinned": "1.0.0" },
+            "packages": {
+                "app-a": ["app-a@workspace:apps/app-a"],
+                "app-b": ["app-b@workspace:apps/app-b"],
+                "pkg-b": ["pkg-b@workspace:packages/pkg-b"],
+                "shared": ["shared@1.0.0", "", {
+                    "dependencies": { "lib": ">=1.0.0", "pinned": "^2.0.0", "cycle-a": "^1.0.0" }
+                }, "sha512-shared"],
+                "lib": ["lib@2.0.0", "", {}, "sha512-lib2"],
+                "pinned": ["pinned@1.0.0", "", {}, "sha512-pinned"],
+                "cycle-a": ["cycle-a@1.0.0", "", { "dependencies": { "cycle-b": "^1.0.0" } }, "sha512-a"],
+                "cycle-b": ["cycle-b@1.0.0", "", { "dependencies": { "cycle-a": "^1.0.0" } }, "sha512-b"],
+                "chalk": ["chalk@4.1.2", "", { "dependencies": { "ansi-styles": "^4.1.0" } }, "sha512-chalk"],
+                "ansi-styles": ["ansi-styles@6.2.1", "", {}, "sha512-ansi6"],
+                "chalk/ansi-styles": ["ansi-styles@4.3.0", "", {}, "sha512-ansi4"]
+            }
+        }"#;
+
+    let lockfile = BunLockfile::from_str(lockfile_content).unwrap();
+    let workspaces: HashMap<String, BTreeMap<String, String>> = [
+        (
+            "apps/app-a",
+            &[("shared", "^1.0.0"), ("pkg-b", "workspace:packages/pkg-b")][..],
+        ),
+        ("apps/app-b", &[("chalk", "^4.0.0"), ("lib", "^2.0.0")][..]),
+    ]
+    .into_iter()
+    .map(|(ws, deps)| {
+        (
+            ws.to_string(),
+            deps.iter()
+                .map(|(name, range)| (name.to_string(), range.to_string()))
+                .collect(),
+        )
+    })
+    .collect();
+
+    let sorted =
+        crate::all_transitive_closures_sorted(&lockfile, workspaces.clone(), false).unwrap();
+    // The DP interns packages, so the shared `lib@2.0.0` is one allocation.
+    let lib_in = |ws: &str| {
+        sorted[ws]
+            .iter()
+            .find(|pkg| pkg.key == "lib@2.0.0")
+            .cloned()
+            .unwrap_or_else(|| panic!("{ws} must contain lib@2.0.0"))
+    };
+    assert!(
+        std::sync::Arc::ptr_eq(&lib_in("apps/app-a"), &lib_in("apps/app-b")),
+        "closures must come from the shared DP"
+    );
+
+    for (ws, deps) in workspaces {
+        let legacy = crate::transitive_closure(&lockfile, &ws, deps, false).unwrap();
+        let dp: HashSet<crate::Package> = sorted[&ws].iter().map(|pkg| (**pkg).clone()).collect();
+        assert_eq!(dp, legacy, "closure mismatch for {ws}");
+    }
+    let app_b: Vec<&str> = sorted["apps/app-b"]
+        .iter()
+        .map(|pkg| pkg.key.as_str())
+        .collect();
+    assert!(app_b.contains(&"ansi-styles@4.3.0") && !app_b.contains(&"ansi-styles@6.2.1"));
+}
+
+// Two installs of one ident and checksum can resolve their nested
+// dependencies differently. Enumerating only the first install hides the
+// other's children from every closure, so an update beneath the hidden install
+// leaves workspace identities untouched and affected detection skips its
+// consumers.
+#[test]
+fn test_duplicate_ident_installations_expose_each_nested_child() {
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    // `foo@1.0.0` is installed twice with the same checksum: hoisted, resolving
+    // its `child` to the first argument, and nested under `mid`, resolving it to
+    // the second. Only `apps/nested` reaches the second install.
+    let lockfile_for = |hoisted_child: &str, nested_child: &str| {
+        let contents = serde_json::to_string(&json!({
+            "lockfileVersion": 1,
+            "workspaces": {
+                "": { "name": "test-monorepo" },
+                "apps/direct": {
+                    "name": "direct",
+                    "dependencies": { "foo": "^1.0.0" }
+                },
+                "apps/nested": {
+                    "name": "nested",
+                    "dependencies": { "mid": "^1.0.0" }
+                }
+            },
+            "packages": {
+                "direct": ["direct@workspace:apps/direct"],
+                "nested": ["nested@workspace:apps/nested"],
+                "mid": ["mid@1.0.0", "", {
+                    "dependencies": { "foo": "^1.0.0" }
+                }, "sha512-mid"],
+                "foo": ["foo@1.0.0", "", {
+                    "dependencies": { "child": hoisted_child }
+                }, "sha512-foo"],
+                "mid/foo": ["foo@1.0.0", "", {
+                    "dependencies": { "child": nested_child }
+                }, "sha512-foo"],
+                "child": [format!("child@{hoisted_child}"), "", {}, "sha512-child1"],
+                "mid/child": [format!("child@{nested_child}"), "", {}, "sha512-child2"]
+            }
+        }))
+        .unwrap();
+        BunLockfile::from_str(&contents).unwrap()
+    };
+
+    let workspaces: HashMap<String, BTreeMap<String, String>> = HashMap::from([
+        (
+            "apps/direct".to_string(),
+            BTreeMap::from([("foo".to_string(), "^1.0.0".to_string())]),
+        ),
+        (
+            "apps/nested".to_string(),
+            BTreeMap::from([("mid".to_string(), "^1.0.0".to_string())]),
+        ),
+    ]);
+    let closure_of = |lockfile: &BunLockfile, workspace: &str| -> HashSet<String> {
+        crate::all_transitive_closures(lockfile, workspaces.clone(), false)
+            .unwrap()
+            .get(workspace)
+            .unwrap()
+            .iter()
+            .map(|pkg| pkg.key.clone())
+            .collect()
+    };
+
+    let before = lockfile_for("1.0.0", "2.0.0");
+    let nested_child_updated = lockfile_for("1.0.0", "3.0.0");
+    let hoisted_child_updated = lockfile_for("1.1.0", "2.0.0");
+
+    let nested_before = closure_of(&before, "apps/nested");
+    assert!(
+        nested_before.contains("child@2.0.0"),
+        "apps/nested must see the child of the install it resolves: {nested_before:?}"
+    );
+    let nested_after = closure_of(&nested_child_updated, "apps/nested");
+    assert!(
+        nested_after.contains("child@3.0.0") && !nested_after.contains("child@2.0.0"),
+        "a child update beneath the nested install must change its consumer: {nested_after:?}"
+    );
+
+    // The hoisted install's child is the one `apps/direct` resolves.
+    let direct_before = closure_of(&before, "apps/direct");
+    let direct_after = closure_of(&hoisted_child_updated, "apps/direct");
+    assert!(
+        direct_before.contains("child@1.0.0") && direct_after.contains("child@1.1.0"),
+        "a child update beneath the hoisted install must change its consumer: {direct_after:?}"
+    );
 }
 
 // Regression test for https://github.com/vercel/turborepo/issues/12816
@@ -2190,6 +2383,86 @@ fn test_subgraph_preserves_patch_when_patched_version_missing_from_lockfile_keys
     );
 }
 
+// A patched entry carries `+<patch path>` in the version reported for
+// cache identity. That suffix is not valid SemVer, so a range check run
+// against it parsed nothing and accepted every range, letting a patched
+// hoisted version shadow an incompatible nested one.
+#[test]
+fn test_patched_hoisted_does_not_match_incompatible_nested_range() {
+    let contents = serde_json::to_string(&json!({
+        "lockfileVersion": 1,
+        "workspaces": {
+            "": { "name": "repro" },
+            "apps/api": {
+                "name": "api",
+                "dependencies": { "is-odd": "3.0.1" }
+            },
+            "apps/web": {
+                "name": "web",
+                "dependencies": { "is-even": "1.0.0" }
+            }
+        },
+        "patchedDependencies": {
+            "is-odd@3.0.1": "patches/is-odd@3.0.1.patch"
+        },
+        "packages": {
+            "api": ["api@workspace:apps/api"],
+            "web": ["web@workspace:apps/web"],
+            "is-odd": ["is-odd@3.0.1", "", { "dependencies": { "is-number": "^6.0.0" } }, "sha512-v3=="],
+            "is-number": ["is-number@6.0.0", "", {}, "sha512-n6=="],
+            "is-even": ["is-even@1.0.0", "", { "dependencies": { "is-odd": "^0.1.2" } }, "sha512-even=="],
+            "is-even/is-odd": ["is-odd@0.1.2", "", { "dependencies": { "is-number": "^3.0.0" } }, "sha512-v0=="],
+            "is-even/is-odd/is-number": ["is-number@3.0.0", "", {}, "sha512-n3=="]
+        }
+    }))
+    .unwrap();
+
+    let lockfile = BunLockfile::from_str(&contents).unwrap();
+
+    let nested = lockfile
+        .resolve_package("apps/web", "is-odd", "^0.1.2")
+        .unwrap()
+        .expect("is-even's is-odd@^0.1.2 must resolve to the nested 0.1.2");
+    assert_eq!(nested.key, "is-odd@0.1.2");
+    assert_eq!(nested.version, "0.1.2");
+
+    // The patched hoisted entry still serves the range that selects it, and
+    // keeps reporting its patch for cache identity.
+    let patched = lockfile
+        .resolve_package("apps/api", "is-odd", "3.0.1")
+        .unwrap()
+        .expect("is-odd@3.0.1 resolves for the workspace that depends on it");
+    assert_eq!(patched.key, "is-odd@3.0.1");
+    assert_eq!(patched.version, "3.0.1+patches/is-odd@3.0.1.patch");
+
+    // Pruning the workspace that only reaches is-odd@0.1.2 must not drag in
+    // the patched 3.0.1, and must keep the 0.1.2 subtree it needs.
+    let pruned = prune_to_string(&lockfile, "apps/web", &[("is-even", "1.0.0")]);
+    let pruned_lockfile = BunLockfile::from_str(&pruned).unwrap();
+    assert_eq!(
+        pruned_lockfile
+            .data
+            .packages
+            .get("is-odd")
+            .map(|e| e.ident.as_str()),
+        Some("is-odd@0.1.2"),
+        "pruned is-odd should be the nested 0.1.2, got:\n{pruned}"
+    );
+    assert_eq!(
+        pruned_lockfile
+            .data
+            .packages
+            .get("is-number")
+            .map(|e| e.ident.as_str()),
+        Some("is-number@3.0.0"),
+        "is-odd@0.1.2's is-number@3.0.0 should be kept, got:\n{pruned}"
+    );
+    assert!(
+        pruned_lockfile.data.patched_dependencies.is_empty(),
+        "the patch for the pruned is-odd@3.0.1 should be dropped, got:\n{pruned}"
+    );
+}
+
 #[test]
 fn test_parses_v2_lockfile_and_resolves_workspace_and_external() {
     let contents = serde_json::to_string(&json!({
@@ -2485,6 +2758,85 @@ fn test_subgraph_relocates_ancestor_scoped_dep_for_renamed_dependent() {
     }
 }
 
+// Regression test for https://github.com/vercel/turborepo/issues/15079
+// Promoting a nested entry to the top level must keep its dependencies that
+// were only resolvable from the entry's old parent scope. Otherwise bun
+// resolves them from the top level, where a different version may sit outside
+// the promoted package's declared range.
+#[test]
+fn test_promoted_nested_entry_keeps_its_dependency_version() {
+    let contents = serde_json::to_string(&json!({
+            "lockfileVersion": 1,
+            "configVersion": 1,
+            "workspaces": {
+                "": {
+                    "name": "test-monorepo"
+                },
+                "apps/cli": {
+                    "name": "cli",
+                    "dependencies": {
+                        "chalk": "5.6.2",
+                        "ora": "5.4.1"
+                    }
+                },
+                "apps/web": {
+                    "name": "web",
+                    "dependencies": {
+                        "log-symbols": "7.0.1"
+                    }
+                }
+            },
+            "packages": {
+                "chalk": ["chalk@5.6.2", "", {}, "sha512-chalk5"],
+                "cli": ["cli@workspace:apps/cli"],
+                "log-symbols": ["log-symbols@7.0.1", "", {}, "sha512-ls7"],
+                "ora": ["ora@5.4.1", "", { "dependencies": { "chalk": "^4.1.0", "log-symbols": "^4.1.0" } }, "sha512-ora5"],
+                "ora/chalk": ["chalk@4.1.2", "", {}, "sha512-chalk4"],
+                "ora/log-symbols": ["log-symbols@4.1.0", "", { "dependencies": { "chalk": "^4.1.0" } }, "sha512-ls4"],
+                "web": ["web@workspace:apps/web"]
+            }
+        }))
+        .unwrap();
+
+    let lockfile = BunLockfile::from_str(&contents).unwrap();
+    let pruned = prune_to_string(
+        &lockfile,
+        "apps/cli",
+        &[("chalk", "5.6.2"), ("ora", "5.4.1")],
+    );
+    let pruned = BunLockfile::from_str(&pruned).unwrap();
+
+    assert_eq!(
+        pruned.data.packages["log-symbols"].ident, "log-symbols@4.1.0",
+        "the nested log-symbols@4 should be promoted to the top level"
+    );
+
+    // Bun resolves each dependency by walking up from the dependent's key and
+    // taking the first entry with a matching name, so every declared range has
+    // to be satisfied by the entry that walk lands on.
+    for (key, entry) in &pruned.data.packages {
+        let Some(info) = &entry.info else { continue };
+        for (dep_name, dep_spec) in &info.dependencies {
+            let mut scope = Some(key.clone());
+            let mut resolved = None;
+            while resolved.is_none()
+                && let Some(scope_key) = scope
+            {
+                resolved = pruned.data.packages.get(&format!("{scope_key}/{dep_name}"));
+                scope = PackageKey::parse(&scope_key).parent();
+            }
+            let resolved = resolved
+                .or_else(|| pruned.data.packages.get(dep_name.as_str()))
+                .unwrap_or_else(|| panic!("{key} cannot resolve dependency {dep_name}"));
+            assert!(
+                pruned.version_satisfies_spec(resolved.version(), dep_spec),
+                "{key} resolves {dep_name} to {} for {dep_name}@{dep_spec}",
+                resolved.version()
+            );
+        }
+    }
+}
+
 /// Prunes `lockfile` down to `workspace` and the closure of `deps`, then
 /// encodes the result the way `turbo prune` writes bun.lock.
 fn prune_to_string(lockfile: &BunLockfile, workspace: &str, deps: &[(&str, &str)]) -> String {
@@ -2579,7 +2931,16 @@ fn test_parses_v3_lockfile_with_nested_overrides() {
         .all_dependencies("micromatch@4.0.5")
         .unwrap()
         .unwrap();
-    assert_eq!(deps.get("picomatch"), Some(&"=2.3.2".to_string()));
+    assert_eq!(deps.len(), 1);
+    let (dependency, spec) = deps.iter().next().expect("micromatch has a dependency");
+    let resolved = lockfile
+        .resolve_package("packages/app", dependency, spec)
+        .unwrap()
+        .expect("micromatch's dependency resolves");
+    assert_eq!(
+        resolved.key, "picomatch@2.3.2",
+        "micromatch resolves picomatch to its nested entry"
+    );
 
     let pruned = prune_to_string(
         &lockfile,
@@ -2985,4 +3346,241 @@ fn test_prune_preserves_local_tarball_and_root_entry_shapes() {
 
     let reparsed = BunLockfile::from_str(&pruned).unwrap();
     assert_eq!(reparsed.data.packages, lockfile.data.packages);
+}
+
+// Bun copies a dependency's specifier verbatim into the package ident, so a git
+// URL's userinfo and a scoped tarball URL both carry `@` after the package
+// name. The name ends at the first `@` past an optional scope, not the last
+// one: split from the right, the ident names a package nothing looks up.
+#[test]
+fn test_resolves_nested_entry_whose_url_contains_at() {
+    let tar_url = "https://registry.npmjs.org/@scope/tar-pkg/-/tar-pkg-1.0.0.tgz";
+    let contents = serde_json::to_string(&json!({
+        "lockfileVersion": 1,
+        "workspaces": {
+            "": { "name": "monorepo" },
+            "apps/web": {
+                "name": "web",
+                "dependencies": {
+                    "my-pkg": "git+ssh://git@github.com/org/repo.git",
+                    "@scope/tar-pkg": tar_url,
+                },
+            },
+        },
+        "packages": {
+            "my-pkg": ["my-pkg@git+ssh://git@github.com/org/repo.git#abc123", {}, "abc123"],
+            "other/@scope/tar-pkg": [
+                format!("@scope/tar-pkg@{tar_url}"),
+                {},
+                "sha512-tar==",
+            ],
+        },
+    }))
+    .unwrap();
+
+    let lockfile = BunLockfile::from_str(&contents).unwrap();
+
+    let git_resolved = lockfile
+        .resolve_package(
+            "apps/web",
+            "my-pkg",
+            "git+ssh://git@github.com/org/repo.git",
+        )
+        .unwrap()
+        .expect("git dependency should resolve");
+    assert_eq!(
+        git_resolved.version,
+        "git+ssh://git@github.com/org/repo.git#abc123"
+    );
+
+    let tar_resolved = lockfile
+        .resolve_package("apps/web", "@scope/tar-pkg", tar_url)
+        .unwrap()
+        .expect("nested scoped tarball should resolve");
+    assert_eq!(tar_resolved.version, tar_url);
+}
+
+// A nested entry whose name has no hoisted counterpart is promoted to the
+// package name during prune. Naming it from the wrong `@` renames it to the URL
+// prefix, so bun can no longer resolve it from its parent.
+#[test]
+fn test_prune_promotes_nested_entry_whose_url_contains_at() {
+    let tar_url = "https://registry.npmjs.org/@scope/tar-pkg/-/tar-pkg-1.0.0.tgz";
+    let contents = serde_json::to_string(&json!({
+        "lockfileVersion": 1,
+        "workspaces": {
+            "": { "name": "monorepo" },
+            "apps/web": {
+                "name": "web",
+                "dependencies": { "parent-pkg": "^1.0.0" },
+            },
+        },
+        "packages": {
+            "parent-pkg": [
+                "parent-pkg@1.0.0",
+                { "dependencies": { "@scope/tar-pkg": tar_url } },
+                "sha512-parent",
+            ],
+            "parent-pkg/@scope/tar-pkg": [
+                format!("@scope/tar-pkg@{tar_url}"),
+                {},
+                "sha512-tar==",
+            ],
+        },
+    }))
+    .unwrap();
+
+    let lockfile = BunLockfile::from_str(&contents).unwrap();
+    let pruned = prune_to_string(&lockfile, "apps/web", &[("parent-pkg", "^1.0.0")]);
+
+    assert!(
+        pruned.contains(&format!(
+            "    \"@scope/tar-pkg\": [\"@scope/tar-pkg@{tar_url}\", {{}}, \"sha512-tar==\"],"
+        )),
+        "nested entry should be promoted to its package name:\n{pruned}"
+    );
+
+    let reparsed = BunLockfile::from_str(&pruned).unwrap();
+    assert_eq!(
+        reparsed.data.packages["@scope/tar-pkg"].ident,
+        format!("@scope/tar-pkg@{tar_url}")
+    );
+}
+
+// https://github.com/vercel/turborepo/issues/15145
+// npm and Bun read a bare version in a dependency entry (`"ms": "2.0.0"`) as an
+// exact pin, while Cargo's `VersionReq` reads the same string as `^2.0.0`. With
+// a workspace-scoped `ms@2.1.3` in the lockfile, the caret reading made
+// `debug@2.6.9`'s pinned `ms` resolve to `2.1.3`, dropping `ms@2.0.0` from the
+// pruned lockfile and breaking `bun install --frozen-lockfile` on the output.
+#[test]
+fn test_exact_dependency_version_is_not_a_caret_range() {
+    let contents = serde_json::to_string(&json!({
+        "lockfileVersion": 1,
+        "workspaces": {
+            "": { "name": "monorepo" },
+            "apps/app-a": {
+                "name": "app-a",
+                "version": "0.0.0",
+                "dependencies": { "ms": "2.0.0" }
+            },
+            "apps/web": {
+                "name": "web",
+                "version": "0.0.0",
+                "dependencies": { "debug": "2.6.9", "ms": "2.1.3" }
+            }
+        },
+        "packages": {
+            "debug": ["debug@2.6.9", "", { "dependencies": { "ms": "2.0.0" } }, "sha512-debug"],
+            "ms": ["ms@2.0.0", "", {}, "sha512-ms200"],
+            "web/ms": ["ms@2.1.3", "", {}, "sha512-ms213"]
+        }
+    }))
+    .unwrap();
+
+    let lockfile = BunLockfile::from_str(&contents).unwrap();
+
+    let pinned = lockfile
+        .resolve_package("apps/web", "ms", "2.0.0")
+        .unwrap()
+        .expect("ms@2.0.0 is in the lockfile");
+    assert_eq!(pinned.version, "2.0.0");
+
+    // The workspace's own `ms` range still resolves to the scoped entry.
+    let scoped = lockfile
+        .resolve_package("apps/web", "ms", "2.1.3")
+        .unwrap()
+        .expect("ms@2.1.3 is in the lockfile");
+    assert_eq!(scoped.version, "2.1.3");
+
+    let workspace_deps: std::collections::BTreeMap<String, String> = [
+        ("debug".to_string(), "2.6.9".to_string()),
+        ("ms".to_string(), "2.1.3".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    let closure = crate::transitive_closure(&lockfile, "apps/web", workspace_deps, false).unwrap();
+    let idents: Vec<String> = closure.iter().map(|pkg| pkg.key.clone()).collect();
+
+    let subgraph = lockfile.subgraph(&["apps/web".into()], &idents).unwrap();
+    let pruned = subgraph.lockfile().unwrap();
+
+    assert!(
+        pruned
+            .packages
+            .values()
+            .any(|entry| entry.ident == "ms@2.0.0"),
+        "pruned lockfile must keep ms@2.0.0 for debug@2.6.9's exact pin, got: {:?}",
+        pruned
+            .packages
+            .iter()
+            .map(|(key, entry)| (key, entry.ident.as_str()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn test_many_bundled_dependencies_resolve_in_closure() {
+    let n = 2_000usize;
+    let mut parent_deps = serde_json::Map::with_capacity(n);
+    let mut packages = serde_json::Map::with_capacity(n + 1);
+    for i in 0..n {
+        let dep = format!("dep-{i:05}");
+        parent_deps.insert(dep.clone(), serde_json::json!("1.0.0"));
+        packages.insert(
+            format!("parent/{dep}"),
+            serde_json::json!([
+                format!("{dep}@1.0.0"),
+                "",
+                { "bundled": true },
+                format!("sha512-{i}")
+            ]),
+        );
+    }
+    packages.insert(
+        "parent".to_string(),
+        serde_json::json!([
+            "parent@1.0.0",
+            "",
+            { "dependencies": parent_deps },
+            "sha512-parent"
+        ]),
+    );
+
+    let contents = serde_json::to_string(&serde_json::json!({
+        "lockfileVersion": 1,
+        "workspaces": {
+            "": { "name": "monorepo" },
+            "apps/web": {
+                "name": "web",
+                "version": "0.0.0",
+                "dependencies": { "parent": "1.0.0" }
+            }
+        },
+        "packages": packages
+    }))
+    .unwrap();
+
+    let lockfile = BunLockfile::from_str(&contents).unwrap();
+    let workspaces: std::collections::HashMap<String, std::collections::BTreeMap<String, String>> =
+        [(
+            "apps/web".to_string(),
+            [("parent".to_string(), "1.0.0".to_string())]
+                .into_iter()
+                .collect(),
+        )]
+        .into_iter()
+        .collect();
+
+    let closures = crate::all_transitive_closures_indexed(&lockfile, workspaces, false).unwrap();
+    let web_ids = &closures.closures["apps/web"];
+    assert_eq!(web_ids.len(), n + 1);
+
+    let resolved_keys: std::collections::HashSet<&str> = web_ids
+        .iter()
+        .map(|&id| closures.packages[id as usize].key.as_str())
+        .collect();
+    assert!(resolved_keys.contains("parent@1.0.0"));
+    assert!(resolved_keys.contains("dep-00000@1.0.0"));
+    assert!(resolved_keys.contains("dep-01999@1.0.0"));
 }

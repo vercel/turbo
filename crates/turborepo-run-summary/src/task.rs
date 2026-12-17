@@ -131,6 +131,8 @@ pub struct TaskEnvConfiguration {
 #[derive(Debug, Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskSummaryTaskDefinition {
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    cargo_test_binaries: BTreeMap<String, Vec<String>>,
     outputs: Vec<String>,
     cache: bool,
     depends_on: Vec<String>,
@@ -362,7 +364,7 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
             pass_through_env,
             topological_dependencies,
             task_dependencies,
-            mut inputs,
+            inputs,
             output_logs,
             persistent,
             interruptible,
@@ -374,6 +376,8 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
             // Surfaced through the summary's `command` display string
             // instead (see the task factory).
             command: _,
+            added_args: _,
+            cargo_test_binaries,
         } = value;
 
         let mut outputs = inclusions;
@@ -396,13 +400,15 @@ impl From<TaskDefinition> for TaskSummaryTaskDefinition {
         depends_on.sort();
         outputs.sort();
         env.sort();
-        inputs.globs.sort();
+        let mut input_globs: Vec<_> = inputs.all_globs().map(str::to_owned).collect();
+        input_globs.sort();
 
         Self {
+            cargo_test_binaries,
             outputs,
             cache,
             depends_on,
-            inputs: inputs.globs,
+            inputs: input_globs,
             output_logs,
             persistent,
             interruptible,
@@ -426,6 +432,23 @@ mod test {
     use turborepo_types::{EnvMode, HashTrackerDetailedMap, OutputLogsMode};
 
     use super::*;
+
+    #[test]
+    fn task_summary_flattens_authored_and_derived_inputs() {
+        let definition = TaskDefinition {
+            inputs: turborepo_types::TaskInputs {
+                globs: vec!["src/**".into()],
+                derived_globs: vec!["../lib/**".into(), "!../lib/node_modules/**".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let summary = TaskSummaryTaskDefinition::from(definition);
+        assert_eq!(
+            summary.inputs,
+            ["!../lib/node_modules/**", "../lib/**", "src/**"]
+        );
+    }
 
     #[test_case(CacheStatus::Hit, json!("HIT") ; "hit")]
     #[test_case(CacheStatus::Miss, json!("MISS") ; "miss")]

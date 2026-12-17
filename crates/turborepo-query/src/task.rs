@@ -1,10 +1,9 @@
 use std::{collections::HashSet, sync::Arc};
 
 use async_graphql::{Any, Enum, InputObject, Json, Object, SimpleObject, Value};
-use turborepo_errors::Spanned;
-use turborepo_types::TaskCommandOverride;
+use turborepo_types::{TaskCommandOverride, TaskDefinition, TaskDefinitionExt};
 
-use crate::{Array, Error, QueryRun, QueryTaskId, package::Package};
+use crate::{Array, Error, QueryRun, QueryTaskHash, QueryTaskId, package::Package};
 
 /// Configured environment patterns, without expanding names or reading values.
 #[derive(Default, SimpleObject)]
@@ -106,18 +105,15 @@ impl TaskPredicate {
 pub struct RepositoryTask {
     pub name: String,
     pub package: Package,
-    pub script: Option<Spanned<String>>,
 }
 
 impl RepositoryTask {
     pub fn new(task_id: &QueryTaskId, run: &Arc<dyn QueryRun>) -> Result<Self, Error> {
         let package = Package::for_task(run.clone(), task_id.package.clone().into())?;
-        let script = package.get_tasks().get(&task_id.task).cloned();
 
         Ok(RepositoryTask {
             name: task_id.task.clone(),
             package,
-            script,
         })
     }
 
@@ -140,6 +136,15 @@ impl RepositoryTask {
 
     fn task_id(&self) -> QueryTaskId {
         QueryTaskId::new(self.package.get_name().to_string(), self.name.clone())
+    }
+
+    /// The hash a dry-run summary reports for this task.
+    async fn task_hash(&self) -> Result<QueryTaskHash, Error> {
+        let task_hashes = self.package.run().task_hashes().await?;
+        Ok(task_hashes
+            .get(&self.task_id())
+            .cloned()
+            .unwrap_or_default())
     }
 
     pub fn executes(&self) -> bool {
@@ -240,13 +245,54 @@ impl RepositoryTask {
     }
 
     async fn script(&self) -> Option<String> {
-        self.script.as_ref().map(|script| script.value.to_string())
+        self.package
+            .get_script(&self.name)
+            .map(|script| script.value.to_string())
     }
 
     /// The command Turbo will execute for this task, including implicit native
     /// tasks and command overrides.
     async fn command(&self) -> Option<String> {
         self.resolved_command()
+    }
+
+    /// The log file this task writes, relative to the repository root. Null
+    /// when the task does not cache, since it writes no log file.
+    async fn log_file(&self) -> Option<String> {
+        let run = self.package.run();
+        let definition = run.task_definition(&self.task_id())?;
+        if !definition.cache {
+            return None;
+        }
+
+        let package_context = run
+            .repo_context()
+            .pkg_dep_graph()
+            .package_task_context(self.package.get_name())?;
+        let relative_log_file = TaskDefinition::workspace_relative_log_file(
+            &self.name,
+            package_context.log_namespace(),
+        );
+        Some(
+            package_context
+                .directory()
+                .to_owned()
+                .join(&relative_log_file)
+                .to_string(),
+        )
+    }
+
+    /// The hash this task contributes to cache lookups, matching the hash
+    /// `turbo run --dry=json` reports. Null when the hash waits until
+    /// execution, where `hashReason` says why.
+    async fn hash(&self) -> Result<Option<String>, Error> {
+        Ok(self.task_hash().await?.hash)
+    }
+
+    /// Why this task's hash cannot be known until it executes, such as inputs
+    /// produced by its dependencies. Null when the hash is known up front.
+    async fn hash_reason(&self) -> Result<Option<String>, Error> {
+        Ok(self.task_hash().await?.hash_reason)
     }
 
     /// Environment patterns after resolving task configuration inheritance.

@@ -4,7 +4,6 @@ use std::{
     env::{self, VarError},
     fs,
     path::PathBuf,
-    process::Command,
 };
 
 use serde::Deserialize;
@@ -26,7 +25,7 @@ impl SCM {
     pub fn get_current_sha(&self, path: &AbsoluteSystemPath) -> Result<String, Error> {
         match self {
             Self::Git(git) => git.get_current_sha(),
-            Self::Manual => Err(Error::GitRequired(path.to_owned())),
+            Self::Manual(_) => Err(Error::GitRequired(path.to_owned())),
         }
     }
 
@@ -39,7 +38,7 @@ impl SCM {
                 // Preserve partial results for unusual states such as an unborn branch.
                 (git.get_current_branch().ok(), git.get_current_sha().ok())
             }),
-            Self::Manual => (None, None),
+            Self::Manual(_) => (None, None),
         }
     }
 
@@ -50,7 +49,7 @@ impl SCM {
     pub fn get_dirty_hash(&self) -> Option<String> {
         match self {
             Self::Git(git) => git.get_dirty_hash(),
-            Self::Manual => None,
+            Self::Manual(_) => None,
         }
     }
 
@@ -61,8 +60,34 @@ impl SCM {
     pub fn get_dirty_hash_from_repo_index(&self, repo_index: &RepoGitIndex) -> Option<String> {
         match self {
             Self::Git(git) => git.get_dirty_hash_from_repo_index(repo_index),
-            Self::Manual => None,
+            Self::Manual(_) => None,
         }
+    }
+
+    /// Select changed paths tracked in the index or HEAD, including staged
+    /// deletions. Committed deletions require provenance from the compared
+    /// diff.
+    pub fn tracked_changed_files(
+        &self,
+        turbo_root: &AbsoluteSystemPath,
+        changed_files: &HashSet<AnchoredSystemPathBuf>,
+    ) -> Result<HashSet<AnchoredSystemPathBuf>, Error> {
+        let Self::Git(git) = self else {
+            return Ok(HashSet::new());
+        };
+        let pathspec = git.root().anchor(turbo_root)?;
+        let pathspec = if pathspec.as_str().is_empty() {
+            String::new()
+        } else {
+            format!(":(literal){}", pathspec.to_unix())
+        };
+        let output = git.execute_git_command(
+            &["ls-files", "--cached", "--with-tree=HEAD", "-z"],
+            &pathspec,
+        )?;
+        let mut tracked = HashSet::new();
+        git.add_files_from_stdout(&mut tracked, turbo_root, output)?;
+        Ok(changed_files.intersection(&tracked).cloned().collect())
     }
 
     /// get the actual changed files between two git refs
@@ -88,13 +113,25 @@ impl SCM {
         }
         match self {
             Self::Git(git) => {
-                match git.changed_files(
-                    turbo_root,
-                    from_commit,
-                    to_commit,
+                let key = ChangedFilesKey {
+                    turbo_root: turbo_root.to_owned(),
+                    from_commit: from_commit.map(str::to_owned),
+                    to_commit: to_commit.map(str::to_owned),
                     include_uncommitted,
                     merge_base,
-                ) {
+                };
+                let result = match git.change_prefetch.take_changed_files(&key) {
+                    Some(result) => result,
+                    None => git.changed_files(
+                        turbo_root,
+                        from_commit,
+                        to_commit,
+                        include_uncommitted,
+                        merge_base,
+                        |_| {},
+                    ),
+                };
+                match result {
                     Ok(files) => Ok(Ok(files)),
                     Err(ref error @ Error::Git(ref message, _))
                         if allow_unknown_objects
@@ -115,7 +152,7 @@ impl SCM {
                     Err(e) => Err(e),
                 }
             }
-            Self::Manual => Err(Error::GitRequired(turbo_root.to_owned())),
+            Self::Manual(_) => Err(Error::GitRequired(turbo_root.to_owned())),
         }
     }
 
@@ -125,7 +162,7 @@ impl SCM {
     pub fn is_path_committed(&self, path: &AbsoluteSystemPath) -> Result<bool, Error> {
         match self {
             Self::Git(git) => {
-                let relative = git.root.anchor(path)?.to_unix();
+                let relative = git.root().anchor(path)?.to_unix();
                 let output = git.execute_git_command(
                     &[
                         "--literal-pathspecs",
@@ -138,7 +175,7 @@ impl SCM {
                 )?;
                 Ok(!output.is_empty())
             }
-            Self::Manual => Ok(false),
+            Self::Manual(_) => Ok(false),
         }
     }
 
@@ -147,10 +184,249 @@ impl SCM {
         from_commit: Option<&str>,
         file_path: &AbsoluteSystemPath,
     ) -> Result<Vec<u8>, Error> {
+        self.previous_content_at(&RangeBase::new(from_commit, None, false), file_path)
+    }
+
+    /// Returns the content of `file_path` at the base of the range that
+    /// [`Self::changed_files`] compares for the same arguments: the merge base
+    /// of `from_commit` and `to_commit` (`HEAD` when absent) when `merge_base`
+    /// is set, and `from_commit` otherwise.
+    pub fn previous_content_in_range(
+        &self,
+        from_commit: Option<&str>,
+        to_commit: Option<&str>,
+        merge_base: bool,
+        file_path: &AbsoluteSystemPath,
+    ) -> Result<Vec<u8>, Error> {
+        self.previous_content_at(
+            &RangeBase::new(from_commit, to_commit, merge_base),
+            file_path,
+        )
+    }
+
+    fn previous_content_at(
+        &self,
+        base: &RangeBase,
+        file_path: &AbsoluteSystemPath,
+    ) -> Result<Vec<u8>, Error> {
         match self {
-            Self::Git(git) => git.previous_content(from_commit, file_path),
-            Self::Manual => Err(Error::GitRequired(file_path.to_owned())),
+            Self::Git(git) => git
+                .change_prefetch
+                .take_previous_content(base, file_path)
+                .unwrap_or_else(|| git.previous_content_at(base, file_path)),
+            Self::Manual(_) => Err(Error::GitRequired(file_path.to_owned())),
         }
+    }
+
+    /// Starts change detection for `requests` on background threads so the
+    /// git subprocesses overlap package graph construction. A later
+    /// [`Self::changed_files`] call with identical arguments consumes the
+    /// result instead of spawning git again; any other call is unaffected.
+    ///
+    /// For each request, the base-revision content of every
+    /// `previous_content_candidates` path that turns out to be changed is
+    /// fetched as well, for a matching later [`Self::previous_content`] call.
+    /// Each prefetched result is consumed at most once, so callers observe
+    /// exactly one computation per query, as without the prefetch.
+    pub fn prefetch_changes(
+        &self,
+        requests: Vec<ChangedFilesRequest>,
+        previous_content_candidates: Vec<AbsoluteSystemPathBuf>,
+    ) {
+        let Self::Git(git) = self else {
+            return;
+        };
+        let candidates = std::sync::Arc::new(previous_content_candidates);
+        for request in requests {
+            let ChangedFilesRequest {
+                turbo_root,
+                from_commit,
+                to_commit,
+                include_uncommitted,
+                merge_base,
+            } = request;
+            let key = ChangedFilesKey {
+                turbo_root,
+                from_commit,
+                to_commit,
+                include_uncommitted,
+                merge_base,
+            };
+            if git.change_prefetch.contains(&key) {
+                continue;
+            }
+            let worker = git.clone();
+            let candidates = candidates.clone();
+            let thread_key = key.clone();
+            let spawned = std::thread::Builder::new()
+                .name("turbo-scm-prefetch".to_string())
+                .spawn(move || {
+                    let key = thread_key;
+                    let from_commit = key.from_commit.as_deref();
+                    let base = key.range_base();
+                    let mut previous = Vec::new();
+                    let fetch_previous =
+                        |files: &HashSet<AnchoredSystemPathBuf>,
+                         previous: &mut Vec<PrefetchedContent>| {
+                            for candidate in candidates.iter() {
+                                if previous.iter().any(|(path, _)| path == candidate) {
+                                    continue;
+                                }
+                                let Ok(anchored) = key.turbo_root.anchor(candidate) else {
+                                    continue;
+                                };
+                                if files.contains(&anchored) {
+                                    previous.push((
+                                        candidate.clone(),
+                                        worker.previous_content_at(&base, candidate),
+                                    ));
+                                }
+                            }
+                        };
+                    // Committed changes are known first; their base content is
+                    // fetched while the uncommitted-change scans still run.
+                    let files = worker.changed_files(
+                        &key.turbo_root,
+                        from_commit,
+                        key.to_commit.as_deref(),
+                        key.include_uncommitted,
+                        key.merge_base,
+                        |committed| fetch_previous(committed, &mut previous),
+                    );
+                    if let Ok(files) = &files {
+                        fetch_previous(files, &mut previous);
+                    }
+                    PrefetchedChanges { files, previous }
+                });
+            if let Ok(handle) = spawned {
+                git.change_prefetch.insert(key, handle);
+            }
+        }
+    }
+}
+
+/// Arguments for one [`SCM::prefetch_changes`] change-detection query.
+#[derive(Debug, Clone)]
+pub struct ChangedFilesRequest {
+    pub turbo_root: AbsoluteSystemPathBuf,
+    pub from_commit: Option<String>,
+    pub to_commit: Option<String>,
+    pub include_uncommitted: bool,
+    pub merge_base: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChangedFilesKey {
+    turbo_root: AbsoluteSystemPathBuf,
+    from_commit: Option<String>,
+    to_commit: Option<String>,
+    include_uncommitted: bool,
+    merge_base: bool,
+}
+
+impl ChangedFilesKey {
+    fn range_base(&self) -> RangeBase {
+        RangeBase::new(
+            self.from_commit.as_deref(),
+            self.to_commit.as_deref(),
+            self.merge_base,
+        )
+    }
+}
+
+/// The revision a range's previous file contents are read from: `from_commit`,
+/// or its merge base with `to_commit` (`HEAD` when absent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RangeBase {
+    from_commit: Option<String>,
+    /// Only meaningful for merge-base ranges; `None` otherwise.
+    to_commit: Option<String>,
+    merge_base: bool,
+}
+
+impl RangeBase {
+    fn new(from_commit: Option<&str>, to_commit: Option<&str>, merge_base: bool) -> Self {
+        Self {
+            from_commit: from_commit.map(str::to_owned),
+            to_commit: to_commit.filter(|_| merge_base).map(str::to_owned),
+            merge_base,
+        }
+    }
+}
+
+/// A prefetched base-revision file: its path and `git show` result.
+type PrefetchedContent = (AbsoluteSystemPathBuf, Result<Vec<u8>, Error>);
+
+struct PrefetchedChanges {
+    files: Result<HashSet<AnchoredSystemPathBuf>, Error>,
+    previous: Vec<PrefetchedContent>,
+}
+
+type PreviousContentEntry = (RangeBase, AbsoluteSystemPathBuf, Result<Vec<u8>, Error>);
+
+/// Pending and completed prefetched change-detection results.
+#[derive(Default)]
+pub(crate) struct ChangePrefetch {
+    pending: std::sync::Mutex<Vec<(ChangedFilesKey, std::thread::JoinHandle<PrefetchedChanges>)>>,
+    previous_content: std::sync::Mutex<Vec<PreviousContentEntry>>,
+}
+
+impl ChangePrefetch {
+    fn contains(&self, key: &ChangedFilesKey) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .any(|(pending, _)| pending == key)
+    }
+
+    fn insert(&self, key: ChangedFilesKey, handle: std::thread::JoinHandle<PrefetchedChanges>) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((key, handle));
+    }
+
+    fn take_changed_files(
+        &self,
+        key: &ChangedFilesKey,
+    ) -> Option<Result<HashSet<AnchoredSystemPathBuf>, Error>> {
+        let handle = {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let index = pending.iter().position(|(pending, _)| pending == key)?;
+            pending.swap_remove(index).1
+        };
+        let PrefetchedChanges { files, previous } = match handle.join() {
+            Ok(prefetched) => prefetched,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        self.previous_content
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend(
+                previous
+                    .into_iter()
+                    .map(|(path, content)| (key.range_base(), path, content)),
+            );
+        Some(files)
+    }
+
+    fn take_previous_content(
+        &self,
+        base: &RangeBase,
+        file_path: &AbsoluteSystemPath,
+    ) -> Option<Result<Vec<u8>, Error>> {
+        let mut previous = self
+            .previous_content
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let index = previous
+            .iter()
+            .position(|(entry, path, _)| entry == base && &**path == file_path)?;
+        Some(previous.swap_remove(index).2)
     }
 }
 
@@ -259,7 +535,8 @@ impl GitRepo {
         Ok(output.trim().to_owned())
     }
 
-    fn validate_git_ref(git_ref: &str) -> Result<(), Error> {
+    /// Rejects a ref that git would read as an option (`-...`).
+    pub fn validate_git_ref(git_ref: &str) -> Result<(), Error> {
         if git_ref.starts_with('-') {
             return Err(Error::InvalidGitRef(git_ref.to_string()));
         }
@@ -316,7 +593,7 @@ impl GitRepo {
         // workspaces) that subprocess re-hashes every tracked file with
         // sha1dc and costs seconds of serial wall time.
         let info_attributes_exists = self
-            .root
+            .root()
             .join_components(&[".git", "info", "attributes"])
             .exists();
         if let Some((root, sensitivity)) =
@@ -410,13 +687,31 @@ impl GitRepo {
         // commits, HEAD doesn't exist and git exits with code 128. Fall back
         // to `git diff --cached` which diffs the index against an empty tree,
         // correctly capturing staged file content without needing HEAD.
+        //
+        // Both commands disable Git's opportunistic index refresh. The dirty
+        // hash is metadata, so collecting it must not mutate the repository or
+        // contend with a concurrent Git command for .git/index.lock.
         let diff_has_content = match self.stream_diff_into_hasher(
-            &["diff", "HEAD", "--no-ext-diff", "--no-color"],
+            &[
+                "-c",
+                "diff.autoRefreshIndex=false",
+                "diff",
+                "HEAD",
+                "--no-ext-diff",
+                "--no-color",
+            ],
             &mut hasher,
         ) {
             Some(has_content) => has_content,
             None => match self.stream_diff_into_hasher(
-                &["diff", "--cached", "--no-ext-diff", "--no-color"],
+                &[
+                    "-c",
+                    "diff.autoRefreshIndex=false",
+                    "diff",
+                    "--cached",
+                    "--no-ext-diff",
+                    "--no-color",
+                ],
                 &mut hasher,
             ) {
                 Some(has_content) => has_content,
@@ -445,10 +740,10 @@ impl GitRepo {
 
         use sha2::Digest;
 
-        let mut child = match Command::new(self.bin.as_std_path())
+        let mut child = match self
+            .cli
+            .command()
             .args(args)
-            .current_dir(&self.root)
-            .env("GIT_OPTIONAL_LOCKS", "0")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -529,7 +824,10 @@ impl GitRepo {
         None
     }
 
-    fn resolve_base(&self, base_override: Option<&str>, env: CIEnv) -> Result<String, Error> {
+    /// The base ref of a change comparison: `base_override` (validated), else
+    /// the GitHub Actions base (with the `origin/` fallback when that future
+    /// flag is on), else `main`, else `master`.
+    pub fn resolve_base(&self, base_override: Option<&str>, env: CIEnv) -> Result<String, Error> {
         if let Some(valid_from) = base_override {
             Self::validate_git_ref(valid_from)?;
             return Ok(valid_from.to_string());
@@ -545,7 +843,9 @@ impl GitRepo {
                 self.execute_git_command(&["rev-parse", "--end-of-options", &github_base_ref], "");
             match local_result {
                 Ok(_) => {
-                    eprintln!("Resolved base ref from GitHub Actions event: {github_base_ref}");
+                    turborepo_stdio::stderrln!(
+                        "Resolved base ref from GitHub Actions event: {github_base_ref}"
+                    );
                     return Ok(github_base_ref);
                 }
                 Err(local_error) if self.github_actions_remote_base_ref_fallback => {
@@ -554,17 +854,19 @@ impl GitRepo {
                         .execute_git_command(&["rev-parse", "--end-of-options", &remote_ref], "")
                     {
                         Ok(_) => {
-                            eprintln!("Resolved base ref from GitHub Actions event: {remote_ref}");
+                            turborepo_stdio::stderrln!(
+                                "Resolved base ref from GitHub Actions event: {remote_ref}"
+                            );
                             return Ok(remote_ref);
                         }
-                        Err(remote_error) => eprintln!(
+                        Err(remote_error) => turborepo_stdio::stderrln!(
                             "Failed to resolve base ref '{github_base_ref}' ({local_error}) or \
                              '{remote_ref}' ({remote_error}) from GitHub Actions event"
                         ),
                     }
                 }
                 Err(error) => {
-                    eprintln!(
+                    turborepo_stdio::stderrln!(
                         "Failed to resolve base ref '{github_base_ref}' from GitHub Actions \
                          event: {error}"
                     );
@@ -576,6 +878,9 @@ impl GitRepo {
         default_base_ref(|branch| self.execute_git_command(&["rev-parse", branch], "").is_ok())
     }
 
+    /// `on_committed` runs with the committed (`diff-tree`) changes as soon
+    /// as they are known, while the uncommitted-change scans may still be
+    /// running. It is not called if the committed diff fails.
     fn changed_files(
         &self,
         turbo_root: &AbsoluteSystemPath,
@@ -583,8 +888,9 @@ impl GitRepo {
         to_commit: Option<&str>,
         include_uncommitted: bool,
         merge_base: bool,
+        on_committed: impl FnOnce(&HashSet<AnchoredSystemPathBuf>),
     ) -> Result<HashSet<AnchoredSystemPathBuf>, Error> {
-        let turbo_root_relative_to_git_root = self.root.anchor(turbo_root)?;
+        let turbo_root_relative_to_git_root = self.root().anchor(turbo_root)?;
         let pathspec = turbo_root_relative_to_git_root.as_str();
 
         let mut files = HashSet::new();
@@ -603,40 +909,60 @@ impl GitRepo {
 
         args.extend(["--end-of-options", &valid_from, to_commit]);
 
-        let output = self.execute_git_command(&args, pathspec)?;
-        self.add_files_from_stdout(&mut files, turbo_root, output)?;
-
         // We only care about non-tracked files if we haven't specified both ends up the
         // comparison
-        if include_uncommitted {
-            // Add untracked files or unstaged changes, i.e. files that are not in git at
-            // all
-            let ls_files_output = self.execute_git_command(
-                &[
-                    "ls-files",
-                    "--others",
-                    "--modified",
-                    "--exclude-standard",
-                    "-z",
-                ],
-                pathspec,
-            )?;
-            self.add_files_from_stdout(&mut files, turbo_root, ls_files_output)?;
-            // Include any files that have been staged, but not committed
-            let diff_output =
-                self.execute_git_command(&["diff", "--name-only", "--cached", "-z"], pathspec)?;
-            self.add_files_from_stdout(&mut files, turbo_root, diff_output)?;
+        if !include_uncommitted {
+            let output = self.execute_git_command(&args, pathspec)?;
+            self.add_files_from_stdout(&mut files, turbo_root, output)?;
+            on_committed(&files);
+            return Ok(files);
         }
 
-        Ok(files)
+        // The three queries are independent read-only git invocations, so they
+        // run concurrently. Results are applied, and errors reported, in the
+        // same order as running them one after another.
+        std::thread::scope(|scope| {
+            // Add untracked files or unstaged changes, i.e. files that are not in git at
+            // all
+            let ls_files = scope.spawn(|| {
+                self.execute_git_command(
+                    &[
+                        "ls-files",
+                        "--others",
+                        "--modified",
+                        "--exclude-standard",
+                        "-z",
+                    ],
+                    pathspec,
+                )
+            });
+            // Include any files that have been staged, but not committed
+            let staged = scope.spawn(|| {
+                // Both sides of a rename can affect different packages.
+                self.execute_git_command(
+                    &["diff", "--name-only", "--cached", "--no-renames", "-z"],
+                    pathspec,
+                )
+            });
+            let join = |handle: std::thread::ScopedJoinHandle<'_, Result<Vec<u8>, Error>>| {
+                handle
+                    .join()
+                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+            };
+
+            let output = self.execute_git_command(&args, pathspec)?;
+            self.add_files_from_stdout(&mut files, turbo_root, output)?;
+            on_committed(&files);
+
+            self.add_files_from_stdout(&mut files, turbo_root, join(ls_files)?)?;
+            self.add_files_from_stdout(&mut files, turbo_root, join(staged)?)?;
+            Ok(files)
+        })
     }
 
     pub fn execute_git_command(&self, args: &[&str], pathspec: &str) -> Result<Vec<u8>, Error> {
-        let mut command = Command::new(self.bin.as_std_path());
-        command
-            .args(args)
-            .current_dir(&self.root)
-            .env("GIT_OPTIONAL_LOCKS", "0");
+        let mut command = self.cli.command();
+        command.args(args);
 
         if !pathspec.is_empty() {
             command.arg("--").arg(pathspec);
@@ -676,21 +1002,40 @@ impl GitRepo {
         turbo_root: &AbsoluteSystemPath,
         path: &RelativeUnixPath,
     ) -> Result<AnchoredSystemPathBuf, Error> {
-        let absolute_file_path = self.root.join_unix_path(path);
+        let absolute_file_path = self.root().join_unix_path(path);
         let anchored_to_turbo_root_file_path = turbo_root.anchor(&absolute_file_path)?;
         Ok(anchored_to_turbo_root_file_path)
     }
 
-    fn previous_content(
+    fn previous_content_at(
         &self,
-        from_commit: Option<&str>,
+        base: &RangeBase,
         file_path: &AbsoluteSystemPath,
     ) -> Result<Vec<u8>, Error> {
-        let anchored_file_path = self.root.anchor(file_path)?;
-        let valid_from = self.resolve_base(from_commit, CIEnv::new())?;
-        let arg = format!("{}:{}", valid_from, anchored_file_path.as_str());
+        let anchored_file_path = self.root().anchor(file_path)?;
+        let revision = self.resolve_range_base(base)?;
+        let arg = format!("{}:{}", revision, anchored_file_path.to_unix());
 
         self.execute_git_command(&["show", "--end-of-options", &arg], "")
+    }
+
+    /// Resolves the revision `diff-tree` compares against for this range.
+    fn resolve_range_base(&self, base: &RangeBase) -> Result<String, Error> {
+        let valid_from = self.resolve_base(base.from_commit.as_deref(), CIEnv::new())?;
+        if !base.merge_base {
+            return Ok(valid_from);
+        }
+        let to_commit = base.to_commit.as_deref().unwrap_or("HEAD");
+        Self::validate_git_ref(to_commit)?;
+        let output = self.execute_git_command(
+            &["merge-base", "--end-of-options", &valid_from, to_commit],
+            "",
+        )?;
+        let merge_base = String::from_utf8_lossy(&output).trim().to_string();
+        if merge_base.is_empty() {
+            return Err(Error::UnableToResolveRef);
+        }
+        Ok(merge_base)
     }
 }
 
@@ -747,7 +1092,7 @@ mod tests {
 
     use tempfile::{NamedTempFile, TempDir};
     use test_case::test_case;
-    use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, PathError};
+    use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf, PathError};
     use which::which;
 
     use super::{CIEnv, InvalidRange, default_base_ref, previous_content};
@@ -755,6 +1100,31 @@ mod tests {
         Error, GitRepo, RepoGitIndex, SCM,
         git::{GitHubCommit, GitHubEvent},
     };
+
+    #[test]
+    fn previous_content_reads_nested_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "--quiet", "--initial-branch=main"]);
+        fs::create_dir_all(root.join("packages").join("a")).unwrap();
+        let contents = b"{\"name\":\"a\"}\n";
+        fs::write(
+            root.join("packages").join("a").join("package.json"),
+            contents,
+        )
+        .unwrap();
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "--quiet", "-m", "nested manifest"]);
+        assert_eq!(
+            previous_content(
+                root.to_path_buf(),
+                Some("HEAD"),
+                "packages/a/package.json".to_string()
+            )
+            .unwrap(),
+            contents
+        );
+    }
 
     fn run_git(repo_root: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
@@ -795,6 +1165,90 @@ mod tests {
     }
 
     #[test]
+    fn tracked_changed_files_exclude_generated_outputs_and_keep_deletions() -> Result<(), Error> {
+        for nested in [false, true] {
+            let (_repo, path) = setup_repository(Some("main"))?;
+            let dir = if nested {
+                path.join("nested[repo]")
+            } else {
+                path.clone()
+            };
+            fs::create_dir_all(&dir)?;
+            fs::write(dir.join(".gitignore"), "ignored.txt\n")?;
+            for file in ["tracked.txt", "removed.txt", "deleted.txt"] {
+                fs::write(dir.join(file), "original")?;
+            }
+            run_git(&path, &["add", "."]);
+            run_git(&path, &["commit", "-m", "Initial"]);
+            fs::write(dir.join("generated.txt"), "generated")?;
+            fs::write(dir.join("ignored.txt"), "generated")?;
+            fs::write(dir.join("staged.txt"), "staged")?;
+            run_git(&dir, &["add", "staged.txt"]);
+            run_git(&dir, &["rm", "--cached", "removed.txt"]);
+            fs::remove_file(dir.join("deleted.txt"))?;
+            let root = AbsoluteSystemPath::from_std_path(&dir)?;
+            let scm = SCM::new(root);
+            let changed: HashSet<_> = [
+                "tracked.txt",
+                "removed.txt",
+                "deleted.txt",
+                "staged.txt",
+                "generated.txt",
+                "ignored.txt",
+            ]
+            .into_iter()
+            .map(|file| AnchoredSystemPathBuf::from_raw(file).unwrap())
+            .collect();
+            let expected: HashSet<_> = ["tracked.txt", "removed.txt", "deleted.txt", "staged.txt"]
+                .into_iter()
+                .map(|file| AnchoredSystemPathBuf::from_raw(file).unwrap())
+                .collect();
+            assert_eq!(scm.tracked_changed_files(root, &changed)?, expected);
+            assert!(
+                SCM::Manual(crate::FileHashMode::ContentOnly)
+                    .tracked_changed_files(root, &changed)?
+                    .is_empty()
+            );
+            run_git(&dir, &["add", "-u"]);
+            run_git(&path, &["commit", "-m", "Remove tracked files"]);
+            let selected = scm.tracked_changed_files(root, &changed)?;
+            assert!(!selected.contains(&AnchoredSystemPathBuf::from_raw("deleted.txt")?));
+            assert!(!selected.contains(&AnchoredSystemPathBuf::from_raw("removed.txt")?));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_hash_does_not_refresh_git_index() -> Result<(), Error> {
+        let (_repo, path) = setup_repository(Some("main"))?;
+        fs::write(path.join(".gitattributes"), "*.txt text\n")?;
+        fs::write(path.join("file.txt"), "contents\n")?;
+        run_git(&path, &["add", "."]);
+        run_git(&path, &["commit", "-m", "Initial"]);
+
+        let root = AbsoluteSystemPathBuf::try_from(path.as_path())?;
+        let scm = SCM::new(&root);
+        let repo_index = scm
+            .build_repo_index_eager()
+            .expect("failed to build repo index");
+        let index_path = root.join_components(&[".git", "index"]);
+        let index_before = fs::read(index_path.as_std_path())?;
+
+        // Make the working tree stat-dirty without changing file content. The
+        // .gitattributes file forces the dirty-hash path to run git diff rather
+        // than using the repo-index clean-tree shortcut.
+        let file = root.join_component("file.txt");
+        fs::write(file.as_std_path(), "contents\n")?;
+        let file_handle = fs::File::options().write(true).open(file.as_std_path())?;
+        file_handle
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(1))?;
+
+        assert!(scm.get_dirty_hash_from_repo_index(&repo_index).is_none());
+        assert_eq!(index_before, fs::read(index_path.as_std_path())?);
+        Ok(())
+    }
+
+    #[test]
     fn committed_path_detection_does_not_require_blob_contents() {
         let (_temp, repo) = setup_repository(Some("main")).unwrap();
         run_git(
@@ -821,7 +1275,11 @@ mod tests {
             &["-c", "commit.gpgsign=false", "commit", "-m", "Lock"],
         );
         assert!(scm.is_path_committed(&lock).unwrap());
-        assert!(!SCM::Manual.is_path_committed(&lock).unwrap());
+        assert!(
+            !SCM::Manual(crate::FileHashMode::ContentOnly)
+                .is_path_committed(&lock)
+                .unwrap()
+        );
 
         let blob = run_git(&repo, &["rev-parse", "HEAD:nested[repo]/turbo.lock"]);
         fs::remove_file(&lock).unwrap();
@@ -1026,6 +1484,60 @@ mod tests {
         );
         Ok(())
     }
+    #[test_case("", "index.js", "moved.js"; "repository_root")]
+    #[test_case("nested repo", "file with spaces.txt", "renamed file.txt"; "nested_root_with_spaces")]
+    fn test_staged_rename_includes_both_paths(
+        prefix: &str,
+        source_name: &str,
+        destination_name: &str,
+    ) -> Result<(), Error> {
+        let (_repo, repo_path) = setup_repository(None)?;
+        let turbo_root = repo_path.join(prefix);
+        fs::create_dir_all(turbo_root.join("packages/util"))?;
+        fs::create_dir_all(turbo_root.join("packages/another"))?;
+        let source = Path::new(prefix).join("packages/util").join(source_name);
+        let destination = Path::new(prefix)
+            .join("packages/another")
+            .join(destination_name);
+        fs::write(repo_path.join(&source), "module.exports = 42;\n")?;
+        commit_file(&repo_path, &source, None);
+        run_git(&repo_path, &["config", "diff.renames", "true"]);
+        run_git(
+            &repo_path,
+            &[
+                "mv",
+                &source.to_string_lossy(),
+                &destination.to_string_lossy(),
+            ],
+        );
+        assert!(run_git(&repo_path, &["diff", "--cached", "--name-status"]).starts_with("R100"));
+
+        let files = changed_files(
+            repo_path.clone(),
+            turbo_root.clone(),
+            Some("HEAD"),
+            None,
+            true,
+        )?;
+        assert_eq!(
+            files,
+            HashSet::from([
+                Path::new("packages")
+                    .join("util")
+                    .join(source_name)
+                    .to_string_lossy()
+                    .into_owned(),
+                Path::new("packages")
+                    .join("another")
+                    .join(destination_name)
+                    .to_string_lossy()
+                    .into_owned(),
+            ])
+        );
+        assert!(changed_files(repo_path, turbo_root, Some("HEAD"), None, false)?.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn test_merge_base() -> Result<(), Error> {
         let (repo_root, repo_path) = setup_repository(None)?;
@@ -1077,6 +1589,179 @@ mod tests {
             HashSet::from(["qux.js".to_string(), "baz.js".to_string()])
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn previous_content_in_range_reads_at_merge_base() -> Result<(), Error> {
+        let (repo_root, repo_path) = setup_repository(Some("main"))?;
+        let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
+        let lockfile = root.join_component("yarn.lock");
+
+        fs::write(repo_root.path().join("yarn.lock"), "branch point")?;
+        let branch_point = commit_file(&repo_path, Path::new("yarn.lock"), None);
+        run_git(&repo_path, &["checkout", "-b", "feature"]);
+        fs::write(repo_root.path().join("yarn.lock"), "feature")?;
+        commit_file(&repo_path, Path::new("yarn.lock"), None);
+        run_git(&repo_path, &["checkout", "main"]);
+        fs::write(repo_root.path().join("yarn.lock"), "main tip")?;
+        commit_file(&repo_path, Path::new("yarn.lock"), None);
+        run_git(&repo_path, &["checkout", "feature"]);
+
+        let scm = SCM::new(&root);
+        assert_eq!(scm.previous_content(Some("main"), &lockfile)?, b"main tip");
+        assert_eq!(
+            scm.previous_content_in_range(Some("main"), None, false, &lockfile)?,
+            b"main tip"
+        );
+        assert_eq!(
+            scm.previous_content_in_range(Some("main"), None, true, &lockfile)?,
+            b"branch point"
+        );
+        assert_eq!(
+            scm.previous_content_in_range(Some("main"), Some("HEAD"), true, &lockfile)?,
+            b"branch point"
+        );
+        assert_eq!(
+            scm.previous_content_in_range(Some(&branch_point), Some("main"), true, &lockfile)?,
+            b"branch point"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prefetched_changes_match_direct_queries_and_are_consumed_once() -> Result<(), Error> {
+        let (repo_root, repo_path) = setup_repository(Some("main"))?;
+        fs::write(repo_root.path().join("yarn.lock"), "old")?;
+        fs::write(repo_root.path().join("foo.js"), "let z = 0;")?;
+        run_git(&repo_path, &["add", "yarn.lock"]);
+        let base = commit_file(&repo_path, Path::new("foo.js"), None);
+        fs::write(repo_root.path().join("yarn.lock"), "new")?;
+        commit_file(&repo_path, Path::new("yarn.lock"), None);
+        // Unstaged, untracked, and staged changes on top of the commits.
+        fs::write(repo_root.path().join("foo.js"), "let z = 1;")?;
+        fs::write(repo_root.path().join("untracked.js"), "")?;
+        fs::write(repo_root.path().join("staged.js"), "")?;
+        run_git(&repo_path, &["add", "staged.js"]);
+
+        let root = AbsoluteSystemPathBuf::try_from(repo_root.path())?;
+        let lockfile = root.join_component("yarn.lock");
+        let direct_scm = SCM::new(&root);
+        let direct = direct_scm
+            .changed_files(&root, Some(&base), None, true, true, true)?
+            .unwrap();
+        let direct_previous = direct_scm.previous_content(Some(&base), &lockfile)?;
+        assert_eq!(direct_previous, b"old");
+
+        let scm = SCM::new(&root);
+        scm.prefetch_changes(
+            vec![super::ChangedFilesRequest {
+                turbo_root: root.clone(),
+                from_commit: Some(base.clone()),
+                to_commit: None,
+                include_uncommitted: true,
+                merge_base: true,
+            }],
+            vec![lockfile.clone(), root.join_component("pnpm-lock.yaml")],
+        );
+        // Clones share the prefetched results.
+        let clone = scm.clone();
+        let SCM::Git(git) = &clone else {
+            panic!("expected git scm");
+        };
+        let prefetched = clone
+            .changed_files(&root, Some(&base), None, true, true, true)?
+            .unwrap();
+        assert_eq!(prefetched, direct);
+        assert_eq!(
+            prefetched
+                .iter()
+                .map(|f| f.to_string())
+                .collect::<HashSet<_>>(),
+            HashSet::from([
+                "yarn.lock".to_string(),
+                "foo.js".to_string(),
+                "untracked.js".to_string(),
+                "staged.js".to_string(),
+            ])
+        );
+        assert!(git.change_prefetch.pending.lock().unwrap().is_empty());
+        assert_eq!(
+            git.change_prefetch.previous_content.lock().unwrap().len(),
+            1
+        );
+        // Content prefetched for a merge-base range is served only to the
+        // same range, not to a plain read at the base tip.
+        assert_eq!(
+            clone.previous_content(Some(&base), &lockfile)?,
+            direct_previous
+        );
+        assert_eq!(
+            git.change_prefetch.previous_content.lock().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            clone.previous_content_in_range(Some(&base), None, true, &lockfile)?,
+            direct_previous
+        );
+        assert!(
+            git.change_prefetch
+                .previous_content
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        // Consumed results fall back to direct queries.
+        assert_eq!(
+            scm.changed_files(&root, Some(&base), None, true, true, true)?
+                .unwrap(),
+            direct
+        );
+        assert_eq!(
+            scm.previous_content(Some(&base), &lockfile)?,
+            direct_previous
+        );
+
+        // A mismatched query is not served from the prefetch.
+        scm.prefetch_changes(
+            vec![super::ChangedFilesRequest {
+                turbo_root: root.clone(),
+                from_commit: Some(base.clone()),
+                to_commit: None,
+                include_uncommitted: false,
+                merge_base: true,
+            }],
+            Vec::new(),
+        );
+        assert_eq!(
+            scm.changed_files(&root, Some(&base), None, true, true, true)?
+                .unwrap(),
+            direct
+        );
+        assert_eq!(
+            scm.changed_files(&root, Some(&base), None, false, true, true)?
+                .unwrap()
+                .iter()
+                .map(|f| f.to_string())
+                .collect::<HashSet<_>>(),
+            HashSet::from(["yarn.lock".to_string()])
+        );
+
+        // Errors are preserved through the prefetch.
+        scm.prefetch_changes(
+            vec![super::ChangedFilesRequest {
+                turbo_root: root.clone(),
+                from_commit: Some("does-not-exist".to_string()),
+                to_commit: None,
+                include_uncommitted: true,
+                merge_base: true,
+            }],
+            Vec::new(),
+        );
+        assert!(
+            scm.changed_files(&root, Some("does-not-exist"), None, true, false, true)
+                .is_err()
+        );
         Ok(())
     }
 
@@ -2001,7 +2686,10 @@ mod tests {
 
     #[test]
     fn test_dirty_hash_manual_scm_returns_none() {
-        assert_eq!(SCM::Manual.get_dirty_hash(), None);
+        assert_eq!(
+            SCM::Manual(crate::FileHashMode::ContentOnly).get_dirty_hash(),
+            None
+        );
     }
 
     /// Differential matrix: the repo-index dirty hash must agree with the
@@ -2553,14 +3241,8 @@ mod tests {
     }
 
     fn make_git_repo(root: &AbsoluteSystemPath) -> GitRepo {
-        let bin = GitRepo::find_bin().expect("git binary required for tests");
-        GitRepo {
-            root: root.to_owned(),
-            bin,
-            attrs: std::sync::OnceLock::new(),
-            github_actions_remote_base_ref_fallback: false,
-            slowest_files: None,
-        }
+        let bin = crate::GitCli::find_bin().expect("git binary required for tests");
+        GitRepo::with_bin_and_root(bin, root.to_owned())
     }
 
     #[test]

@@ -380,6 +380,17 @@ pub enum Error {
         text: NamedSource<String>,
     },
 
+    #[error(
+        "The \"setup\" key can only be used in the root turbo.json. Please remove it from Package \
+         Configurations."
+    )]
+    SetupInPackage {
+        #[label("setup key found here")]
+        span: Option<SourceSpan>,
+        #[source_code]
+        text: NamedSource<String>,
+    },
+
     #[error("The \"global\" key requires \"futureFlags.globalConfiguration\" to be enabled.")]
     #[diagnostic(help(
         "Add `\"futureFlags\": {{ \"globalConfiguration\": true }}` to your root turbo.json."
@@ -400,6 +411,89 @@ pub enum Error {
         key: &'static str,
         rename_hint: String,
         #[label("move this inside \"global\"")]
+        span: Option<SourceSpan>,
+        #[source_code]
+        text: NamedSource<String>,
+    },
+
+    // ============================================================
+    // Setup policy errors
+    // ============================================================
+    #[error("The \"setup\" key requires \"futureFlags.experimentalSetup\" to be enabled.")]
+    #[diagnostic(help(
+        "Add `\"futureFlags\": {{ \"experimentalSetup\": true }}` to your root turbo.json."
+    ))]
+    SetupRequiresFlag {
+        #[label("\"setup\" key found here")]
+        span: Option<SourceSpan>,
+        #[source_code]
+        text: NamedSource<String>,
+    },
+
+    #[error("The {key:?} setup policy requires `futureFlags.{flag}`.")]
+    SetupToolchainRequiresFlag {
+        key: String,
+        flag: &'static str,
+        #[label("toolchain is not enabled")]
+        span: Option<SourceSpan>,
+        #[source_code]
+        text: NamedSource<String>,
+    },
+
+    #[error("Setup dependencies cannot be \"locked\" when tools are \"skip\".")]
+    #[diagnostic(help(
+        "Dependency setup needs a managed tool. Set `tools` to \"managed\", or set `dependencies` \
+         to \"skip\"."
+    ))]
+    SetupLockedDependenciesWithSkippedTools {
+        #[label("locked dependencies with skipped tools")]
+        span: Option<SourceSpan>,
+        #[source_code]
+        text: NamedSource<String>,
+    },
+
+    #[error("Invalid setup registry: {reason}.")]
+    #[diagnostic(help(
+        "List each registry once under `setup.registries`: the string \"aqua\" for the built-in \
+         registry, or {{ \"name\": ..., \"path\": ... }} for a registry file in this repository."
+    ))]
+    SetupInvalidRegistry {
+        reason: String,
+        #[label("invalid registry")]
+        span: Option<SourceSpan>,
+        #[source_code]
+        text: NamedSource<String>,
+    },
+
+    #[error("Invalid additional tool {tool:?}: {reason}.")]
+    #[diagnostic(help(
+        "Declare an exact version. For a tool that a registry in `setup.registries` knows by \
+         name, that is all, or add `from` to name its entry as `<registry>:<package ID>`. \
+         Otherwise declare `artifacts`: for each supported platform, an HTTPS `url`, a lowercase \
+         `sha256`, a `format`, and relative `executables` paths. Tool IDs and executable names \
+         belong to one tool."
+    ))]
+    SetupInvalidAdditionalTool {
+        tool: String,
+        reason: String,
+        #[label("invalid declaration")]
+        span: Option<SourceSpan>,
+        #[source_code]
+        text: NamedSource<String>,
+    },
+
+    #[error(
+        "setup.mirrors.{key} must be an absolute HTTPS URL without credentials, a query, or a \
+         fragment."
+    )]
+    #[diagnostic(help(
+        "Commit a credential-free base URL that serves the official paths, such as \
+         https://mirror.example.com/nodejs/dist. Mirror values are masked here because they may \
+         contain a secret."
+    ))]
+    SetupInvalidMirror {
+        key: &'static str,
+        #[label("invalid mirror")]
         span: Option<SourceSpan>,
         #[source_code]
         text: NamedSource<String>,

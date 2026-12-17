@@ -21,7 +21,9 @@ use crate::package_graph::{
 
 mod package;
 
-const DEFAULT_GLOBAL_DEPS: &[&str] = &["turbo.json", "turbo.jsonc"];
+pub const ROOT_GITATTRIBUTES: &str = ".gitattributes";
+
+const DEFAULT_GLOBAL_DEPS: &[&str] = &["turbo.json", "turbo.jsonc", ROOT_GITATTRIBUTES];
 
 /// Managed toolchain resolution affects every package and task, even when
 /// configured global dependency globs exclude the lockfile.
@@ -36,26 +38,38 @@ pub enum LockfileChange {
     ChangedPackages(HashSet<turborepo_lockfiles::Package>),
 }
 
+/// One file that can change external resolution, as it stood before the
+/// change. A changed resolution file only describes what is affected once the
+/// ecosystem that owns it resolves the difference.
+pub struct ChangedResolutionFile {
+    /// The file's repository-relative path, which selects the resolver.
+    pub path: AnchoredSystemPathBuf,
+    /// The file's contents at the base of the compared range.
+    pub previous_contents: Vec<u8>,
+}
+
 /// This describes the state of a change to a lockfile.
 pub enum LockfileContents {
+    /// Changes resolved from two explicit SCM snapshots.
+    Resolved(Vec<ExternalDependencyChange>),
     /// We know the lockfile did not change
     Unchanged,
     /// We know the lockfile changed but don't have the file contents of the
     /// previous lockfile (i.e. `git status`, or perhaps a lockfile that was
     /// deleted or otherwise inaccessible with the information we have)
     UnknownChange,
-    /// We know the lockfile changed and have its repository-relative path and
-    /// the contents of the previous lockfile.
-    Changed {
-        path: AnchoredSystemPathBuf,
-        previous_contents: Vec<u8>,
-    },
+    /// We know these resolution files changed and have their contents before
+    /// the change. Every one of them contributes affected packages.
+    Changed(Vec<ChangedResolutionFile>),
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub enum PackageInclusionReason {
     /// All the packages are invalidated
     All(AllPackageChangeReason),
+    /// A package the root `package.json` depends on changed, and this
+    /// package inherits root dependencies, so every one of its tasks changed
+    RootInternalDepChanged { root_internal_dep: PackageName },
     /// Root task was run
     RootTask { task: String },
     /// We conservatively assume that the root package is changed because
@@ -112,10 +126,49 @@ pub fn merge_changed_packages<T: Hash + Eq>(
     }
 }
 
+/// Merges lockfile-derived changes into the packages changed by files.
+///
+/// Each package carries a single reason, but a package can be invalidated for
+/// two independent reasons at once: a file inside it changed, and its resolved
+/// dependency closure changed. Task-level affectedness seeds a package's tasks
+/// from its lockfile reason, so a file change must not swallow it.
+pub fn merge_lockfile_changes(
+    changed_packages: &mut HashMap<WorkspacePackage, PackageInclusionReason>,
+    lockfile_changes: impl IntoIterator<Item = ExternalDependencyChange>,
+) {
+    for change in lockfile_changes {
+        let already_lockfile_change = changed_packages.get(&change.package).is_some_and(|reason| {
+            matches!(
+                reason,
+                PackageInclusionReason::LockfileChanged { .. }
+                    | PackageInclusionReason::ConservativeRootLockfileChanged
+            )
+        });
+        if already_lockfile_change {
+            continue;
+        }
+        changed_packages.insert(
+            change.package,
+            PackageInclusionReason::LockfileChanged {
+                added: change.added,
+                removed: change.removed,
+            },
+        );
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PackageChanges {
     All(AllPackageChangeReason),
     Some(HashMap<WorkspacePackage, PackageInclusionReason>),
+}
+
+enum FileChanges {
+    All(AllPackageChangeReason),
+    Some {
+        packages: HashMap<WorkspacePackage, PackageInclusionReason>,
+        root_dependency_changed: Option<PackageName>,
+    },
 }
 
 pub struct ChangeMapper<'a, PD> {
@@ -172,86 +225,93 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
         let filtered_changed_files = self.filter_ignored_files(changed_files.iter())?;
 
         // calculate lockfile_change here based on changed_files
-        match self.get_changed_packages(filtered_changed_files.into_iter()) {
-            PackageChanges::All(reason) => Ok(PackageChanges::All(reason)),
-
-            PackageChanges::Some(mut changed_pkgs) => {
-                match lockfile_contents {
-                    LockfileContents::Changed {
-                        path,
-                        previous_contents,
-                    } => {
-                        // if we run into issues, don't error, just assume all packages have changed
-                        let Ok(lockfile_changes) =
-                            self.get_changed_packages_from_lockfile(&path, &previous_contents)
-                        else {
-                            debug!(
-                                "unable to determine lockfile changes, assuming all packages \
-                                 changed"
-                            );
-                            return Ok(PackageChanges::All(
-                                AllPackageChangeReason::LockfileChangeDetectionFailed,
-                            ));
-                        };
-                        debug!(
-                            "found {} packages changed by lockfile",
-                            lockfile_changes.len()
-                        );
-                        merge_changed_packages(
-                            &mut changed_pkgs,
-                            lockfile_changes.into_iter().map(|change| {
-                                let ExternalDependencyChange {
-                                    package,
-                                    added,
-                                    removed,
-                                } = change;
-                                (
-                                    package,
-                                    PackageInclusionReason::LockfileChanged { added, removed },
-                                )
-                            }),
-                        );
-
-                        if let Err(error) =
-                            self.add_relationship_affected_packages(&mut changed_pkgs)
-                        {
-                            tracing::error!(%error, "relationship affectedness projection failed");
-                            return Ok(PackageChanges::All(
-                                AllPackageChangeReason::ConservativeFallback,
-                            ));
-                        }
-
-                        Ok(PackageChanges::Some(changed_pkgs))
-                    }
-
-                    // We don't have the actual contents, so just invalidate everything
-                    LockfileContents::UnknownChange => {
-                        // this can happen in a blobless checkout
-                        debug!(
-                            "we know the lockfile changed but we don't have the contents so we \
-                             have to assume all packages changed and rebuild everything"
-                        );
-                        Ok(PackageChanges::All(
-                            AllPackageChangeReason::LockfileChangedWithoutDetails,
-                        ))
-                    }
-
-                    // We don't know if the lockfile changed or not, so we can't assume anything
-                    LockfileContents::Unchanged => {
-                        debug!("the lockfile did not change");
-                        if let Err(error) =
-                            self.add_relationship_affected_packages(&mut changed_pkgs)
-                        {
-                            tracing::error!(%error, "relationship affectedness projection failed");
-                            return Ok(PackageChanges::All(
-                                AllPackageChangeReason::ConservativeFallback,
-                            ));
-                        }
-                        Ok(PackageChanges::Some(changed_pkgs))
-                    }
-                }
+        let (mut changed_pkgs, root_dependency_changed) =
+            match self.get_changed_packages(filtered_changed_files.into_iter()) {
+                FileChanges::All(reason) => return Ok(PackageChanges::All(reason)),
+                FileChanges::Some {
+                    packages,
+                    root_dependency_changed,
+                } => (packages, root_dependency_changed),
+            };
+        let mut changes = match lockfile_contents {
+            LockfileContents::Changed(changed) => {
+                // Every changed resolution file contributes. A file whose
+                // comparison cannot be resolved leaves the whole change
+                // undetermined, so one ecosystem's precise comparison never
+                // hides another's.
+                let resolved = changed
+                    .iter()
+                    .map(|file| {
+                        self.get_changed_packages_from_lockfile(&file.path, &file.previous_contents)
+                    })
+                    .collect::<Result<Vec<_>, ChangeMapError>>()
+                    .map(|each| each.concat());
+                self.apply_lockfile_changes(changed_pkgs, resolved)
             }
+            LockfileContents::Resolved(changes) => {
+                self.apply_lockfile_changes(changed_pkgs, Ok(changes))
+            }
+
+            // We don't have the actual contents, so just invalidate everything
+            LockfileContents::UnknownChange => {
+                // this can happen in a blobless checkout
+                debug!(
+                    "we know the lockfile changed but we don't have the contents so we have to \
+                     assume all packages changed and rebuild everything"
+                );
+                Ok(PackageChanges::All(
+                    AllPackageChangeReason::LockfileChangedWithoutDetails,
+                ))
+            }
+
+            // We don't know if the lockfile changed or not, so we can't assume anything
+            LockfileContents::Unchanged => {
+                debug!("the lockfile did not change");
+                if let Err(error) = self.add_relationship_affected_packages(&mut changed_pkgs) {
+                    tracing::error!(%error, "relationship affectedness projection failed");
+                    return Ok(PackageChanges::All(
+                        AllPackageChangeReason::ConservativeFallback,
+                    ));
+                }
+                Ok(PackageChanges::Some(changed_pkgs))
+            }
+        };
+        if let (Ok(PackageChanges::Some(changed_pkgs)), Some(root_internal_dep)) =
+            (&mut changes, root_dependency_changed)
+        {
+            self.pkg_graph
+                .mark_root_dependency_change(changed_pkgs, &root_internal_dep);
         }
+        changes
+    }
+
+    fn apply_lockfile_changes(
+        &self,
+        mut changed_pkgs: HashMap<WorkspacePackage, PackageInclusionReason>,
+        changes: Result<Vec<ExternalDependencyChange>, ChangeMapError>,
+    ) -> Result<PackageChanges, ChangeMapError> {
+        // if we run into issues, don't error, just assume all packages have changed
+        let Ok(lockfile_changes) = changes else {
+            debug!("unable to determine lockfile changes, assuming all packages changed");
+            return Ok(PackageChanges::All(
+                AllPackageChangeReason::LockfileChangeDetectionFailed,
+            ));
+        };
+
+        debug!(
+            "found {} packages changed by lockfile",
+            lockfile_changes.len()
+        );
+        merge_lockfile_changes(&mut changed_pkgs, lockfile_changes);
+
+        if let Err(error) = self.add_relationship_affected_packages(&mut changed_pkgs) {
+            tracing::error!(%error, "relationship affectedness projection failed");
+            return Ok(PackageChanges::All(
+                AllPackageChangeReason::ConservativeFallback,
+            ));
+        }
+
+        Ok(PackageChanges::Some(changed_pkgs))
     }
 
     fn filter_ignored_files<'b>(
@@ -268,15 +328,15 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
     fn get_changed_packages<'b>(
         &self,
         files: impl Iterator<Item = &'b AnchoredSystemPathBuf>,
-    ) -> PackageChanges {
+    ) -> FileChanges {
         let root_internal_deps = self.pkg_graph.root_internal_package_dependencies();
+        let mut every_package_inherits = None;
+        let mut root_dependency_changed = None;
         let mut changed_packages = HashMap::new();
         for file in files {
             match self.package_detector.detect_package(file) {
                 PackageMapping::Packages(packages) => {
                     for (pkg, reason) in packages {
-                        // Any co-located owner may be a root dependency, which
-                        // changes the global hash and invalidates every package.
                         if root_internal_deps.contains(&pkg) {
                             debug!(
                                 "{} changes root internal dependency: \"{}\"\nshortest path from \
@@ -285,11 +345,16 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
                                 pkg.name,
                                 self.pkg_graph.root_internal_dependency_explanation(&pkg),
                             );
-                            return PackageChanges::All(
-                                AllPackageChangeReason::RootInternalDepChanged {
-                                    root_internal_dep: pkg.name,
-                                },
-                            );
+                            if *every_package_inherits.get_or_insert_with(|| {
+                                self.pkg_graph.every_package_inherits_root_dependencies()
+                            }) {
+                                return FileChanges::All(
+                                    AllPackageChangeReason::RootInternalDepChanged {
+                                        root_internal_dep: pkg.name,
+                                    },
+                                );
+                            }
+                            root_dependency_changed.get_or_insert_with(|| pkg.name.clone());
                         }
                         debug!("{} changes \"{}\"", file.to_string(), pkg.name);
                         changed_packages.insert(pkg, reason);
@@ -297,13 +362,16 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
                 }
                 PackageMapping::All(reason) => {
                     debug!("all packages changed due to {file:?}");
-                    return PackageChanges::All(reason);
+                    return FileChanges::All(reason);
                 }
                 PackageMapping::None => {}
             }
         }
 
-        PackageChanges::Some(changed_packages)
+        FileChanges::Some {
+            packages: changed_packages,
+            root_dependency_changed,
+        }
     }
 
     fn add_relationship_affected_packages(

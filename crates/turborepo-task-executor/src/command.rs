@@ -18,6 +18,9 @@ use turborepo_types::{TaskArgs, TaskCommandOverride};
 
 use crate::MfeConfigProvider;
 
+/// Dependency that brings a package its own `microfrontends` proxy binary.
+const MICROFRONTENDS_PACKAGE: &str = "@vercel/microfrontends";
+
 fn apply_environment(cmd: &mut Command, environment: &EnvironmentVariableMap) {
     cmd.env_clear();
     cmd.envs(environment.iter());
@@ -50,6 +53,13 @@ pub trait CommandProvider<E> {
         task_id: &TaskId,
         environment: &EnvironmentVariableMap,
     ) -> Result<Option<Command>, E>;
+
+    /// Whether [`CommandProvider::command`] would produce a command for this
+    /// task, decided from the repository alone. Which provider handles a task
+    /// never depends on the environment, so asking this resolves no binary.
+    fn has_command(&self, _task_id: &TaskId) -> bool {
+        false
+    }
 }
 
 /// A collection of command providers.
@@ -97,6 +107,14 @@ impl<'a, E> CommandFactory<'a, E> {
             }
         }
         Ok(None)
+    }
+
+    /// Whether [`CommandFactory::command`] could produce a command for this
+    /// task, without resolving one.
+    pub fn has_command(&self, task_id: &TaskId) -> bool {
+        self.providers
+            .iter()
+            .any(|provider| provider.has_command(task_id))
     }
 }
 
@@ -165,8 +183,12 @@ pub struct ToolchainCommandProvider<'a, M = crate::NoMfeConfig> {
     /// definitions. An argv replaces the native catalog resolution; an
     /// opt-out makes the task an explicit no-op.
     command_overrides: HashMap<TaskId<'static>, TaskCommandOverride>,
+    /// The arguments the run adds to the native command of a task, from the
+    /// engine's task definitions (`TaskDefinition::added_args`).
+    added_args: HashMap<TaskId<'static>, Vec<String>>,
     /// Lazily resolved package-manager binary path for JS framing.
     package_manager_binary: std::sync::OnceLock<Result<std::path::PathBuf, which::Error>>,
+    managed_path: bool,
     /// Lazily resolved cargo binary path for Cargo framing.
     cargo_binary: std::sync::OnceLock<Result<std::path::PathBuf, which::Error>>,
     /// Lazily resolved uv binary path for Python framing.
@@ -187,45 +209,76 @@ impl<'a, M: MfeConfigProvider> ToolchainCommandProvider<'a, M> {
             task_args,
             mfe_configs,
             command_overrides,
+            added_args: HashMap::new(),
             package_manager_binary: std::sync::OnceLock::new(),
+            managed_path: false,
             cargo_binary: std::sync::OnceLock::new(),
             uv_binary: std::sync::OnceLock::new(),
             go_binary: std::sync::OnceLock::new(),
         }
     }
 
-    fn package_manager_binary(&self) -> Result<Option<&std::path::Path>, CommandProviderError> {
+    /// The arguments to add to the native commands of these tasks. A task
+    /// with a `command` override runs the override as it is.
+    pub fn with_added_args(mut self, added_args: HashMap<TaskId<'static>, Vec<String>>) -> Self {
+        self.added_args = added_args;
+        self
+    }
+
+    /// Use the caller's freshly authorized task PATH for managed dispatch only.
+    /// Ordinary repositories retain their original process-PATH lookup.
+    pub fn with_managed_path(mut self) -> Self {
+        self.managed_path = true;
+        self
+    }
+
+    /// Managed dispatch resolves only through the freshly authorized task
+    /// PATH, whose managed bin comes first, and never falls back to the host
+    /// PATH. On Windows the managed exports are `.exe` hard links and `.cmd`
+    /// forwarders, found through PATHEXT like any other PATH lookup.
+    fn lookup(
+        &self,
+        name: &str,
+        environment: &EnvironmentVariableMap,
+    ) -> Result<std::path::PathBuf, which::Error> {
+        if self.managed_path {
+            which::which_in(
+                name,
+                environment.get("PATH"),
+                self.package_graph.repo_root().as_std_path(),
+            )
+        } else {
+            which::which(name)
+        }
+    }
+
+    fn package_manager_binary(
+        &self,
+        environment: &EnvironmentVariableMap,
+    ) -> Result<Option<&std::path::Path>, CommandProviderError> {
         let Some(package_manager) = self.package_graph.package_manager() else {
             return Ok(None);
         };
         match self
             .package_manager_binary
-            .get_or_init(|| which::which(package_manager.command()))
+            .get_or_init(|| self.lookup(package_manager.command(), environment))
         {
             Ok(path) => Ok(Some(path.as_path())),
             Err(error) => Err(CommandProviderError::Which(*error)),
         }
     }
 
-    fn cargo_binary(&self) -> Result<Option<&std::path::Path>, CommandProviderError> {
-        match self.cargo_binary.get_or_init(|| which::which("cargo")) {
-            Ok(path) => Ok(Some(path.as_path())),
-            Err(_) => Ok(None),
-        }
-    }
-
-    fn uv_binary(&self) -> Result<Option<&std::path::Path>, CommandProviderError> {
-        match self.uv_binary.get_or_init(|| which::which("uv")) {
-            Ok(path) => Ok(Some(path.as_path())),
-            Err(_) => Ok(None),
-        }
-    }
-
-    fn go_binary(&self) -> Result<Option<&std::path::Path>, CommandProviderError> {
-        match self.go_binary.get_or_init(|| which::which("go")) {
-            Ok(path) => Ok(Some(path.as_path())),
-            Err(_) => Ok(None),
-        }
+    /// Cargo, uv and Go stay optional here: a missing tool is reported by the
+    /// native command resolver with its own guidance.
+    fn tool_binary<'b>(
+        &self,
+        cell: &'b std::sync::OnceLock<Result<std::path::PathBuf, which::Error>>,
+        name: &str,
+        environment: &EnvironmentVariableMap,
+    ) -> Option<&'b std::path::Path> {
+        cell.get_or_init(|| self.lookup(name, environment))
+            .as_deref()
+            .ok()
     }
 
     fn package_context(
@@ -244,6 +297,18 @@ impl<'a, M: MfeConfigProvider> ToolchainCommandProvider<'a, M> {
 impl<'a, M: MfeConfigProvider, E: From<CommandProviderError>> CommandProvider<E>
     for ToolchainCommandProvider<'a, M>
 {
+    fn has_command(&self, task_id: &TaskId) -> bool {
+        match self.command_overrides.get(task_id) {
+            Some(TaskCommandOverride::OptOut) => false,
+            Some(TaskCommandOverride::Argv(argv)) => !argv.is_empty(),
+            None => self
+                .package_graph
+                .package_task_context(&PackageName::from(task_id.package()))
+                .and_then(|context| context.native_tasks().get(task_id.task()))
+                .is_some_and(|task| task.command().is_some()),
+        }
+    }
+
     fn command(
         &self,
         task_id: &TaskId,
@@ -268,23 +333,34 @@ impl<'a, M: MfeConfigProvider, E: From<CommandProviderError>> CommandProvider<E>
             } else {
                 match native_task.command().map(|command| &command.program) {
                     Some(NativeCommandProgram::PackageManager) => {
-                        (self.package_manager_binary()?, None)
+                        (self.package_manager_binary(environment)?, None)
                     }
-                    Some(NativeCommandProgram::Tool(tool)) if tool == "cargo" => {
-                        (None, self.cargo_binary()?)
-                    }
+                    Some(NativeCommandProgram::Tool(tool)) if tool == "cargo" => (
+                        None,
+                        self.tool_binary(&self.cargo_binary, tool, environment),
+                    ),
                     Some(NativeCommandProgram::Tool(tool)) if tool == "uv" => {
-                        (None, self.uv_binary()?)
+                        (None, self.tool_binary(&self.uv_binary, tool, environment))
                     }
                     Some(NativeCommandProgram::Tool(tool)) if tool == "go" => {
-                        (None, self.go_binary()?)
+                        (None, self.tool_binary(&self.go_binary, tool, environment))
                     }
                     Some(NativeCommandProgram::Tool(_)) | None => (None, None),
                 }
             };
+            // What the run adds narrows the native command only.
+            let added_args = match (override_command, self.added_args.get(task_id)) {
+                (None, Some(added_args)) => added_args.as_slice(),
+                _ => &[],
+            };
+            let native_task = if added_args.is_empty() {
+                std::borrow::Cow::Borrowed(native_task)
+            } else {
+                std::borrow::Cow::Owned(native_task.clone().with_added_arguments(added_args))
+            };
             turborepo_repository::native_tasks::resolve_task_command(
                 &package_context,
-                native_task,
+                &native_task,
                 self.package_graph.package_manager(),
                 package_manager_binary,
                 tool_binary,
@@ -364,6 +440,7 @@ pub struct MicroFrontendProxyProvider<'a, M> {
     package_graph: &'a PackageGraph,
     tasks_in_graph: HashSet<TaskId<'a>>,
     mfe_configs: &'a M,
+    managed_path: bool,
 }
 
 impl<'a, M: MfeConfigProvider> MicroFrontendProxyProvider<'a, M> {
@@ -383,7 +460,15 @@ impl<'a, M: MfeConfigProvider> MicroFrontendProxyProvider<'a, M> {
             package_graph,
             tasks_in_graph: tasks_in_graph.cloned().collect(),
             mfe_configs: micro_frontends_configs,
+            managed_path: false,
         }
+    }
+
+    /// Resolve custom proxy launchers from the freshly authorized task PATH.
+    /// Ordinary repositories retain their existing process-global lookup.
+    pub fn with_managed_path(mut self) -> Self {
+        self.managed_path = true;
+        self
     }
 
     fn dev_tasks(&self, task_id: &TaskId) -> Option<Vec<(TaskId<'static>, String)>> {
@@ -432,6 +517,19 @@ impl<'a, M: MfeConfigProvider> MicroFrontendProxyProvider<'a, M> {
 impl<'a, M: MfeConfigProvider, E: From<CommandProviderError>> CommandProvider<E>
     for MicroFrontendProxyProvider<'a, M>
 {
+    fn has_command(&self, task_id: &TaskId) -> bool {
+        if self.dev_tasks(task_id).is_none() {
+            return false;
+        }
+        let Ok(package_context) = self.validated_package_context(task_id) else {
+            return false;
+        };
+        package_context.native_tasks().defines("proxy")
+            || self
+                .package_graph
+                .has_dependency_declaration(package_context.package(), MICROFRONTENDS_PACKAGE)
+    }
+
     fn command(
         &self,
         task_id: &TaskId,
@@ -460,7 +558,6 @@ impl<'a, M: MfeConfigProvider, E: From<CommandProviderError>> CommandProvider<E>
         let has_custom_proxy = package_context.native_tasks().defines("proxy");
 
         // Check if package depends on @vercel/microfrontends via declarations.
-        const MICROFRONTENDS_PACKAGE: &str = "@vercel/microfrontends";
         let has_mfe_dependency = self
             .package_graph
             .has_dependency_declaration(package_context.package(), MICROFRONTENDS_PACKAGE);
@@ -535,8 +632,20 @@ impl<'a, M: MfeConfigProvider, E: From<CommandProviderError>> CommandProvider<E>
             }
             args.extend(proxy_args);
 
-            let program =
-                which::which(package_manager.command()).map_err(CommandProviderError::from)?;
+            let program = if self.managed_path {
+                let path = environment
+                    .get("PATH")
+                    .ok_or(which::Error::CannotFindBinaryPath)
+                    .map_err(CommandProviderError::from)?;
+                which::which_in(
+                    package_manager.command(),
+                    Some(path),
+                    package_context.repository_root(),
+                )
+            } else {
+                which::which(package_manager.command())
+            }
+            .map_err(CommandProviderError::from)?;
             let mut cmd = Command::new(&program);
             cmd.current_dir(package_dir).args(args).open_stdin();
             apply_environment(&mut cmd, environment);
@@ -712,19 +821,24 @@ mod tests {
     }
 
     fn inherited_env_name() -> &'static str {
-        let name = if cfg!(windows) { "USERNAME" } else { "USER" };
-        assert!(
-            std::env::var_os(name).is_some(),
-            "{name} must be set for this environment filtering regression test"
-        );
-        name
+        let candidates: &[&str] = if cfg!(windows) {
+            &["USERNAME", "CARGO_MANIFEST_DIR"]
+        } else {
+            &["USER", "CARGO_MANIFEST_DIR"]
+        };
+        candidates
+            .iter()
+            .copied()
+            .find(|name| std::env::var_os(name).is_some())
+            .expect(
+                "an inherited env var must be set for this environment filtering regression test",
+            )
     }
 
     fn filtered_environment() -> EnvironmentVariableMap {
-        EnvironmentVariableMap::from(HashMap::from([
-            ("ALLOWED_VAR".to_owned(), "allowed".to_owned()),
-            ("PATH".to_owned(), std::env::var("PATH").unwrap()),
-        ]))
+        let mut environment = path_only(&std::env::var("PATH").unwrap());
+        environment.insert("ALLOWED_VAR".to_owned(), "allowed".to_owned());
+        environment
     }
 
     async fn package_graph(
@@ -823,6 +937,217 @@ mod tests {
         CommandProvider::<CommandProviderError>::command(&provider, &task_id, environment)
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn custom_proxy_uses_authorized_lookup_path_and_never_host_fallback() {
+        let (_directory, root, package_dir) = create_test_repo();
+        let graph = package_graph(
+            &root,
+            &package_dir,
+            PackageJson {
+                scripts: BTreeMap::from([("proxy".into(), Spanned::new("node proxy.js".into()))]),
+                ..Default::default()
+            },
+        )
+        .await;
+        let bin = root.join_components(&["managed", "bin"]);
+        bin.create_dir_all().unwrap();
+        let launcher = bin.join_component("npm");
+        write_unix_executable_script(
+            launcher.as_std_path(),
+            "#!/bin/sh\nprintf 'authorized-manager\\nALLOWED_VAR=%s\\n' \"$ALLOWED_VAR\"\n",
+        );
+        let config = MockMfeConfig("configs/microfrontends.json");
+        let tasks = [TaskId::new("docs", "dev"), TaskId::new("web", "proxy")];
+        let provider =
+            MicroFrontendProxyProvider::new(&graph, tasks.iter(), &config).with_managed_path();
+        let environment = EnvironmentVariableMap::from(HashMap::from([
+            ("PATH".into(), bin.to_string()),
+            ("ALLOWED_VAR".into(), "kept".into()),
+        ]));
+        let task = TaskId::new("web", "proxy");
+        let command =
+            CommandProvider::<CommandProviderError>::command(&provider, &task, &environment)
+                .unwrap()
+                .unwrap();
+        assert_eq!(command.program(), launcher.as_std_path().as_os_str());
+        assert_eq!(
+            command_stdout(command).await,
+            "authorized-manager\nALLOWED_VAR=kept\n"
+        );
+        assert!(
+            CommandProvider::<CommandProviderError>::command(
+                &provider,
+                &task,
+                &EnvironmentVariableMap::default()
+            )
+            .is_err()
+        );
+        fs::remove_file(launcher).unwrap();
+        assert!(
+            CommandProvider::<CommandProviderError>::command(&provider, &task, &environment)
+                .is_err()
+        );
+        // The authorized task PATH is not a new override for ordinary repos.
+        let ordinary = MicroFrontendProxyProvider::new(&graph, tasks.iter(), &config);
+        let result =
+            CommandProvider::<CommandProviderError>::command(&ordinary, &task, &environment);
+        match which::which("npm") {
+            Ok(host) => assert_eq!(result.unwrap().unwrap().program(), host.as_os_str()),
+            Err(_) => assert!(result.is_err()),
+        }
+    }
+
+    fn path_only(path: &str) -> EnvironmentVariableMap {
+        let mut environment = HashMap::from([("PATH".to_owned(), path.to_owned())]);
+        // cmd.exe runs `.cmd` exports; it needs these, and strict mode keeps them.
+        for name in ["SYSTEMROOT", "COMSPEC", "PATHEXT"] {
+            if let Ok(value) = std::env::var(name) {
+                environment.insert(name.to_owned(), value);
+            }
+        }
+        EnvironmentVariableMap::from(environment)
+    }
+
+    fn native_command(
+        provider: &ToolchainCommandProvider<'_, crate::NoMfeConfig>,
+        package: &str,
+        environment: &EnvironmentVariableMap,
+    ) -> Result<Option<Command>, CommandProviderError> {
+        let task = TaskId::new(package, "build");
+        CommandProvider::<CommandProviderError>::command(provider, &task, environment)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_native_tools_resolve_only_through_the_authorized_task_path() {
+        let (_directory, root, _package_dir) = create_test_repo();
+        let graph = cargo_package_graph(&root).await;
+        let bin = root.join_components(&["managed", "bin"]);
+        bin.create_dir_all().unwrap();
+        let cargo = bin.join_component("cargo");
+        write_unix_executable_script(
+            cargo.as_std_path(),
+            "#!/bin/sh\necho managed-cargo \"$@\"\n",
+        );
+        let provider =
+            || ToolchainCommandProvider::new(&graph, TaskArgs::new(&[], &[]), None, HashMap::new());
+        let managed = path_only(bin.as_str());
+        let command = native_command(&provider().with_managed_path(), "member", &managed)
+            .unwrap()
+            .unwrap();
+        assert_eq!(command.program(), cargo.as_std_path().as_os_str());
+        assert!(command_stdout(command).await.starts_with("managed-cargo "));
+        // A managed task PATH without cargo never falls back to the host's.
+        let empty = path_only(root.as_str());
+        assert!(native_command(&provider().with_managed_path(), "member", &empty).is_err());
+        // Ordinary repositories keep the process-PATH lookup.
+        let ordinary = native_command(&provider(), "member", &managed);
+        match which::which("cargo") {
+            Ok(host) => assert_eq!(ordinary.unwrap().unwrap().program(), host.as_os_str()),
+            Err(_) => assert!(ordinary.is_err()),
+        }
+    }
+
+    /// The prefetch probe only asks whether a task has a command, so it must
+    /// not resolve anything: in a managed run it is asked with no task PATH,
+    /// where any resolution would fail.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_probe_resolves_no_binary() {
+        let (_directory, root, package_dir) = create_test_repo();
+        let graph = package_graph(
+            &root,
+            &package_dir,
+            PackageJson {
+                scripts: BTreeMap::from([("build".into(), Spanned::new("next build".into()))]),
+                ..Default::default()
+            },
+        )
+        .await;
+        let bin = root.join_components(&["managed", "bin"]);
+        bin.create_dir_all().unwrap();
+        let npm = bin.join_component("npm");
+        write_unix_executable_script(npm.as_std_path(), "#!/bin/sh\necho managed-npm \"$@\"\n");
+        let no_bin = root.join_component("no-bin");
+        no_bin.create_dir_all().unwrap();
+        let build = TaskId::new("web", "build").into_owned();
+        let provider = |overrides| {
+            ToolchainCommandProvider::<crate::NoMfeConfig>::new(
+                &graph,
+                TaskArgs::new(&[], &[]),
+                None,
+                overrides,
+            )
+            .with_managed_path()
+        };
+
+        let mut factory: CommandFactory<'_, CommandProviderError> = CommandFactory::new();
+        factory.add_provider(provider(HashMap::new()));
+        // Answered from the task definition, without a task PATH.
+        assert!(factory.has_command(&build));
+        assert!(!factory.has_command(&TaskId::new("web", "test")));
+        // The dispatch that follows still resolves the package manager.
+        let command = factory
+            .command(&build, &path_only(bin.as_str()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(command.program(), npm.as_std_path().as_os_str());
+        assert!(command_stdout(command).await.starts_with("managed-npm "));
+
+        // A task PATH without the binary still fails closed.
+        let mut unset: CommandFactory<'_, CommandProviderError> = CommandFactory::new();
+        unset.add_provider(provider(HashMap::new()));
+        assert!(unset.command(&build, &path_only(no_bin.as_str())).is_err());
+
+        // An override decides the answer without the catalog.
+        let mut opt_out: CommandFactory<'_, CommandProviderError> = CommandFactory::new();
+        opt_out.add_provider(provider(HashMap::from([(
+            build.clone(),
+            TaskCommandOverride::OptOut,
+        )])));
+        assert!(!opt_out.has_command(&build));
+        let mut argv: CommandFactory<'_, CommandProviderError> = CommandFactory::new();
+        argv.add_provider(provider(HashMap::from([(
+            build.clone(),
+            TaskCommandOverride::Argv(vec!["custom-build".to_owned()]),
+        )])));
+        assert!(argv.has_command(&build));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn managed_cmd_exports_resolve_through_pathext_on_the_task_path() {
+        let (_directory, root, package_dir) = create_test_repo();
+        let scripts = BTreeMap::from([("build".to_owned(), Spanned::new("build".to_owned()))]);
+        let package = PackageJson {
+            scripts,
+            ..Default::default()
+        };
+        let graph = package_graph(&root, &package_dir, package).await;
+        // Setup's Windows exports are `.exe` hard links and `.cmd` forwarders.
+        let bin = root.join_components(&["managed", "bin"]);
+        bin.create_dir_all().unwrap();
+        let npm = bin.join_component("npm.cmd");
+        fs::write(&npm, "@echo managed-npm %*\r\n").unwrap();
+        let provider =
+            ToolchainCommandProvider::new(&graph, TaskArgs::new(&[], &[]), None, HashMap::new())
+                .with_managed_path();
+        let command = native_command(&provider, "web", &path_only(bin.as_str()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(command.program(), npm.as_std_path().as_os_str());
+        assert!(
+            command_stdout(command)
+                .await
+                .starts_with("managed-npm run build")
+        );
+        let unmanaged =
+            ToolchainCommandProvider::new(&graph, TaskArgs::new(&[], &[]), None, HashMap::new())
+                .with_managed_path();
+        assert!(native_command(&unmanaged, "web", &path_only(root.as_str())).is_err());
+    }
+
     async fn command_stdout(cmd: Command) -> String {
         let output = tokio::process::Command::from(cmd).output().await.unwrap();
         assert!(
@@ -864,6 +1189,35 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)]
+    fn write_unix_executable_script(path: &Path, contents: &str) {
+        use std::{
+            io::Write,
+            process::{Command as StdCommand, Stdio},
+        };
+
+        // Write in a child process so the test binary never holds an `O_WRONLY`
+        // fd to the script inode across a sibling thread's `fork()` (ETXTBSY).
+        let mut child = StdCommand::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(contents.as_bytes())
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert!(
+            status.success(),
+            "failed to write executable script {}",
+            path.display()
+        );
+    }
+
     fn write_microfrontends_binary(package_dir: &Path, inherited_env: &str) {
         let bin_dir = package_dir.join("node_modules").join(".bin");
         fs::create_dir_all(&bin_dir).unwrap();
@@ -884,16 +1238,10 @@ mod tests {
                  '{inherited_env}=%s\\n' \"${{{inherited_env}-}}\"\n"
             )
         };
-        fs::write(&binary_path, script).unwrap();
-
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-
-            let mut permissions = fs::metadata(&binary_path).unwrap().permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(&binary_path, permissions).unwrap();
-        }
+        write_unix_executable_script(&binary_path, &script);
+        #[cfg(not(unix))]
+        fs::write(&binary_path, script).unwrap();
     }
 
     struct EchoProvider;

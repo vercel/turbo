@@ -41,7 +41,8 @@ pub async fn run(
     // remains refreshable through the normal filename watches.
     let config = resolve_configuration_from_args(&repo_root, &args)?;
     let watcher_paths = config.root_turbo_json_path.into_iter().collect();
-    let task_graph_builder = ProperTaskGraphBuilder::new(repo_root.clone(), args);
+    let mut task_graph_builder = ProperTaskGraphBuilder::new(repo_root.clone(), args);
+    task_graph_builder.activate_managed()?;
 
     // Create server with the task graph builder
     let server = DevtoolsServer::new_with_paths(
@@ -59,18 +60,18 @@ pub async fn run(
         server.auth_token()
     );
 
-    println!();
-    println!("  Turborepo Devtools");
-    println!("  ──────────────────────────────────────");
-    println!("  WebSocket: ws://localhost:{} (token required)", port);
-    println!("  Browser:   {}", url);
-    println!();
-    println!("  Press Ctrl+C to stop");
-    println!();
+    turborepo_stdio::stdoutln!();
+    turborepo_stdio::stdoutln!("  Turborepo Devtools");
+    turborepo_stdio::stdoutln!("  ──────────────────────────────────────");
+    turborepo_stdio::stdoutln!("  WebSocket: ws://localhost:{} (token required)", port);
+    turborepo_stdio::stdoutln!("  Browser:   {}", url);
+    turborepo_stdio::stdoutln!();
+    turborepo_stdio::stdoutln!("  Press Ctrl+C to stop");
+    turborepo_stdio::stdoutln!();
 
     // Open browser
     if !no_open && let Err(e) = webbrowser::open(&url) {
-        eprintln!("  Warning: Could not open browser: {}", e);
+        turborepo_stdio::stderrln!("  Warning: Could not open browser: {}", e);
     }
 
     // Run server

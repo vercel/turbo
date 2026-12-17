@@ -11,10 +11,11 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
-#[cfg(unix)]
-use turborepo_tool_install::Outcome;
 
 use super::*;
+#[cfg(unix)]
+use crate::test_store::Outcome;
+use crate::test_store::TestStore;
 
 #[cfg(unix)]
 mod bundled;
@@ -221,7 +222,7 @@ fn zip_archive(arch: &str) -> Vec<u8> {
 
 #[cfg(unix)]
 async fn install(
-    store: &mut Store,
+    store: &TestStore,
     plan: &NodePlan,
     transport: &NodeTransport,
 ) -> Result<Outcome, Error> {
@@ -251,9 +252,9 @@ async fn locked_unix_matrix_full_resources_shims_repair_and_network_free_repeat(
         let before = serde_json::to_vec(&value).unwrap();
         let plan = plan(&value, platform).unwrap();
         let repo = tempfile::tempdir().unwrap();
-        let mut store = Store::open(repo.path()).unwrap();
+        let store = TestStore::open(repo.path());
         assert_eq!(
-            install(&mut store, &plan, &transport).await.unwrap(),
+            install(&store, &plan, &transport).await.unwrap(),
             Outcome::Replaced
         );
         let current = store.current().unwrap().unwrap();
@@ -272,29 +273,41 @@ async fn locked_unix_matrix_full_resources_shims_repair_and_network_free_repeat(
             assert!(output.status.success());
             assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), expected);
         }
-        let root = current.bin.parent().unwrap().join("tools/node");
+        let root = store.tree_of(plan.inventory_tool());
         assert_eq!(
             fs::read_to_string(root.join("share/man/man1/node.1")).unwrap(),
             "fixture resource"
         );
         assert!(root.join("lib/node_modules/npm/package.json").is_file());
         recovery::assert_scoped_resource(&store);
-        let manifest = repo.path().join(".turbo/tools/manifest.json");
-        let old = fs::read(&manifest).unwrap();
         assert_eq!(
-            install(&mut store, &plan, &transport).await.unwrap(),
+            install(&store, &plan, &transport).await.unwrap(),
             Outcome::Unchanged
         );
-        assert_eq!(fs::read(&manifest).unwrap(), old);
+        assert_eq!(store.bin(), current.bin);
         recovery::assert_scoped_resource(&store);
         assert_eq!(upstream.requests.load(Ordering::SeqCst), 1);
-        fs::write(root.join("bin/node"), "damaged").unwrap();
-        assert!(!store.is_current(&[plan.inventory_tool().clone()]).unwrap());
+        // Setup trusts the seal it wrote; only --check and --force re-hash.
+        crate::source_policy::test_support::damage(&root.join("bin/node"), "damaged");
         assert_eq!(
-            install(&mut store, &plan, &transport).await.unwrap(),
+            install(&store, &plan, &transport).await.unwrap(),
+            Outcome::Unchanged
+        );
+        assert_eq!(upstream.requests.load(Ordering::SeqCst), 1);
+        let desired = [plan.inventory_tool().clone()];
+        assert!(store.check(&desired).is_err());
+        let prepared = plan
+            .prepare(&store, &desired, &transport, crate::Preparation::Fresh)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store
+                .force_reconcile(&desired, |tool, path| prepared.stage(tool, path))
+                .unwrap(),
             Outcome::Replaced
         );
-        assert!(store.current().unwrap().is_some());
+        store.check(&desired).unwrap();
         recovery::assert_scoped_resource(&store);
         assert_eq!(upstream.requests.load(Ordering::SeqCst), 2);
         assert_eq!(serde_json::to_vec(&value).unwrap(), before);
@@ -307,13 +320,12 @@ async fn checksum_and_extraction_failures_never_publish_or_damage_prior_install(
     let platform = Platform::MacosArm64;
     let good = unix_archive("darwin", "arm64", false, false);
     let repo = tempfile::tempdir().unwrap();
-    let mut store = Store::open(repo.path()).unwrap();
+    let store = TestStore::open(repo.path());
     let good_plan = plan(&fixture(platform, &good), platform).unwrap();
     let upstream = serve(good.clone()).await;
     let transport = NodeTransport::loopback_http_for_tests(&upstream.origin).unwrap();
-    install(&mut store, &good_plan, &transport).await.unwrap();
-    let manifest = repo.path().join(".turbo/tools/manifest.json");
-    let old = fs::read(&manifest).unwrap();
+    install(&store, &good_plan, &transport).await.unwrap();
+    let old = store.published();
     for bytes in [
         b"corrupt bytes".to_vec(),
         unix_archive("darwin", "arm64", true, false),
@@ -327,39 +339,26 @@ async fn checksum_and_extraction_failures_never_publish_or_damage_prior_install(
                 ["sha256"] = json!("a".repeat(64));
         }
         let broken = plan(&value, platform).unwrap();
-        let error = install(&mut store, &broken, &transport).await.unwrap_err();
+        let error = install(&store, &broken, &transport).await.unwrap_err();
         assert!(matches!(
             error,
             Error::Download(turborepo_download::Error::DigestMismatch) | Error::Archive(_)
         ));
-        assert_eq!(fs::read(&manifest).unwrap(), old);
+        assert_eq!(store.published(), old);
         assert!(
             store
                 .is_current(&[good_plan.inventory_tool().clone()])
                 .unwrap()
         );
         let empty = tempfile::tempdir().unwrap();
-        let mut empty_store = Store::open(empty.path()).unwrap();
-        assert!(
-            install(&mut empty_store, &broken, &transport)
-                .await
-                .is_err()
-        );
-        assert!(!empty.path().join(".turbo/tools/manifest.json").exists());
-        assert!(
-            fs::read_dir(empty.path().join(".turbo/tools"))
-                .unwrap()
-                .all(|entry| !entry
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("generation-"))
-        );
+        let empty_store = TestStore::open(empty.path());
+        assert!(install(&empty_store, &broken, &transport).await.is_err());
+        assert!(empty_store.published().is_empty());
     }
 }
 
 #[tokio::test]
-async fn zip_matrix_prepares_full_windows_tree_without_claiming_promotion() {
+async fn zip_matrix_prepares_full_windows_trees_and_promotes_only_native_x64() {
     for (platform, arch) in [
         (Platform::WindowsX64, "x64"),
         (Platform::WindowsArm64, "arm64"),
@@ -370,10 +369,17 @@ async fn zip_matrix_prepares_full_windows_tree_without_claiming_promotion() {
         let plan = plan(&fixture(platform, &bytes), platform).unwrap();
         let prepared = plan.download(&transport).await.unwrap();
         let destination = tempfile::tempdir().unwrap();
-        assert!(matches!(
-            prepared.stage(plan.inventory_tool(), destination.path()),
-            Err(turborepo_tool_install::Error::UnsupportedPlatform)
-        ));
+        let promotes = cfg!(windows) && platform == Platform::WindowsX64;
+        let staged = prepared.stage(plan.inventory_tool(), destination.path());
+        if promotes {
+            staged.unwrap();
+            assert!(destination.path().join("node.exe").is_file());
+        } else {
+            assert!(matches!(
+                staged,
+                Err(turborepo_tool_install::Error::UnsupportedPlatform)
+            ));
+        }
         assert!(
             prepared
                 .tree
@@ -391,17 +397,19 @@ async fn zip_matrix_prepares_full_windows_tree_without_claiming_promotion() {
             .unwrap(),
             b"fixture"
         );
-        #[cfg(unix)]
-        {
-            let repo = tempfile::tempdir().unwrap();
-            let store = Store::open(repo.path()).unwrap();
-            assert!(matches!(
-                plan.prepare_if_needed(&store, &[plan.inventory_tool().clone()], &transport)
-                    .await,
-                Err(Error::UnsupportedTarget)
-            ));
-            assert_eq!(upstream.requests.load(Ordering::SeqCst), 1);
+        // Unqualified targets fail before any further download.
+        let repo = tempfile::tempdir().unwrap();
+        let store = TestStore::open(repo.path());
+        let prepared = plan
+            .prepare_if_needed(&store, &[plan.inventory_tool().clone()], &transport)
+            .await;
+        if promotes {
+            assert!(prepared.unwrap().is_some());
+        } else {
+            assert!(matches!(prepared, Err(Error::UnsupportedTarget)));
         }
+        let requests = upstream.requests.load(Ordering::SeqCst);
+        assert_eq!(requests, if promotes { 2 } else { 1 });
     }
 }
 
@@ -414,6 +422,10 @@ fn adapter_rejects_nonofficial_metadata_and_unavailable_targets() {
         ("rootPrefix", json!("node-v23.0.0-darwin-arm64")),
         ("format", json!("zip")),
         ("destination", json!("other")),
+        (
+            "alternates",
+            json!({"tar-xz":{"url":"https://evil.test/node.tar.xz","sha256":"a".repeat(64)}}),
+        ),
         (
             "executables",
             json!({"node":"bin/node","corepack":"bin/corepack"}),
@@ -459,7 +471,7 @@ async fn selected_node_only_mapping_composes_with_separate_npm_inventory() {
     let mut value = fixture(platform, &bytes);
     value["tools"]["node"]["installation"]["artifacts"]["macos-arm64"]["distribution"]
         ["executables"] = json!({"node":"bin/node"});
-    value["tools"]["npm"] = json!({"adapter":"npm","version":"11.0.0","declarations":[{"file":"package.json","field":"packageManager","request":"npm@11.0.0"}],"installation":{"kind":"verify-system","executables":["npm","npx"]}});
+    value["tools"]["npm"] = json!({"adapter":"npm","version":"11.0.0","declarations":[{"file":"package.json","field":"packageManager","request":"npm@11.0.0"}],"installation":{"kind":"managed","artifacts":{"any":{"package":{"url":"https://registry.npmjs.org/npm/-/npm-11.0.0.tgz","sha256":"a".repeat(64),"format":"tar-gz","rootPrefix":"package","executables":{"npm":"bin/npm-cli.js","npx":"bin/npx-cli.js"}}}}}});
     let plan = plan(&value, platform).unwrap();
     assert_eq!(plan.inventory_tool().executables.len(), 1);
     let npm = Tool {
@@ -471,10 +483,12 @@ async fn selected_node_only_mapping_composes_with_separate_npm_inventory() {
             ("npm".into(), "bin/npm".into()),
             ("npx".into(), "bin/npx".into()),
         ]),
+        vars: Default::default(),
+        staging: turborepo_tool_install::Staging::new("fixture", 1, &()).unwrap(),
     };
     let desired = [npm.clone(), plan.inventory_tool().clone()];
     let repo = tempfile::tempdir().unwrap();
-    let mut store = Store::open(repo.path()).unwrap();
+    let store = TestStore::open(repo.path());
     let upstream = serve(bytes).await;
     let transport = NodeTransport::loopback_http_for_tests(&upstream.origin).unwrap();
     assert!(matches!(

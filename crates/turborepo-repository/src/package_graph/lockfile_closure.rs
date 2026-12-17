@@ -138,3 +138,152 @@ pub fn external_packages(
     packages.sort_unstable();
     Ok(packages)
 }
+
+#[cfg(test)]
+mod tests {
+    use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_lockfiles::{NpmLockfile, VltLockfile};
+
+    use super::*;
+
+    #[test]
+    fn optional_override_keeps_the_installed_external_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(dir.path()).unwrap();
+
+        repo_root
+            .join_component("package.json")
+            .create_with_contents(r#"{"name": "root", "workspaces": ["packages/*"]}"#)
+            .unwrap();
+        // npm installs the optional override, not the workspace declaration it
+        // shadows, so `lib` here is the registry package the lockfile pins.
+        let app_dir = repo_root.join_components(&["packages", "app"]);
+        app_dir.create_dir_all().unwrap();
+        app_dir
+            .join_component("package.json")
+            .create_with_contents(
+                r#"{
+                    "name": "app",
+                    "version": "1.0.0",
+                    "dependencies": { "lib": "workspace:*" },
+                    "optionalDependencies": { "lib": "npm:external-lib@^1.0.0" }
+                }"#,
+            )
+            .unwrap();
+        let lib_dir = repo_root.join_components(&["packages", "lib"]);
+        lib_dir.create_dir_all().unwrap();
+        lib_dir
+            .join_component("package.json")
+            .create_with_contents(r#"{"name": "lib", "version": "1.0.0"}"#)
+            .unwrap();
+
+        let lockfile = NpmLockfile::load(
+            br#"{
+                "name": "root",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": { "name": "root", "version": "1.0.0", "workspaces": ["packages/*"] },
+                    "node_modules/app": { "resolved": "packages/app", "link": true },
+                    "packages/app": { "name": "app", "version": "1.0.0" },
+                    "packages/lib": { "name": "lib", "version": "1.0.0" },
+                    "node_modules/lib": {
+                        "name": "external-lib",
+                        "version": "1.2.0",
+                        "resolved": "https://registry.npmjs.org/external-lib/-/external-lib-1.2.0.tgz",
+                        "dependencies": { "transitive": "^1.0.0" }
+                    },
+                    "node_modules/transitive": {
+                        "version": "1.0.0",
+                        "resolved": "https://registry.npmjs.org/transitive/-/transitive-1.0.0.tgz"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let root_package_json =
+            PackageJson::load(&repo_root.join_component("package.json")).unwrap();
+        let packages = external_packages(
+            &repo_root,
+            &PackageManager::Npm,
+            &root_package_json,
+            &lockfile,
+        )
+        .unwrap();
+        let keys: Vec<&str> = packages.iter().map(|pkg| pkg.key.as_str()).collect();
+        assert_eq!(keys, vec!["node_modules/lib", "node_modules/transitive"]);
+    }
+
+    #[test]
+    fn vlt_catalog_default_stays_distinct_from_unnamed_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(dir.path()).unwrap();
+
+        // Unnamed `catalog.lib` matches the local workspace `lib@1.0.0`,
+        // while `catalogs.default.lib` selects a registry version `^9.0.0`.
+        repo_root
+            .join_component("vlt.json")
+            .create_with_contents(
+                r#"{
+                    "workspaces": ["packages/*"],
+                    "catalog": { "lib": "^1.0.0" },
+                    "catalogs": { "default": { "lib": "^9.0.0" } }
+                }"#,
+            )
+            .unwrap();
+        repo_root
+            .join_component("package.json")
+            .create_with_contents(r#"{"name": "root", "packageManager": "vlt@1.9.0"}"#)
+            .unwrap();
+        let lib_dir = repo_root.join_components(&["packages", "lib"]);
+        lib_dir.create_dir_all().unwrap();
+        lib_dir
+            .join_component("package.json")
+            .create_with_contents(r#"{"name": "lib", "version": "1.0.0"}"#)
+            .unwrap();
+        let app_dir = repo_root.join_components(&["packages", "app"]);
+        app_dir.create_dir_all().unwrap();
+        app_dir
+            .join_component("package.json")
+            .create_with_contents(
+                r#"{
+                    "name": "app",
+                    "version": "1.0.0",
+                    "dependencies": { "lib": "catalog:default" }
+                }"#,
+            )
+            .unwrap();
+
+        let lockfile = VltLockfile::load(
+            br#"{
+                "lockfileVersion": 1,
+                "options": {
+                    "registries": { "npm": "https://registry.npmjs.org/" }
+                },
+                "nodes": {
+                    "~npm~lib@9.0.0": [0, "lib", "sha512-aaa", "https://registry.npmjs.org/lib/-/lib-9.0.0.tgz"],
+                    "~npm~transitive@1.0.0": [0, "transitive", "sha512-bbb", "https://registry.npmjs.org/transitive/-/transitive-1.0.0.tgz"]
+                },
+                "edges": {
+                    "workspace~packages+app lib": "prod catalog:default ~npm~lib@9.0.0",
+                    "~npm~lib@9.0.0 transitive": "prod ^1.0.0 ~npm~transitive@1.0.0"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let root_package_json =
+            PackageJson::load(&repo_root.join_component("package.json")).unwrap();
+        let packages = external_packages(
+            &repo_root,
+            &PackageManager::Vlt,
+            &root_package_json,
+            &lockfile,
+        )
+        .unwrap();
+        let keys: Vec<&str> = packages.iter().map(|pkg| pkg.key.as_str()).collect();
+        assert_eq!(keys, vec!["~npm~lib@9.0.0", "~npm~transitive@1.0.0"]);
+    }
+}

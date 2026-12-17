@@ -1,10 +1,4 @@
-use std::{
-    env,
-    ffi::OsString,
-    fmt,
-    io::{self, Write},
-    str::FromStr,
-};
+use std::{env, ffi::OsString, fmt, io::Write, str::FromStr};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use miette::{Diagnostic, Report, SourceSpan};
@@ -427,6 +421,29 @@ impl From<CompletionShell> for usage::complete::Shell {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookShell {
+    Bash,
+    Zsh,
+    Fish,
+    PowerShell,
+}
+impl FromStr for HookShell {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "bash" => Ok(Self::Bash),
+            "zsh" => Ok(Self::Zsh),
+            "fish" => Ok(Self::Fish),
+            "powershell" | "pwsh" => Ok(Self::PowerShell),
+            // cmd.exe has no prompt hook; `turbo exec` covers it.
+            _ => Err(format!(
+                "unsupported shell: {value} (supported shells: bash, zsh, fish, powershell)"
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NonEmptyPath(pub(crate) Utf8PathBuf);
 impl FromStr for NonEmptyPath {
@@ -597,19 +614,13 @@ fn duplicate_argument(os_args: &[OsString], error_text: &str) -> Option<Duplicat
 }
 
 fn print_help(help: &str) {
-    let result = io::stdout().write_all(unwrap_flag_help(help).as_bytes());
-    if let Err(error) = result
-        && error.kind() != io::ErrorKind::BrokenPipe
-    {
+    if let Err(error) = turborepo_stdio::stdout().write_all(unwrap_flag_help(help).as_bytes()) {
         error!("failed to print help: {error}");
     }
 }
 
 fn eprint_help(help: &str) {
-    let result = io::stderr().write_all(unwrap_flag_help(help).as_bytes());
-    if let Err(error) = result
-        && error.kind() != io::ErrorKind::BrokenPipe
-    {
+    if let Err(error) = turborepo_stdio::stderr().write_all(unwrap_flag_help(help).as_bytes()) {
         error!("failed to print help: {error}");
     }
 }
@@ -641,13 +652,69 @@ pub(super) fn unwrap_flag_help(help: &str) -> String {
 
 impl Args {
     /// Route setup before validating its tail or inferring a repository.
-    /// The command grammar consumes global values and distinguishes task names.
     pub(crate) fn is_setup_command(words: &[OsString]) -> bool {
+        Self::selects_command(words, "setup")
+    }
+
+    /// The shell hook always runs in the invoking (global) binary.
+    pub(crate) fn is_hook_command(words: &[OsString]) -> bool {
+        Self::selects_command(words, "hook")
+    }
+
+    /// The command grammar, not a word scan, consumes global values and
+    /// distinguishes commands from task names and `--` tails.
+    fn selects_command(words: &[OsString], name: &str) -> bool {
         let argv: Vec<_> = words.iter().skip(1).map(OsString::as_os_str).collect();
         let mut parser = usage::Parser::new(Self::command(), &argv);
         while let Some(Ok(event)) = parser.next_event() {
             if let usage::Event::Command(command) = event {
-                return command.name == "setup";
+                return command.name == name;
+            }
+        }
+        false
+    }
+
+    /// With the `turbo trace` gate off, `turbo trace ...` is what it was before
+    /// the command existed: `turbo run trace ...`, a task named trace. Run
+    /// flags may come first (`turbo --filter web trace`, `turbo --no-daemon
+    /// trace`), so the word is found with the grammar that
+    /// [`Self::normalize_leading_run_flags`] uses: root and run flags, which
+    /// consume their values, before the first command or task name.
+    ///
+    /// Everything that classifies the command line before [`Self::new`] (the
+    /// shim's managed-run check, which decides whether a repository-local
+    /// turbo may run) applies it too, so that it sees the command `new` runs.
+    pub(crate) fn trace_is_a_task_without_the_gate(mut os_args: Vec<OsString>) -> Vec<OsString> {
+        if os_args.len() > 1
+            && !crate::commands::trace::enabled()
+            && Self::command_after_leading_run_flags(&os_args, "trace")
+        {
+            os_args.insert(1, OsString::from("run"));
+        }
+        os_args
+    }
+
+    /// Whether the command `name` comes after any leading root and run flags
+    /// (rather than a task name, a `--`, another command or a malformed word).
+    fn command_after_leading_run_flags(words: &[OsString], name: &str) -> bool {
+        let root = Self::command();
+        let Some(run) = root.default_subcommand else {
+            return false;
+        };
+        let flags: Vec<_> = root.flags.iter().chain(run.flags).copied().collect();
+        let probe = usage::Command {
+            flags: &flags,
+            args: run.args,
+            default_subcommand: None,
+            ..*root
+        };
+        let argv: Vec<_> = words.iter().skip(1).map(OsString::as_os_str).collect();
+        let mut parser = usage::Parser::new(&probe, &argv);
+        while let Some(event) = parser.next_event() {
+            match event {
+                Ok(usage::Event::Flag { .. }) => {}
+                Ok(usage::Event::Command(command)) => return command.name == name,
+                _ => return false,
             }
         }
         false
@@ -655,6 +722,7 @@ impl Args {
 
     #[tracing::instrument(skip_all)]
     pub fn new(os_args: Vec<OsString>) -> Self {
+        let os_args = Self::trace_is_a_task_without_the_gate(os_args);
         if os_args.len() == 1 {
             let help_args = [OsString::from("--help")];
             if let usage::embedded::Outcome::Exit(exit) = Args::embedded_outcome(&help_args) {
@@ -684,7 +752,7 @@ impl Args {
             Ok(args) => args,
             Err(error_text) => {
                 if let Some(error) = duplicate_argument(&os_args, &error_text) {
-                    eprintln!("{:?}", Report::new(error));
+                    turborepo_stdio::stderrln!("{:?}", Report::new(error));
                 } else {
                     error!(
                         "{}",
@@ -697,7 +765,7 @@ impl Args {
         // We have to override the --version flag because we use `get_version`
         // instead of a hard-coded version or the crate version
         if parsed_args.version {
-            println!("{}", get_version());
+            turborepo_stdio::stdoutln!("{}", get_version());
             exit_with_heap_profile(0);
         }
 
@@ -774,6 +842,7 @@ impl Args {
     pub(crate) fn parse_args(os_args: Vec<OsString>) -> Result<Self, String> {
         let (is_single_package, single_package_free) = Self::remove_single_package(os_args);
         let mut words: Vec<OsString> = single_package_free.collect();
+        let is_exec = Self::selects_command(&words, "exec");
         let config_flags = [
             "--cache",
             "--cache-dir",
@@ -787,7 +856,8 @@ impl Args {
             "--remote-only",
             "--summarize",
         ];
-        let trailing_config = words.last().is_some_and(|word| word == "config")
+        let trailing_config = !is_exec
+            && words.last().is_some_and(|word| word == "config")
             && !Self::is_setup_command(&words)
             && words[1..words.len() - 1].iter().any(|word| {
                 word.to_str().is_some_and(|word| {
@@ -801,7 +871,13 @@ impl Args {
         }
         Self::normalize_leading_run_flags(&mut words);
         Self::reject_duplicate_scalar_flags(&words)?;
-        for word in &words {
+        // Arguments after `turbo exec --` belong to the program, even when
+        // they look like turbo switches.
+        let turbo_words = words
+            .iter()
+            .position(|word| is_exec && word == "--")
+            .unwrap_or(words.len());
+        for word in &words[..turbo_words] {
             if matches!(
                 word.to_str(),
                 Some(
@@ -819,6 +895,7 @@ impl Args {
                 ));
             }
         }
+        Self::reject_verbose_outside_setup(&words)?;
         let refs: Vec<&std::ffi::OsStr> = words.iter().map(OsString::as_os_str).collect();
         let mut args = Args::try_parse_from(&refs)
             .map_err(|error| Args::render_failure(&refs[1..], &error))?;
@@ -841,6 +918,18 @@ impl Args {
                     return Err(format!("error: unexpected value for switch '{flag}'"));
                 }
             }
+        }
+        if let Some(Command::Exec {
+            print_env: None,
+            command,
+        }) = &args.command
+            && command.first().is_none_or(|program| program.is_empty())
+        {
+            return Err(
+                "error: `turbo exec` requires a command after `--`, for example `turbo exec -- \
+                 node --version`"
+                    .to_string(),
+            );
         }
         if trailing_config {
             let Some(Command::Run {
@@ -921,6 +1010,23 @@ impl Args {
         if leading_run_flag && !parser.double_dash_seen() {
             words.insert(1, OsString::from("run"));
         }
+    }
+
+    fn reject_verbose_outside_setup(words: &[OsString]) -> Result<(), String> {
+        let before_tail = words
+            .iter()
+            .position(|word| word == "--")
+            .unwrap_or(words.len());
+        if words[..before_tail].iter().any(|word| word == "--verbose")
+            && !Self::is_setup_command(words)
+        {
+            return Err(
+                "error: The --verbose flag is not supported. Please use --verbosity instead.\n if \
+                 you are trying to pass `--verbose` as a value, use `-- --verbose`."
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     fn reject_duplicate_scalar_flags(words: &[OsString]) -> Result<(), String> {
@@ -1026,6 +1132,15 @@ impl Args {
                     ..Default::default()
                 },
             ),
+            Some(Command::Trace {
+                command: Some(TraceCommand::Affected(affected)),
+            }) => (
+                RunSelector::default(),
+                ExecutionSelector {
+                    filter: affected.filter.clone(),
+                    ..default_execution_selector
+                },
+            ),
             Some(Command::Query {
                 subcommand: Some(QuerySubcommand::Ls(ls_args)),
                 ..
@@ -1046,6 +1161,16 @@ impl Args {
         match &self.command {
             Some(Command::Run { run_args, .. }) => Some(run_args),
             Some(Command::Config) => self.config_run_args.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The arguments of `turbo trace affected`, if that is the command.
+    pub fn trace_affected_args(&self) -> Option<&TraceAffectedArgs> {
+        match &self.command {
+            Some(Command::Trace {
+                command: Some(TraceCommand::Affected(affected)),
+            }) => Some(affected),
             _ => None,
         }
     }
@@ -1098,13 +1223,14 @@ impl Args {
 /// Controls for repository provisioning, deliberately separate from task args.
 #[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
 pub struct SetupArgs {
-    /// Report the proposed setup without writing or installing
+    /// Report setup without changing the repository or installing tools
     #[usage(long, conflicts = "check")]
     pub plan: bool,
-    /// Check installed state without writing, resolving, or downloading
+    /// Re-hash installed tools without writing, resolving, or downloading.
+    /// Lists dependency steps but does not check them
     #[usage(long, conflicts("force", "update_lock", "no_lock"))]
     pub check: bool,
-    /// Reinstall selected versions without refreshing resolution
+    /// Re-verify locked tools and reinstall missing or damaged trees
     #[usage(long)]
     pub force: bool,
     /// Require an existing, current turbo.lock (the default in CI)
@@ -1113,7 +1239,7 @@ pub struct SetupArgs {
     /// Allow lock creation or updates, including in CI
     #[usage(long)]
     pub no_frozen: bool,
-    /// Use cached artifacts only; never make HTTP requests
+    /// Use only tools already in the tool store; never make HTTP requests
     #[usage(long)]
     pub offline: bool,
     /// Skip dependency installation
@@ -1125,6 +1251,10 @@ pub struct SetupArgs {
     /// Refresh floating requests and provision repository-policy-selected tools
     #[usage(long)]
     pub update_lock: bool,
+    /// Stream every dependency installer's output live instead of showing a
+    /// spinner
+    #[usage(long)]
+    pub verbose: bool,
 }
 
 /// Defines the subcommandsds for CLI
@@ -1146,6 +1276,23 @@ pub enum Command {
     },
     /// Generate the autocompletion script for the specified shell
     Completion { shell: CompletionShell },
+    /// EXPERIMENTAL: Print a shell hook that activates managed tools at the
+    /// prompt
+    ///
+    /// Add `eval "$(turbo hook zsh)"` to ~/.zshrc, `eval "$(turbo hook
+    /// bash)"` to ~/.bashrc, `turbo hook fish | source` to
+    /// ~/.config/fish/config.fish, or `Invoke-Expression (& turbo hook
+    /// powershell | Out-String)` to $PROFILE. Inside a repository with root
+    /// futureFlags.experimentalSetup, the hook puts the tools `turbo setup`
+    /// installed first on PATH and removes them when you leave. It never
+    /// installs tools or updates turbo.lock. On native Windows, only
+    /// PowerShell is supported.
+    Hook {
+        shell: HookShell,
+        /// Print the shell changes for the current directory
+        #[usage(long, hide = true)]
+        export: bool,
+    },
     /// Runs the Turborepo background daemon
     Daemon {
         /// Set the idle timeout for turbod
@@ -1288,9 +1435,51 @@ pub enum Command {
     /// implemented)
     ///
     /// Requires root futureFlags.experimentalSetup. Never runs tasks.
+    ///
+    /// Setup installs tools into one tool store per user: $TURBO_TOOL_STORE if
+    /// set, else turborepo/tools in the local data directory. That directory
+    /// is $XDG_DATA_HOME or ~/.local/share on Linux and macOS, and
+    /// %LOCALAPPDATA% on Windows. Setup installs a tool
+    /// once, however many repositories select it in turbo.lock. The store also
+    /// holds each repository's setup record.
+    ///
+    /// For editors and scripts, setup links .turbo/bin to the repository's
+    /// managed tools. The path stays the same when setup changes the tools. On
+    /// Windows, setup skips the link when the user cannot create symbolic
+    /// links. 'turbo exec --print-env' prints the same environment.
+    ///
+    /// In CI, cache only the tool store's trees directory, keyed on turbo.lock.
+    /// Use a trusted cache: each tree includes its own integrity seal. On
+    /// Windows, run 'turbo setup --tools-only --plan --frozen' before restoring
+    /// trees so they inherit the store's private permissions. After restoring,
+    /// 'turbo setup --tools-only --force' re-hashes trees and rebuilds missing
+    /// environments and links.
     Setup {
         #[usage(flatten)]
         setup_args: SetupArgs,
+    },
+
+    /// EXPERIMENTAL: Run a command with the repository's managed tools (not
+    /// yet implemented)
+    ///
+    /// Requires root futureFlags.experimentalSetup. Pass the command after
+    /// '--'; turbo does not interpret its arguments. Never installs tools,
+    /// updates turbo.lock, or runs tasks.
+    ///
+    /// With --print-env, turbo exec prints the managed environment for
+    /// editors, direnv, and scripts instead of running a command.
+    Exec {
+        /// Print the managed environment instead of running a command
+        #[usage(long, value_enum, require_equals = true, value_name = "FORMAT")]
+        print_env: Option<PrintEnv>,
+        /// The program to run and its arguments
+        #[usage(
+            value_name = "COMMAND",
+            double_dash = "required",
+            required_unless("print_env"),
+            conflicts("print_env")
+        )]
+        command: Vec<OsString>,
     },
 
     /// Run tasks across projects in your monorepo
@@ -1328,9 +1517,34 @@ pub enum Command {
         #[usage(long)]
         experimental_write_cache: bool,
     },
+    /// EXPERIMENTAL: Select the tests that a change can affect
+    ///
+    /// Requires TURBO_EXPERIMENTAL_TRACE=1. Not supported on Windows yet.
+    #[usage(hide = true)]
+    Trace {
+        #[usage(subcommand)]
+        command: Option<TraceCommand>,
+    },
     /// Unlink the current directory from your Vercel organization and disable
     /// Remote Caching
     Unlink,
+}
+
+/// How `turbo exec --print-env` prints the managed environment.
+#[derive(Copy, Clone, Debug, ValueEnum, Serialize, Eq, PartialEq)]
+pub enum PrintEnv {
+    /// A stable path to the repository's managed bin directory, or the current
+    /// environment's bin directory, which changes with the tools, where setup
+    /// could not link it
+    Bin,
+    /// POSIX shell `export` statements
+    Sh,
+    /// fish `set -gx` statements
+    Fish,
+    /// PowerShell `$env:` assignments
+    Pwsh,
+    /// A JSON object of the variables `turbo exec` sets
+    Json,
 }
 
 #[derive(Copy, Clone, Debug, Default, ValueEnum, Serialize, Eq, PartialEq)]
@@ -1427,6 +1641,108 @@ pub struct LsArgs {
     /// Output format
     #[usage(long, value_enum)]
     pub output: Option<OutputFormat>,
+}
+
+#[derive(Subcommands, Clone, Debug, PartialEq)]
+pub enum TraceCommand {
+    /// List the tests that the changes between two git refs, or the given
+    /// files, can affect
+    Affected(TraceAffectedArgs),
+    /// Explain why a change selects a test: what changed, the code that
+    /// makes it matter and each step to the test
+    Why(TraceWhyArgs),
+    /// Report the code the trace cannot analyze statically, and the
+    /// assumptions it makes
+    Lint {
+        /// Output the findings as JSON
+        #[usage(long)]
+        json: bool,
+    },
+}
+
+#[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
+pub struct TraceWhyArgs {
+    /// The test file
+    pub test: Option<String>,
+    /// A file to take as the only change (default: the changes that
+    /// `turbo trace affected` reads)
+    pub file: Option<String>,
+    /// Base git ref for comparison, as for `turbo trace affected`
+    #[usage(long, conflicts = "changed")]
+    pub base: Option<String>,
+    /// Head git ref for comparison, as for `turbo trace affected`
+    #[usage(long, conflicts = "changed")]
+    pub head: Option<String>,
+    /// Use these files as the changes instead of reading them from git
+    #[usage(long, value_name = "FILE", num_args = 1..)]
+    pub changed: Vec<String>,
+    /// Only tests of these frameworks: jest, vitest, gotest, cargo-test or
+    /// all (default: all)
+    #[usage(long, value_name = "FRAMEWORK", num_args = 1..)]
+    pub tests: Vec<String>,
+    /// Make no assumptions: every uncertainty selects
+    #[usage(long)]
+    pub strict: bool,
+    /// Instead of one test, rank the code constructs that select the tests
+    /// of the change by the number of tests each selects
+    #[usage(long)]
+    pub summary: bool,
+    /// With --summary: list this many constructs (0: all)
+    #[usage(long, value_name = "N", default_value_t = 20, default = "20")]
+    pub top: usize,
+    /// Output the explanation as JSON
+    #[usage(long)]
+    pub json: bool,
+}
+
+#[derive(UsageArgs, Clone, Debug, Default, PartialEq)]
+pub struct TraceAffectedArgs {
+    /// Base git ref for comparison (default: TURBO_SCM_BASE, else the merge
+    /// base with `main`)
+    #[usage(long, conflicts = "changed")]
+    pub base: Option<String>,
+    /// Head git ref for comparison (default: TURBO_SCM_HEAD, else the working
+    /// tree, uncommitted and untracked files included)
+    #[usage(long, conflicts = "changed")]
+    pub head: Option<String>,
+    /// Show only the tests of the packages this selector matches. The
+    /// selection itself always considers the whole repository
+    #[usage(short = 'F', long)]
+    pub filter: Vec<String>,
+    /// Use these files as the changes instead of reading them from git.
+    /// A file that exists counts as modified, one that does not as deleted
+    #[usage(long, value_name = "FILE", num_args = 1..)]
+    pub changed: Vec<String>,
+    /// Only tests of these frameworks: jest, vitest, node-test, gotest,
+    /// cargo-test or all (default: all)
+    #[usage(long, value_name = "FRAMEWORK", num_args = 1..)]
+    pub tests: Vec<String>,
+    /// Make no assumptions: every uncertainty selects
+    #[usage(long)]
+    pub strict: bool,
+    /// Explain why each of these tests is or is not selected, instead of
+    /// listing the selection
+    #[usage(long, value_name = "TEST", num_args = 1.., conflicts("json", "for_runners", "exit_code"))]
+    pub explain: Vec<String>,
+    /// Output the selection as JSON
+    #[usage(long)]
+    pub json: bool,
+    /// Output the selection as a JSON document for test runner plugins
+    /// (`TURBO_TRACE_SELECTION`)
+    #[usage(long, conflicts = "json")]
+    pub for_runners: bool,
+    /// Exit with code 1 when a test is selected, 0 when none is, or 2 on
+    /// errors. Useful for CI gating
+    #[usage(long)]
+    pub exit_code: bool,
+    /// Override the filesystem cache directory, where the graph of a commit
+    /// is fetched from and, in CI, put
+    #[usage(long)]
+    pub cache_dir: Option<NonEmptyPath>,
+    /// Set the cache behavior for the graph, as `turbo run --cache` does for
+    /// task outputs (for example `local:r,remote:rw`)
+    #[usage(long)]
+    pub cache: Option<String>,
 }
 
 #[derive(UsageArgs, Clone, Debug, PartialEq)]

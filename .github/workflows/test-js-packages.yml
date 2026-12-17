@@ -2,6 +2,10 @@ name: JS Package Tests
 
 on:
   workflow_call:
+    inputs:
+      scm-base:
+        type: string
+        required: true
 
 env:
   TURBO_TELEMETRY_MESSAGE_DISABLED: "1"
@@ -29,14 +33,21 @@ jobs:
           - 22
           - 24
           - 26
+        # Vercel CI runs these tasks on Linux with Node 24.
+        exclude:
+          - os:
+              name: ubuntu
+              runner: ubuntu-latest
+            node-version: 24
     env:
       TURBO_CACHE: ${{ github.event.pull_request.head.repo.full_name == github.repository && 'remote:rw' || 'local:rw' }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          fetch-depth: 0
+          # Include the PR merge commit's parents for --affected.
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Set up Turborepo Remote Cache
@@ -58,10 +69,21 @@ jobs:
       - name: Install Global Turbo
         uses: ./.github/actions/install-global-turbo
 
+      # turbo.lock pins one Node.js version for every task that turbo runs.
+      # This job tests the Node.js version from the matrix, so it removes
+      # turbo.lock, and its tasks use the tools on PATH. `--skip-worktree`
+      # hides the removal from Git. Without it, `--affected` selects every
+      # package.
+      - name: Run tasks without managed tools
+        run: |
+          git update-index --skip-worktree turbo.lock
+          rm turbo.lock
+
       - name: Run tests
         # We manually set TURBO_API to an empty string to override Hetzner env
         # @turbo/repository has its own native build matrix in the Test workflow.
         run: |
           TURBO_API= turbo run check-types test build package-checks --affected --filter="./packages/*" --filter="!@turbo/repository" --color --env-mode=strict
         env:
+          TURBO_SCM_BASE: ${{ inputs.scm-base }}
           NODE_VERSION: ${{ matrix.node-version }}

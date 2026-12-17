@@ -14,6 +14,8 @@
 //! - [`HashTrackerInfo`]: Provides access to task hash information
 //! - [`GlobalHashInputs`]: Provides access to global hash inputs
 
+mod credential;
+pub use credential::Credential;
 pub mod secret;
 pub mod task_input_matching;
 use std::{collections::HashMap, fmt, str::FromStr, sync::Arc};
@@ -363,10 +365,10 @@ pub struct APIClientOpts {
     /// Upload-specific timeout in seconds
     pub upload_timeout: u64,
     /// Authentication token (if authenticated).
-    /// Wrapped in `SecretString` to prevent accidental exposure in logs.
+    /// Keeps the secret and its runtime destination restriction together.
     /// Skipped during serialization.
     #[serde(skip)]
-    pub token: Option<SecretString>,
+    pub token: Option<Credential>,
     /// Team ID for the remote cache
     pub team_id: Option<String>,
     /// Team slug for the remote cache
@@ -511,10 +513,35 @@ impl<'a> TaskArgs<'a> {
 
 /// TaskOutputs represents the patterns for including and excluding files from
 /// outputs.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct TaskOutputs {
     pub inclusions: Vec<String>,
     pub exclusions: Vec<String>,
+}
+
+/// File selections that feed a task hash. Output exclusions apply only to
+/// tracked outputs, independently of authored and derived input selections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EffectiveTaskInputs<'a> {
+    pub declared: &'a TaskInputs,
+    pub tracked_outputs: &'a TaskOutputs,
+}
+
+/// Changed paths and the subset originating from tracked files. Keeping the
+/// provenance separate prevents generated outputs from becoming task inputs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskInputChanges {
+    pub files: std::collections::HashSet<AnchoredSystemPathBuf>,
+    pub tracked: std::collections::HashSet<AnchoredSystemPathBuf>,
+}
+
+impl TaskInputChanges {
+    pub fn from_tracked(files: std::collections::HashSet<AnchoredSystemPathBuf>) -> Self {
+        Self {
+            tracked: files.clone(),
+            files,
+        }
+    }
 }
 
 /// TaskInputs represents the input file patterns for a task.
@@ -531,8 +558,10 @@ pub struct TaskOutputs {
 /// where an omitted `inputs` key means "hash everything."
 #[derive(Debug, PartialEq, Clone, Eq, Hash)]
 pub struct TaskInputs {
-    /// Glob patterns for input files
+    /// Configured and global eager input patterns.
     pub globs: Vec<String>,
+    /// Automatic toolchain eager input patterns.
+    pub derived_globs: Vec<String>,
     /// Set when $TURBO_DEFAULT$ is in inputs
     pub default: bool,
     /// Glob patterns for files that should be hashed after task dependencies
@@ -556,6 +585,7 @@ impl Default for TaskInputs {
     fn default() -> Self {
         Self {
             globs: Vec::new(),
+            derived_globs: Vec::new(),
             default: false,
             jit_globs: Vec::new(),
             jit_default: false,
@@ -566,10 +596,26 @@ impl Default for TaskInputs {
 }
 
 impl TaskInputs {
+    pub fn all_globs(&self) -> impl Iterator<Item = &str> {
+        self.globs
+            .iter()
+            .chain(&self.derived_globs)
+            .map(String::as_str)
+    }
+
+    /// Authored inputs can override automatic exclusions, but never authored
+    /// exclusions.
+    pub fn explicit_override_globs(&self) -> Option<&[String]> {
+        (self.derived_globs.iter().any(|glob| glob.starts_with('!'))
+            && self.globs.iter().any(|glob| !glob.starts_with('!')))
+        .then_some(self.globs.as_slice())
+    }
+
     /// Creates a new TaskInputs with the given globs and default set to false
     pub fn new(globs: Vec<String>) -> Self {
         Self {
             globs,
+            derived_globs: Vec::new(),
             default: false,
             jit_globs: Vec::new(),
             jit_default: false,
@@ -631,6 +677,23 @@ mod tests {
         let outputs = TaskOutputs::default();
         assert!(outputs.inclusions.is_empty());
         assert!(outputs.exclusions.is_empty());
+    }
+
+    #[test]
+    fn explicit_override_requires_authored_inclusions_and_derived_exclusions() {
+        let mut inputs = TaskInputs::default();
+        assert!(inputs.explicit_override_globs().is_none());
+        inputs.derived_globs = vec!["../lib/**".into(), "!../lib/node_modules/**".into()];
+        assert!(inputs.explicit_override_globs().is_none());
+        inputs.globs.push("!excluded/**".into());
+        assert!(inputs.explicit_override_globs().is_none());
+        inputs.globs.push("../lib/node_modules/data.json".into());
+        assert_eq!(
+            inputs.explicit_override_globs(),
+            Some(inputs.globs.as_slice())
+        );
+        inputs.derived_globs.pop();
+        assert!(inputs.explicit_override_globs().is_none());
     }
 
     #[test]
@@ -1045,6 +1108,17 @@ pub struct TaskDefinition {
     // per-toolchain map defaults have already been fanned out to their
     // packages by the engine builder.
     pub command: Option<TaskCommandOverride>,
+
+    // Arguments the run adds to the command the toolchain resolves, after the
+    // command's own arguments and before the pass-through arguments: what
+    // narrows `cargo test --workspace` to the crates whose tests a change can
+    // affect. Never from turbo.json, and never with an argv `command`. Part
+    // of the task's hash.
+    pub added_args: Vec<String>,
+
+    /// Dry-run information for Cargo shards. Missing packages require all
+    /// targets. Only selectors in `added_args` change this task's execution.
+    pub cargo_test_binaries: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// A task's resolved `command` override.
@@ -1079,6 +1153,8 @@ impl Default for TaskDefinition {
             with: Default::default(),
             experimental_ci: Default::default(),
             command: Default::default(),
+            added_args: Default::default(),
+            cargo_test_binaries: Default::default(),
         }
     }
 }
@@ -1481,6 +1557,11 @@ pub trait TaskDefinitionHashInfo {
     /// in the task hash: changing what a task runs must invalidate its
     /// cached results.
     fn command(&self) -> Option<&TaskCommandOverride>;
+    /// Returns the arguments the run adds to the command the toolchain
+    /// resolves. Participates in the task hash, as `command` does.
+    fn added_args(&self) -> &[String] {
+        &[]
+    }
     /// Returns the resolved experimental CI configuration, if any.
     fn experimental_ci(&self) -> Option<&ExperimentalCIConfig>;
     /// Returns the pass-through environment variables
@@ -1500,6 +1581,10 @@ impl TaskDefinitionHashInfo for TaskDefinition {
 
     fn command(&self) -> Option<&TaskCommandOverride> {
         self.command.as_ref()
+    }
+
+    fn added_args(&self) -> &[String] {
+        &self.added_args
     }
 
     fn experimental_ci(&self) -> Option<&ExperimentalCIConfig> {

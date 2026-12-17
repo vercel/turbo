@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use turborepo_setup::lock::{
-    Lock, Snapshot,
+    Lock,
     reconcile::{self, Mode},
 };
 
@@ -46,8 +46,8 @@ fn publish(
     desired: &Lock,
     hook: impl Fn(),
 ) -> Result<reconcile::Outcome, reconcile::Error> {
-    let d = root::Discovery::capture(&f.args(FROZEN)).unwrap();
-    let snapshot = Snapshot::capture(f.owned.root()).unwrap();
+    let d = root::Discovery::capture(&f.args(FROZEN), f.git.clone()).unwrap();
+    let snapshot = f.sources().unwrap();
     reconcile::reconcile_checked(
         &snapshot,
         Mode::Local,
@@ -72,8 +72,7 @@ fn unsupported_unchanged_plans_fail_before_any_writes_in_both_consumers() {
             0 => {
                 fs::write(f.owned.root().join("package.json"), "{}").unwrap();
                 f.lock["tools"].as_object_mut().unwrap().remove("pnpm");
-                f.lock["tools"]["node"]["installation"] =
-                    json!({"kind":"verify-system","executables":["node"]});
+                f.lock["tools"]["node"]["installation"] = json!({"kind":"managed","artifacts":{"any":{"distribution":{"url":"https://example.test/node.tgz","sha256":"a".repeat(64),"format":"tar-gz","executables":{"node":"bin/node"}}}}});
             }
             1 => {
                 f.lock["tools"]["node"]["options"] = json!({"unsupported":["true"]});
@@ -142,8 +141,8 @@ fn resolved_candidate_missing_current_host_is_rejected_before_publication_or_sto
         ),
     ];
     let u = LoopbackServer::new(routes, |_| {}).unwrap();
-    let d = root::Discovery::capture(&f.args(FROZEN)).unwrap();
-    let snapshot = Snapshot::capture(f.owned.root()).unwrap();
+    let d = root::Discovery::capture(&f.args(FROZEN), f.git.clone()).unwrap();
+    let snapshot = f.sources().unwrap();
     let node = turborepo_setup::node_provision::NodeTransport::loopback_http_for_tests(u.origin())
         .unwrap();
     let registry =
@@ -151,6 +150,8 @@ fn resolved_candidate_missing_current_host_is_rejected_before_publication_or_sto
             u.origin(),
         )
         .unwrap();
+    let bun =
+        turborepo_setup::bun_provision::BunTransport::loopback_http_for_tests(u.origin()).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -163,8 +164,8 @@ fn resolved_candidate_missing_current_host_is_rejected_before_publication_or_sto
         false,
         |request| {
             runtime
-                .block_on(turborepo_setup::js_resolution::resolve(
-                    request, &node, &registry,
+                .block_on(turborepo_setup::js_resolution::resolve_with_bun(
+                    request, &node, &registry, &bun,
                 ))
                 .map_err(|e| reconcile::Error::Resolution(e.to_string()))
         },
@@ -250,14 +251,7 @@ fn effective_git_targets_and_indirection_bytes_are_immutable_after_lock_staging(
         .unwrap();
         let other = root.join("replacement");
         fs::create_dir(&other).unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .current_dir(&other)
-                .args(["init", "-q"])
-                .status()
-                .unwrap()
-                .success()
-        );
+        turborepo_setup::git::fake_repository(&other).unwrap();
         fs::rename(other.join(".git"), root.join("other-common")).unwrap();
         let worktree = root.parent().unwrap().join("worktree-link");
         if case == 5 {
@@ -269,6 +263,8 @@ fn effective_git_targets_and_indirection_bytes_are_immutable_after_lock_staging(
                 format!("{config}\n[core]\nworktree = {}\n", worktree.display()),
             )
             .unwrap();
+            // Git reports the configured worktree, through the link.
+            f.git.set_toplevel(root, &worktree);
         }
         let config_before = fs::read(root.join("common/config")).unwrap();
         let desired = Lock::parse(f.lock.to_string().as_bytes()).unwrap();

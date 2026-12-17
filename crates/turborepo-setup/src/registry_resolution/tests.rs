@@ -8,7 +8,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha224, Sha256, Sha512};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -104,8 +104,11 @@ fn paths(package: &Value) -> Vec<String> {
         .collect()
 }
 fn metadata(name: &str, bytes: &[u8]) -> Value {
-    json!({"name":name,"version":"10.0.0","dist":{
-        "tarball":format!("https://registry.npmjs.org/{name}/-/{name}-10.0.0.tgz"),
+    metadata_for(name, "10.0.0", bytes)
+}
+fn metadata_for(name: &str, version: &str, bytes: &[u8]) -> Value {
+    json!({"name":name,"version":version,"dist":{
+        "tarball":format!("https://registry.npmjs.org/{name}/-/{name}-{version}.tgz"),
         "integrity":format!("sha512-{}", STANDARD.encode(Sha512::digest(bytes))),
         "shasum":"not a fallback","sha256":"00".repeat(32)}})
 }
@@ -129,11 +132,11 @@ async fn exact_npm_pnpm_portable_identity_authored_pins_and_no_root_mutation() {
             json!(format!("touch {}/should-never-run", repo.path().display()));
         let bytes = archive(&pkg, &paths(&pkg));
         let registry = fixture(name, metadata(name, &bytes), bytes.clone()).await;
-        for algorithm in ["sha256", "sha512"] {
-            let digest = if algorithm == "sha256" {
-                format!("{:x}", Sha256::digest(&bytes))
-            } else {
-                format!("{:x}", Sha512::digest(&bytes))
+        for algorithm in ["sha224", "sha256", "sha512"] {
+            let digest = match algorithm {
+                "sha224" => format!("{:x}", Sha224::digest(&bytes)),
+                "sha256" => format!("{:x}", Sha256::digest(&bytes)),
+                _ => format!("{:x}", Sha512::digest(&bytes)),
             };
             let pin = CorepackIntegrity {
                 algorithm,
@@ -148,7 +151,7 @@ async fn exact_npm_pnpm_portable_identity_authored_pins_and_no_root_mutation() {
             assert_eq!(selected.version().to_string(), "10.0.0");
             assert_eq!(
                 selected.artifact().sha256,
-                format!("{:x}", Sha256::digest(&bytes))
+                Some(format!("{:x}", Sha256::digest(&bytes)))
             );
             assert_eq!(
                 selected.integrity().digest,
@@ -199,12 +202,15 @@ async fn exact_npm_pnpm_portable_identity_authored_pins_and_no_root_mutation() {
         }
         assert_eq!(
             *registry.requests.lock().unwrap(),
-            vec![
+            [
                 format!("/{name}/10.0.0"),
                 format!("/{name}/-/{name}-10.0.0.tgz"),
-                format!("/{name}/10.0.0"),
-                format!("/{name}/-/{name}-10.0.0.tgz")
             ]
+            .iter()
+            .cycle()
+            .take(6)
+            .cloned()
+            .collect::<Vec<_>>()
         );
     }
     assert_eq!(
@@ -290,10 +296,15 @@ async fn mandatory_real_bytes_and_authored_mismatch_including_late_native_altern
     .unwrap()
     .unwrap();
     let late = declaration
-        .locked_integrity(selected.version(), &selected.artifact().sha256)
+        .locked_integrity(selected.version(), selected.pinned_sha256())
         .unwrap();
     selected.verify_authored(late.as_ref()).unwrap();
-    for (algorithm, length) in [("sha256", 64), ("sha512", 128), ("sha1", 40)] {
+    for (algorithm, length) in [
+        ("sha224", 56),
+        ("sha256", 64),
+        ("sha512", 128),
+        ("sha1", 40),
+    ] {
         let pin = CorepackIntegrity {
             algorithm,
             digest: "0".repeat(length),
@@ -358,6 +369,128 @@ async fn package_identity_complete_bins_and_required_regular_files() {
 }
 
 #[tokio::test]
+async fn pnpm_11_locks_its_published_module_bins() {
+    // pnpm 11's real layout: `.mjs` entry points, `pn`/`pnx` aliases, and the
+    // old `.cjs` files kept only as Corepack shims.
+    let bins = json!({"pn":"bin/pnpm.mjs","pnpm":"bin/pnpm.mjs","pnpx":"bin/pnpx.mjs",
+        "pnx":"bin/pnpx.mjs"});
+    let pkg = json!({"name":"pnpm","version":"11.28.2","type":"module","bin":bins,
+        "engines":{"node":">=22.13"}});
+    let files = ["pnpm.cjs", "pnpx.cjs", "pnpm.mjs", "pnpx.mjs"].map(|f| format!("bin/{f}"));
+    let mut all = files.to_vec();
+    all.push("dist/pnpm.mjs".into());
+    let bytes = archive(&pkg, &all);
+    let document = metadata_for("pnpm", "11.28.2", &bytes);
+    let registry = fixture("pnpm", document.clone(), bytes).await;
+    let selected = registry
+        .transport
+        .resolve_exact(Manager::Pnpm, "11.28.2", None)
+        .await
+        .unwrap();
+    let expected: BTreeMap<String, String> = serde_json::from_value(bins).unwrap();
+    assert_eq!(selected.artifact().executables, expected);
+    // The pnpm 10 pair is not a pnpm 11 layout, even though its files exist.
+    let mut legacy = pkg.clone();
+    legacy["bin"] = json!({"pnpm":"bin/pnpm.cjs","pnpx":"bin/pnpx.cjs"});
+    let bytes = archive(&legacy, &files);
+    let registry = fixture("pnpm", metadata_for("pnpm", "11.28.2", &bytes), bytes).await;
+    assert!(matches!(
+        registry
+            .transport
+            .resolve_exact(Manager::Pnpm, "11.28.2", None)
+            .await,
+        Err(Error::InvalidPackage)
+    ));
+}
+
+#[tokio::test]
+async fn native_pnpm_locks_each_platform_registry_sha512_from_metadata_alone() {
+    use crate::{
+        lock::Platform,
+        node_resolution::PLATFORMS,
+        registry_provision::{locked_parts, native_fixture as fx},
+        source_policy::test_support::LoopbackServer,
+    };
+    let (wrapper, natives) = (fx::wrapper(&[]), fx::natives());
+    let server = LoopbackServer::new(fx::routes(&wrapper, &natives), |_| {}).unwrap();
+    let transport = RegistryTransport::loopback_http_for_tests(server.origin()).unwrap();
+    let pin = CorepackIntegrity {
+        algorithm: "sha512",
+        digest: format!("{:x}", Sha512::digest(&wrapper)),
+    };
+    let selected = transport
+        .resolve_exact(Manager::Pnpm, fx::VERSION, Some(&pin))
+        .await
+        .unwrap();
+    selected.verify_authored(Some(&pin)).unwrap();
+    // The wrapper's metadata and bytes, then only each platform's metadata.
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2 + PLATFORMS.len(), "{requests:?}");
+    assert!(
+        requests
+            .iter()
+            .all(|path| !(path.starts_with("/@pnpm/") && path.ends_with(".tgz"))),
+        "{requests:?}"
+    );
+    let artifacts = selected.into_artifacts();
+    assert!(artifacts.keys().eq(PLATFORMS.iter()));
+    for (platform, bytes) in &natives {
+        let parts = &artifacts[platform];
+        let (package, native) = locked_parts(Manager::Pnpm, fx::VERSION, *platform, parts).unwrap();
+        assert_eq!(
+            package.sha256,
+            Some(format!("{:x}", Sha256::digest(&wrapper)))
+        );
+        assert_eq!(package.sha512, None);
+        assert!(package.executables.is_empty());
+        let native = native.unwrap();
+        assert_eq!(native.sha256, None);
+        assert_eq!(native.sha512, Some(format!("{:x}", Sha512::digest(bytes))));
+        let windows = matches!(platform, Platform::WindowsX64 | Platform::WindowsArm64);
+        let binary = if windows { "pnpm.exe" } else { "pnpm" };
+        assert!(native.executables.values().all(|path| path == binary));
+        assert!(
+            native
+                .executables
+                .keys()
+                .eq(["pn", "pnpm", "pnpx", "pnx"].iter())
+        );
+    }
+    // Platform packages are checked by the host that provisions them, so
+    // another release's package or one without its binary still locks here.
+    let mut other = natives.clone();
+    let package = r#"{"name":"@pnpm/exe.linux-x64","version":"12.0.0"}"#;
+    other[2].1 = fx::tgz(&[
+        ("package.json", package, 0o644),
+        ("pnpm", fx::BINARY, 0o755),
+    ]);
+    let mut missing = natives.clone();
+    missing[0].1 = fx::native(natives[0].0, false);
+    for natives in [&other, &missing] {
+        let server = LoopbackServer::new(fx::routes(&wrapper, natives), |_| {}).unwrap();
+        let transport = RegistryTransport::loopback_http_for_tests(server.origin()).unwrap();
+        transport
+            .resolve_exact(Manager::Pnpm, fx::VERSION, None)
+            .await
+            .unwrap();
+    }
+    // Either host's Corepack location in the wrapper would shadow the
+    // verified binary.
+    let shadow = fx::wrapper(&[("pnpm-native", fx::BINARY, 0o755)]);
+    let shadow_exe = fx::wrapper(&[("pnpm-native.exe", fx::BINARY, 0o755)]);
+    for wrapper in [&shadow, &shadow_exe] {
+        let server = LoopbackServer::new(fx::routes(wrapper, &natives), |_| {}).unwrap();
+        let transport = RegistryTransport::loopback_http_for_tests(server.origin()).unwrap();
+        assert!(matches!(
+            transport
+                .resolve_exact(Manager::Pnpm, fx::VERSION, None)
+                .await,
+            Err(Error::InvalidPackage)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn bounded_inputs_download_package_and_archive_with_no_request_escape() {
     let pkg = package("pnpm");
     let bytes = archive(&pkg, &paths(&pkg));
@@ -380,7 +513,7 @@ async fn bounded_inputs_download_package_and_archive_with_no_request_escape() {
     assert!(
         registry
             .transport
-            .resolve_exact(Manager::Yarn, "10.0.0", None)
+            .resolve_exact(Manager::Bun, "10.0.0", None)
             .await
             .is_err()
     );

@@ -23,9 +23,7 @@ fn tool(id: &str, declarations: Vec<Declaration>) -> Tool {
         version: "24.0.0".into(),
         declarations,
         options: BTreeMap::new(),
-        installation: Installation::VerifySystem {
-            executables: vec![id.into()],
-        },
+        installation: serde_json::from_value(serde_json::json!({"kind":"managed","artifacts":{"any":{"distribution":{"url":"https://example.test/tool.tgz","sha256":"a".repeat(64),"format":"tar-gz","executables":{id:"bin/tool"}}}}})).unwrap(),
     }
 }
 
@@ -199,9 +197,12 @@ async fn native_and_additional_provenance_is_copied_without_adapter_allowlists()
         ];
         for (id, file, contents) in files {
             write(temp.path(), file, contents)?;
-            document
-                .tools
-                .insert(id.into(), tool(id, vec![declaration(file)]));
+            let mut tool = tool(id, vec![declaration(file)]);
+            if id == "go" {
+                // The lock requires canonical Go toolchain identities.
+                tool.version = "1.25.0".into();
+            }
+            document.tools.insert(id.into(), tool);
         }
         // A real managed artifact also remains byte-identical: no resolution or
         // integrity metadata is synthesized by prune.
@@ -216,8 +217,10 @@ async fn native_and_additional_provenance_is_copied_without_adapter_allowlists()
                     "main".into(),
                     lock::Artifact {
                         url: "https://example.com/tool.tar.gz".into(),
-                        sha256: "a".repeat(64),
+                        sha256: Some("a".repeat(64)),
+                        sha512: None,
                         format: lock::Format::TarGz,
+                        alternates: BTreeMap::new(),
                         root_prefix: Some("tool".into()),
                         destination: None,
                         executables: BTreeMap::from([("custom".into(), "bin/custom".into())]),
@@ -246,9 +249,14 @@ async fn native_and_additional_provenance_is_copied_without_adapter_allowlists()
 
 #[tokio::test]
 async fn unconfigured_prune_ignores_locks_and_undeclared_version_files() -> TestResult {
-    for (flag, lock_exists) in [(false, true), (true, false)] {
+    for (flag, lock_exists, docker) in [
+        (false, true, false),
+        (false, true, true),
+        (true, false, false),
+        (true, false, true),
+    ] {
         let temp = tempfile::tempdir()?;
-        let mut input = fixture(temp.path(), true)?;
+        let mut input = fixture(temp.path(), docker)?;
         input.future_flags.experimental_setup = flag;
         if lock_exists {
             write(temp.path(), "turbo.lock", "not a lock")?;
@@ -256,7 +264,11 @@ async fn unconfigured_prune_ignores_locks_and_undeclared_version_files() -> Test
             fs::remove_file(temp.path().join("turbo.lock"))?;
         }
         prune(input, CommandEventBuilder::new("prune")).await?;
-        for layout in ["out/full", "out/json"] {
+        for layout in if docker {
+            vec!["out/full", "out/json"]
+        } else {
+            vec!["out"]
+        } {
             let output = temp.path().join(layout);
             assert!(!output.join("turbo.lock").exists());
             assert!(!output.join(".nvmrc").exists());
@@ -311,6 +323,37 @@ async fn unsafe_missing_and_malformed_sources_fail_before_output() -> TestResult
     )?;
     assert!(ManagedSetup::plan(&input).is_err());
     assert!(!temp.path().join("out").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn removed_locks_fail_before_prune_creates_output() -> TestResult {
+    for docker in [false, true] {
+        for mixed in [false, true] {
+            let temp = tempfile::tempdir()?;
+            let input = fixture(temp.path(), docker)?;
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&fs::read(temp.path().join("turbo.lock"))?)?;
+            if !mixed {
+                value["tools"] = json!({});
+            }
+            value["tools"]["node"] = json!({"adapter":"node","version":"24.0.0",
+                "declarations":[{"file":".nvmrc"}],"installation":{"kind":"verify-system","executables":["node"]}});
+            let bytes = value.to_string();
+            write(temp.path(), "turbo.lock", &bytes)?;
+            let error = prune(input, CommandEventBuilder::new("prune"))
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("removed verify-system installations"),
+                "{error}"
+            );
+            assert!(!temp.path().join("out").exists());
+            assert_eq!(fs::read_to_string(temp.path().join("turbo.lock"))?, bytes);
+        }
+    }
     Ok(())
 }
 

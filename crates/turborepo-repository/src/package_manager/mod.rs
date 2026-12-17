@@ -5,6 +5,7 @@ pub mod npm;
 pub mod npmrc;
 pub mod nub;
 pub mod pnpm;
+pub mod vlt;
 pub mod yarn;
 pub mod yarnrc;
 
@@ -23,7 +24,9 @@ use npm::NpmDetector;
 use regex::Regex;
 use serde::Deserialize;
 use thiserror::Error;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, RelativeUnixPath};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_METADATA_FILE_BYTES, RelativeUnixPath,
+};
 use turborepo_errors::Spanned;
 use turborepo_lockfiles::Lockfile;
 use turborepo_package_manager::{EntryError, Family, Spec, parse_entry, parse_spec};
@@ -31,7 +34,7 @@ use turborepo_package_manager::{EntryError, Family, Spec, parse_entry, parse_spe
 use crate::{
     discovery,
     package_json::{self, PackageJson},
-    package_manager::{pnpm::PnpmDetector, yarn::YarnDetector},
+    package_manager::{pnpm::PnpmDetector, vlt::VltDetector, yarn::YarnDetector},
     workspaces::WorkspaceGlobs,
 };
 
@@ -74,6 +77,8 @@ pub enum PackageManager {
     Pnpm6,
     Yarn,
     Bun,
+    /// vlt (<https://vlt.sh>)
+    Vlt,
     /// nub (<https://nub.dev>). nub has no lockfile format of its own; it is
     /// lockfile-compatible with whatever the project already uses. `lockfile`
     /// holds the concrete package manager whose lockfile is present in the
@@ -128,6 +133,11 @@ impl Display for MissingWorkspaceError {
             PackageManager::Bun => {
                 "package.json: no workspaces found. Turborepo requires bun workspaces to be \
                  defined in the root package.json"
+            }
+            PackageManager::Vlt => {
+                "vlt.json, package.json or pnpm-workspace.yaml: no workspaces found. Turborepo \
+                 requires vlt workspaces to be defined in the root vlt.json, package.json or \
+                 pnpm-workspace.yaml"
             }
             PackageManager::Nub { .. } => {
                 "package.json: no workspaces found. Turborepo requires workspaces to be defined in \
@@ -250,6 +260,26 @@ impl From<std::convert::Infallible> for Error {
     }
 }
 
+/// Resolved manager plus the declaration that passed validation.
+///
+/// `declared_version` borrows from the `PackageJson` it was resolved from.
+/// It is absent for a URL declaration or a lockfile fallback, so display
+/// cannot show a version the resolver rejected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageManagerInfo<'a> {
+    manager: PackageManager,
+    declared_version: Option<&'a str>,
+}
+
+impl Display for PackageManagerInfo<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.declared_version {
+            Some(version) => write!(f, "{}@{version}", self.manager.command()),
+            None => f.write_str(self.manager.command()),
+        }
+    }
+}
+
 impl PackageManager {
     /// Returns the package manager responsible for lockfile operations.
     pub fn lockfile_manager(&self) -> &PackageManager {
@@ -292,6 +322,7 @@ impl PackageManager {
             Self::Yarn,
             Self::Berry,
             Self::Bun,
+            Self::Vlt,
         ]
         .as_slice()
     }
@@ -305,6 +336,7 @@ impl PackageManager {
             PackageManager::Pnpm9 => "pnpm9",
             PackageManager::Yarn => "yarn",
             PackageManager::Bun => "bun",
+            PackageManager::Vlt => "vlt",
             PackageManager::Nub { .. } => "nub",
             PackageManager::Aube { .. } => "aube",
         }
@@ -316,6 +348,7 @@ impl PackageManager {
             PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => "pnpm",
             PackageManager::Yarn | PackageManager::Berry => "yarn",
             PackageManager::Bun => "bun",
+            PackageManager::Vlt => "vlt",
             PackageManager::Nub { .. } => "nub",
             PackageManager::Aube { .. } => "aube",
         }
@@ -345,9 +378,10 @@ impl PackageManager {
             PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => {
                 pnpm::get_default_exclusions()
             }
-            PackageManager::Npm | PackageManager::Nub { .. } | PackageManager::Aube { .. } => {
-                ["**/node_modules/**"].as_slice()
-            }
+            PackageManager::Npm
+            | PackageManager::Vlt
+            | PackageManager::Nub { .. }
+            | PackageManager::Aube { .. } => ["**/node_modules/**"].as_slice(),
             PackageManager::Bun => ["**/node_modules", "**/.git"].as_slice(),
             PackageManager::Berry => ["**/node_modules", "**/.git", "**/.yarn"].as_slice(),
             PackageManager::Yarn => [].as_slice(), // yarn does its own handling above
@@ -380,6 +414,10 @@ impl PackageManager {
                     package_json.workspaces.into()
                 }
             }
+            PackageManager::Vlt => vlt::get_configured_workspaces(root_path)?
+                .map(|workspaces| workspaces.globs)
+                .filter(|globs| !globs.is_empty())
+                .ok_or_else(|| Error::Workspace(MissingWorkspaceError::from(self.clone())))?,
             PackageManager::Nub { lockfile } => {
                 if lockfile.is_pnpm_family()
                     && root_path
@@ -456,9 +494,58 @@ impl PackageManager {
     }
 
     pub fn workspace_glob_source(&self, root_path: &AbsoluteSystemPath) -> AbsoluteSystemPathBuf {
+        let source = match self {
+            // vlt takes its workspaces from the first of three files that
+            // declares them
+            PackageManager::Vlt => vlt::get_configured_workspaces(root_path)
+                .ok()
+                .flatten()
+                .map(|workspaces| workspaces.source),
+            _ => None,
+        };
         root_path.join_component(
-            self.workspace_configuration_path()
+            source
+                .or(self.workspace_configuration_path())
                 .unwrap_or("package.json"),
+        )
+    }
+
+    /// The files of `workspace_membership_paths` that this repository's
+    /// install reads, for a copy of the repository to carry along.
+    pub fn workspace_configuration_paths(
+        &self,
+        root_path: &AbsoluteSystemPath,
+    ) -> Result<Vec<&'static str>, Error> {
+        let mut paths: Vec<_> = self.workspace_configuration_path().into_iter().collect();
+        if matches!(self, PackageManager::Vlt)
+            && let Some(workspaces) = vlt::get_configured_workspaces(root_path)?
+            && workspaces.source == pnpm::WORKSPACE_CONFIGURATION_PATH
+        {
+            paths.push(workspaces.source);
+        }
+        Ok(paths)
+    }
+
+    /// Every file besides the package manifests that can change which
+    /// packages the repository has.
+    pub fn workspace_membership_paths(&self) -> Vec<&'static str> {
+        let mut paths: Vec<_> = self.workspace_configuration_path().into_iter().collect();
+        if matches!(self, PackageManager::Vlt) {
+            // read when neither vlt.json nor package.json declares workspaces
+            paths.push(pnpm::WORKSPACE_CONFIGURATION_PATH);
+        }
+        paths
+    }
+
+    /// Whether an install needs every workspace a `devDependencies` entry
+    /// names to be part of the project. A frozen install with bun or vlt
+    /// fails on a manifest that names a workspace that is not there, and vlt
+    /// has no install mode that skips `devDependencies` at all, so a copy of
+    /// the repository without those workspaces must not name them.
+    pub fn requires_dev_workspaces_on_install(&self) -> bool {
+        matches!(
+            self.lockfile_manager(),
+            PackageManager::Bun | PackageManager::Vlt
         )
     }
 
@@ -470,14 +557,13 @@ impl PackageManager {
         repo_root: &AbsoluteSystemPath,
         package_json: &PackageJson,
     ) -> Result<Self, Error> {
-        Self::read_package_manager(repo_root, package_json)
+        Self::read_package_manager(repo_root, package_json).map(|info| info.manager)
     }
 
-    // Attempts to read the package manager from the package.json
-    fn read_package_manager(
+    fn read_package_manager<'a>(
         repo_root: &AbsoluteSystemPath,
-        pkg: &PackageJson,
-    ) -> Result<Self, Error> {
+        pkg: &'a PackageJson,
+    ) -> Result<PackageManagerInfo<'a>, Error> {
         let Some(package_manager) = &pkg.package_manager else {
             return Self::read_dev_engines_package_manager(repo_root, pkg);
         };
@@ -485,22 +571,27 @@ impl PackageManager {
         let spec = Self::parse_package_manager_spec(package_manager)?;
         // if version is a https attempt to check that instead
         if spec.version.starts_with("http") {
-            match spec.family {
-                Family::Aube => Ok(PackageManager::Aube {
+            let manager = match spec.family {
+                Family::Aube => PackageManager::Aube {
                     lockfile: Box::new(aube::underlying_lockfile_manager(repo_root)),
-                }),
-                Family::Npm => Ok(PackageManager::Npm),
-                Family::Bun => Ok(PackageManager::Bun),
-                Family::Nub => Ok(PackageManager::Nub {
+                },
+                Family::Npm => PackageManager::Npm,
+                Family::Bun => PackageManager::Bun,
+                Family::Vlt => PackageManager::Vlt,
+                Family::Nub => PackageManager::Nub {
                     lockfile: Box::new(nub::underlying_lockfile_manager(repo_root)),
-                }),
-                Family::Yarn => Ok(YarnDetector::new(repo_root)
+                },
+                Family::Yarn => YarnDetector::new(repo_root)
                     .next()
-                    .ok_or_else(|| Error::MissingPackageManager)??),
-                Family::Pnpm => Ok(PnpmDetector::new(repo_root)
+                    .ok_or_else(|| Error::MissingPackageManager)??,
+                Family::Pnpm => PnpmDetector::new(repo_root)
                     .next()
-                    .ok_or_else(|| Error::MissingPackageManager)??),
-            }
+                    .ok_or_else(|| Error::MissingPackageManager)??,
+            };
+            Ok(PackageManagerInfo {
+                manager,
+                declared_version: None,
+            })
         } else {
             let version = spec.version.parse().map_err(|err: SemverError| {
                 let (span, text) = package_manager.span_and_text("package.json");
@@ -510,14 +601,19 @@ impl PackageManager {
                     text,
                 }
             })?;
-            Self::package_manager_from_family_and_version(repo_root, spec.family, &version)
+            let manager =
+                Self::package_manager_from_family_and_version(repo_root, spec.family, &version)?;
+            Ok(PackageManagerInfo {
+                manager,
+                declared_version: Some(spec.version),
+            })
         }
     }
 
-    fn read_dev_engines_package_manager(
+    fn read_dev_engines_package_manager<'a>(
         repo_root: &AbsoluteSystemPath,
-        pkg: &PackageJson,
-    ) -> Result<Self, Error> {
+        pkg: &'a PackageJson,
+    ) -> Result<PackageManagerInfo<'a>, Error> {
         let Some(dev_engines) = &pkg.dev_engines else {
             return Err(Error::MissingPackageManager);
         };
@@ -562,7 +658,7 @@ impl PackageManager {
                     }
                     EntryError::UnknownName => {
                         "`devEngines.packageManager.name` must be one of `npm`, `pnpm`, `yarn`, \
-                         `bun`, `nub`, or `aube`"
+                         `bun`, `vlt`, `nub`, or `aube`"
                     }
                     EntryError::VersionNotString => {
                         "`devEngines.packageManager.version` must be a string"
@@ -619,11 +715,19 @@ impl PackageManager {
                 ),
             )
         })?;
-        let version = Self::package_manager_range_min_version(version, &range, dev_engines)?;
-        let declared = Self::package_manager_from_family_and_version(repo_root, family, &version)?;
-        Self::validate_package_manager_lockfile_match(repo_root, &declared, dev_engines)?;
+        let compatibility_version =
+            Self::package_manager_range_min_version(version, &range, dev_engines)?;
+        let manager = Self::package_manager_from_family_and_version(
+            repo_root,
+            family,
+            &compatibility_version,
+        )?;
+        Self::validate_package_manager_lockfile_match(repo_root, &manager, dev_engines)?;
 
-        Ok(declared)
+        Ok(PackageManagerInfo {
+            manager,
+            declared_version: Some(version),
+        })
     }
 
     fn package_manager_range_min_version(
@@ -718,6 +822,7 @@ impl PackageManager {
             }),
             Family::Npm => Ok(PackageManager::Npm),
             Family::Bun => Ok(PackageManager::Bun),
+            Family::Vlt => Ok(PackageManager::Vlt),
             Family::Nub => Ok(PackageManager::Nub {
                 lockfile: Box::new(nub::underlying_lockfile_manager(repo_root)),
             }),
@@ -763,6 +868,7 @@ impl PackageManager {
                 PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9
             ) | (PackageManager::Npm, PackageManager::Npm)
                 | (PackageManager::Bun, PackageManager::Bun)
+                | (PackageManager::Vlt, PackageManager::Vlt)
                 | (PackageManager::Yarn, PackageManager::Yarn)
                 | (PackageManager::Berry, PackageManager::Berry)
         )
@@ -977,6 +1083,7 @@ impl PackageManager {
             .chain(NpmDetector::new(repo_root))
             .chain(YarnDetector::new(repo_root))
             .chain(BunDetector::new(repo_root))
+            .chain(VltDetector::new(repo_root))
             .collect::<Result<Vec<_>, Error>>()?;
 
         match detected_package_managers.as_slice() {
@@ -992,18 +1099,32 @@ impl PackageManager {
         }
     }
 
+    /// Same resolution as [`Self::read_or_detect_package_manager`], including
+    /// the raw declaration retained at validation success.
+    pub fn read_or_detect_package_manager_info<'a>(
+        package_json: &'a PackageJson,
+        repo_root: &AbsoluteSystemPath,
+    ) -> Result<PackageManagerInfo<'a>, Error> {
+        Self::read_package_manager(repo_root, package_json).or_else(|err| match err {
+            Error::NoPackageManager(_)
+            | Error::InvalidPackageManager { .. }
+            | Error::InvalidVersion { .. } => {
+                Self::detect_package_manager(repo_root).map(|manager| PackageManagerInfo {
+                    manager,
+                    declared_version: None,
+                })
+            }
+            err => Err(err),
+        })
+    }
+
     /// Try to extract package manager from package.json, otherwise detect based
     /// on configuration files and binaries installed on the system
     pub fn read_or_detect_package_manager(
         package_json: &PackageJson,
         repo_root: &AbsoluteSystemPath,
     ) -> Result<Self, Error> {
-        Self::get_package_manager(repo_root, package_json).or_else(|err| match err {
-            Error::NoPackageManager(_)
-            | Error::InvalidPackageManager { .. }
-            | Error::InvalidVersion { .. } => Self::detect_package_manager(repo_root),
-            err => Err(err),
-        })
+        Self::read_or_detect_package_manager_info(package_json, repo_root).map(|info| info.manager)
     }
 
     pub fn parse_package_manager_string(manager: &Spanned<String>) -> Result<(&str, &str), Error> {
@@ -1069,6 +1190,7 @@ impl PackageManager {
         match self {
             PackageManager::Npm => npm::LOCKFILE,
             PackageManager::Bun => bun::LOCKFILE,
+            PackageManager::Vlt => vlt::LOCKFILE,
             PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9 => pnpm::LOCKFILE,
             PackageManager::Yarn | PackageManager::Berry => yarn::LOCKFILE,
             PackageManager::Aube { lockfile } => lockfile.lockfile_name(),
@@ -1087,6 +1209,7 @@ impl PackageManager {
                 Some(pnpm::WORKSPACE_CONFIGURATION_PATH)
             }
             PackageManager::Aube { .. } => Some(aube::WORKSPACE_CONFIGURATION_PATH),
+            PackageManager::Vlt => Some(vlt::WORKSPACE_CONFIGURATION_PATH),
             PackageManager::Npm
             | PackageManager::Berry
             | PackageManager::Yarn
@@ -1106,7 +1229,7 @@ impl PackageManager {
             if lockfile.is_pnpm_family()
                 && let Some(native_lockfile) = nub::native_lockfile_path(root_path)
             {
-                let contents = native_lockfile.read()?;
+                let contents = native_lockfile.read_bounded(MAX_METADATA_FILE_BYTES)?;
                 return lockfile.parse_lockfile(root_package_json, &contents, None);
             }
             return lockfile.read_lockfile(root_path, root_package_json);
@@ -1114,7 +1237,7 @@ impl PackageManager {
         if let PackageManager::Aube { lockfile } = self {
             let native_lockfile = root_path.join_component(aube::LOCKFILE);
             if native_lockfile.exists() {
-                let contents = native_lockfile.read()?;
+                let contents = native_lockfile.read_bounded(MAX_METADATA_FILE_BYTES)?;
                 return lockfile.parse_lockfile(root_package_json, &contents, None);
             }
             return lockfile.read_lockfile(root_path, root_package_json);
@@ -1132,7 +1255,7 @@ impl PackageManager {
 
         let lockfile_path = self.lockfile_path(root_path);
         let contents = lockfile_path
-            .read()
+            .read_bounded(MAX_METADATA_FILE_BYTES)
             .map_err(|_| Error::LockfileMissing(lockfile_path.clone()))?;
 
         // Read .yarnrc.yml for Berry to get catalog information
@@ -1163,6 +1286,7 @@ impl PackageManager {
             PackageManager::Bun => {
                 Box::new(turborepo_lockfiles::BunLockfile::from_bytes(contents)?)
             }
+            PackageManager::Vlt => Box::new(turborepo_lockfiles::VltLockfile::load(contents)?),
             PackageManager::Berry => {
                 // Take ownership of yarnrc fields to avoid cloning
                 let (catalog, catalogs, package_extensions) = yarnrc
@@ -1212,6 +1336,7 @@ impl PackageManager {
             PackageManager::Bun => bun::prune_patches(package_json, patches),
             PackageManager::Npm => npm::prune_patches(package_json, patches),
             PackageManager::Yarn => unreachable!("yarn 1 doesn't have a concept of patches"),
+            PackageManager::Vlt => unreachable!("vlt doesn't have a concept of patches"),
             // nub delegates patch pruning to the underlying package manager.
             PackageManager::Nub { lockfile } | PackageManager::Aube { lockfile } => {
                 lockfile.prune_patched_packages(package_json, patches, repo_root)
@@ -1248,7 +1373,7 @@ impl PackageManager {
         let lockfile_name = self.lockfile_name();
         let root_lockfile_path = root_path.join_component(lockfile_name);
         let root_contents = root_lockfile_path
-            .read()
+            .read_bounded(MAX_METADATA_FILE_BYTES)
             .map_err(|_| Error::LockfileMissing(root_lockfile_path.clone()))?;
 
         let mut lockfile = turborepo_lockfiles::PnpmLockfile::from_bytes(&root_contents)?;
@@ -1266,16 +1391,18 @@ impl PackageManager {
                     .anchor(ws_dir)
                     .expect("workspace is under repo root");
                 let unix_path = relative_path.to_unix();
-                let bytes = ws_lockfile_path.read().map_err(|e| {
-                    tracing::warn!(
-                        "Failed to read per-workspace lockfile at {}: {}",
-                        ws_lockfile_path,
-                        e
-                    );
-                    Error::Io(std::io::Error::other(format!(
-                        "Failed to read {ws_lockfile_path}"
-                    )))
-                })?;
+                let bytes = ws_lockfile_path
+                    .read_bounded(MAX_METADATA_FILE_BYTES)
+                    .map_err(|e| {
+                        tracing::warn!(
+                            "Failed to read per-workspace lockfile at {}: {}",
+                            ws_lockfile_path,
+                            e
+                        );
+                        Error::Io(std::io::Error::other(format!(
+                            "Failed to read {ws_lockfile_path}"
+                        )))
+                    })?;
                 workspace_lockfile_data.push((unix_path.to_string(), bytes));
             }
         }
@@ -1317,7 +1444,9 @@ impl PackageManager {
                     None
                 }
             }
-            PackageManager::Npm | PackageManager::Pnpm6 => Some("--"),
+            // vlt reads unknown flags as its own, so script arguments always
+            // go after a `--`.
+            PackageManager::Npm | PackageManager::Pnpm6 | PackageManager::Vlt => Some("--"),
             // nub has a pnpm-compatible CLI, which forwards script arguments
             // without needing a `--` separator.
             PackageManager::Pnpm
@@ -1346,7 +1475,11 @@ impl PackageManager {
                     .expect("attempted to extract pnpm version from non-pnpm package manager");
                 pnpm::link_workspace_packages(pnpm_version, repo_root)
             }
-            PackageManager::Yarn | PackageManager::Bun | PackageManager::Npm => true,
+            // vlt links a workspace named by a plain range its version satisfies.
+            PackageManager::Yarn
+            | PackageManager::Bun
+            | PackageManager::Npm
+            | PackageManager::Vlt => true,
             // nub links a local workspace package for a bare version specifier
             // (e.g. `"@repo/ui": "*"`), like npm/yarn/bun and unlike pnpm. It
             // does not require the `workspace:` protocol. Delegating to the
@@ -1376,10 +1509,11 @@ impl PackageManager {
         }
     }
 
-    /// Read catalog definitions from the package manager's configuration.
-    /// Currently only pnpm supports catalogs in pnpm-workspace.yaml.
+    /// Read catalog definitions from the package manager's configuration:
+    /// pnpm-workspace.yaml for pnpm, vlt.json for vlt.
     pub fn read_catalogs(&self, repo_root: &AbsoluteSystemPath) -> Option<pnpm::PnpmCatalogs> {
         match self.lockfile_manager() {
+            PackageManager::Vlt => vlt::read_catalogs(repo_root),
             PackageManager::Pnpm9 | PackageManager::Pnpm | PackageManager::Pnpm6 => {
                 if matches!(self, PackageManager::Aube { .. })
                     && repo_root
@@ -1477,6 +1611,7 @@ mod tests {
             PackageManager::Yarn,
             PackageManager::Npm,
             PackageManager::Bun,
+            PackageManager::Vlt,
         ] {
             let found = mgr.get_package_jsons(&with_yarn).unwrap();
             let found: HashSet<AbsoluteSystemPathBuf> = HashSet::from_iter(found);
@@ -1549,6 +1684,7 @@ mod tests {
             PackageManager::Yarn,
             PackageManager::Berry,
             PackageManager::Bun,
+            PackageManager::Vlt,
             PackageManager::Nub {
                 lockfile: Box::new(PackageManager::Npm),
             },
@@ -1593,11 +1729,12 @@ mod tests {
             PackageManager::Berry,
             PackageManager::Pnpm,
             PackageManager::Pnpm6,
+            PackageManager::Vlt,
         ] {
             let globs = mgr.get_workspace_globs(&fixtures).unwrap();
             let ignores: HashSet<String> = HashSet::from_iter(globs.raw_exclusions);
             let expected: &[&str] = match mgr {
-                PackageManager::Npm => &["**/node_modules/**"],
+                PackageManager::Npm | PackageManager::Vlt => &["**/node_modules/**"],
                 PackageManager::Berry => &["**/node_modules", "**/.git", "**/.yarn"],
                 PackageManager::Bun => &["**/node_modules", "**/.git"],
                 PackageManager::Yarn => &["apps/*/node_modules/**", "packages/*/node_modules/**"],
@@ -1709,6 +1846,13 @@ mod tests {
                 expected_error: false,
             },
             TestCase {
+                name: "supports vlt".to_owned(),
+                package_manager: Spanned::new("vlt@1.8.0".to_owned()),
+                expected_manager: "vlt".to_owned(),
+                expected_version: "1.8.0".to_owned(),
+                expected_error: false,
+            },
+            TestCase {
                 name: "supports nub".to_owned(),
                 package_manager: Spanned::new("nub@0.1.0".to_owned()),
                 expected_manager: "nub".to_owned(),
@@ -1760,11 +1904,12 @@ mod tests {
     #[test]
     fn package_manager_fast_path_preserves_legacy_parser() {
         let legacy = regex::Regex::new(
-            r"\A(?P<manager>aube|bun|npm|nub|pnpm|yarn)@(?P<version>\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?|https?://\S+)\z",
+            r"\A(?P<manager>aube|bun|npm|nub|pnpm|vlt|yarn)@(?P<version>\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?|https?://\S+)\z",
         )
         .unwrap();
         for name in [
-            "npm", "pnpm", "yarn", "bun", "nub", "aube", "pip", " npm", "npm ", "Npm", "", "npm@",
+            "npm", "pnpm", "yarn", "bun", "vlt", "nub", "aube", "pip", " npm", "npm ", "Npm", "",
+            "npm@",
         ] {
             for version in [
                 "",
@@ -1830,41 +1975,57 @@ mod tests {
             package_manager: Some(Spanned::new("npm@8.19.4".to_string())),
             ..Default::default()
         };
-        let package_manager = PackageManager::read_package_manager(repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(package_manager, PackageManager::Npm);
 
         package_json.package_manager = Some(Spanned::new("yarn@2.0.0".to_string()));
-        let package_manager = PackageManager::read_package_manager(repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(package_manager, PackageManager::Berry);
 
         package_json.package_manager = Some(Spanned::new(COREPACK_HASHED_YARN.to_string()));
-        let package_manager = PackageManager::read_package_manager(repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(package_manager, PackageManager::Berry);
 
         package_json.package_manager = Some(Spanned::new("yarn@1.9.0".to_string()));
-        let package_manager = PackageManager::read_package_manager(repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(package_manager, PackageManager::Yarn);
 
         package_json.package_manager = Some(Spanned::new("pnpm@6.0.0".to_string()));
-        let package_manager = PackageManager::read_package_manager(repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(package_manager, PackageManager::Pnpm6);
 
         package_json.package_manager = Some(Spanned::new("pnpm@7.2.0".to_string()));
-        let package_manager = PackageManager::read_package_manager(repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(package_manager, PackageManager::Pnpm);
 
         package_json.package_manager = Some(Spanned::new("pnpm@9.12.3".to_string()));
-        let package_manager = PackageManager::read_package_manager(repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, PackageManager::Pnpm9);
+
+        package_json.package_manager = Some(Spanned::new("pnpm@10.0.0".to_string()));
+        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, PackageManager::Pnpm9);
+
+        package_json.package_manager = Some(Spanned::new("pnpm@11.0.0".to_string()));
+        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, PackageManager::Pnpm9);
+
+        package_json.package_manager = Some(Spanned::new("pnpm@12.0.0".to_string()));
+        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(package_manager, PackageManager::Pnpm9);
 
         package_json.package_manager = Some(Spanned::new("bun@1.0.1".to_string()));
-        let package_manager = PackageManager::read_package_manager(repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(package_manager, PackageManager::Bun);
+
+        package_json.package_manager = Some(Spanned::new("vlt@1.8.0".to_string()));
+        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
+        assert_eq!(package_manager, PackageManager::Vlt);
 
         // nub has no lockfile of its own, so with none present it resolves to the
         // npm-compatible default lockfile.
         package_json.package_manager = Some(Spanned::new("nub@0.1.0".to_string()));
-        let package_manager = PackageManager::read_package_manager(repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(
             package_manager,
             PackageManager::Nub {
@@ -1873,7 +2034,7 @@ mod tests {
         );
 
         package_json.package_manager = Some(Spanned::new("aube@0.1.0".to_string()));
-        let package_manager = PackageManager::read_package_manager(repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(
             package_manager,
             PackageManager::Aube {
@@ -1886,11 +2047,15 @@ mod tests {
 
     #[test_case("npm", "10.5.0", PackageManager::Npm ; "npm")]
     #[test_case("bun", "1.1.0", PackageManager::Bun ; "bun")]
+    #[test_case("vlt", "1.8.0", PackageManager::Vlt ; "vlt")]
     #[test_case("yarn", "1.22.22", PackageManager::Yarn ; "yarn classic")]
     #[test_case("yarn", "4.5.0", PackageManager::Berry ; "yarn berry")]
     #[test_case("pnpm", "6.35.1", PackageManager::Pnpm6 ; "pnpm6")]
     #[test_case("pnpm", "8.15.9", PackageManager::Pnpm ; "pnpm")]
     #[test_case("pnpm", "9.12.3", PackageManager::Pnpm9 ; "pnpm9")]
+    #[test_case("pnpm", "10.0.0", PackageManager::Pnpm9 ; "pnpm10")]
+    #[test_case("pnpm", "11.0.0", PackageManager::Pnpm9 ; "pnpm11")]
+    #[test_case("pnpm", "12.0.0", PackageManager::Pnpm9 ; "pnpm12")]
     #[test_case("pnpm", "9.12.3-alpha.0", PackageManager::Pnpm ; "pnpm prerelease")]
     #[test_case("nub", "0.1.0", PackageManager::Nub { lockfile: Box::new(PackageManager::Npm) } ; "nub")]
     #[test_case("aube", "0.1.0", PackageManager::Aube { lockfile: Box::new(PackageManager::Npm) } ; "aube")]
@@ -1911,7 +2076,7 @@ mod tests {
         let (_dir, repo_root) = temp_repo_root()?;
         let package_json = dev_engines_package_manager(json!(name), json!(version));
 
-        let package_manager = PackageManager::read_package_manager(&repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(&repo_root, &package_json)?;
 
         assert_eq!(package_manager, expected);
         for on_fail in [
@@ -1926,7 +2091,7 @@ mod tests {
                 }
             }));
             assert_eq!(
-                PackageManager::read_package_manager(&repo_root, &package_json)?,
+                PackageManager::get_package_manager(&repo_root, &package_json)?,
                 expected
             );
         }
@@ -1935,6 +2100,7 @@ mod tests {
 
     #[test_case("npm", PackageManager::Npm ; "npm")]
     #[test_case("bun", PackageManager::Bun ; "bun")]
+    #[test_case("vlt", PackageManager::Vlt ; "vlt")]
     #[test_case("pnpm", PackageManager::Pnpm ; "pnpm URL retains lockfile detection")]
     #[test_case("yarn", PackageManager::Yarn ; "yarn URL retains lockfile detection")]
     #[test_case("nub", PackageManager::Nub { lockfile: Box::new(PackageManager::Pnpm9) } ; "nub underlying pnpm9")]
@@ -1953,7 +2119,7 @@ mod tests {
             "packageManager": format!("{name}@https://example.com/a@b")
         }));
         assert_eq!(
-            PackageManager::read_package_manager(&repo_root, &package_json)?,
+            PackageManager::get_package_manager(&repo_root, &package_json)?,
             expected
         );
         Ok(())
@@ -1972,7 +2138,7 @@ mod tests {
             }
         }));
 
-        let package_manager = PackageManager::read_package_manager(&repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(&repo_root, &package_json)?;
 
         assert_eq!(package_manager, PackageManager::Npm);
         Ok(())
@@ -2005,7 +2171,7 @@ mod tests {
         let (_dir, repo_root) = temp_repo_root()?;
         let package_json = package_json(value);
 
-        let err = PackageManager::read_package_manager(&repo_root, &package_json).unwrap_err();
+        let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
 
         let Error::InvalidDevEnginesPackageManager { message, .. } = err else {
             panic!("expected InvalidDevEnginesPackageManager, got {err:?}");
@@ -2023,7 +2189,7 @@ mod tests {
     #[test_case(json!({"name": 1, "version": 2}), "`devEngines.packageManager.name` must be a string", "1" ; "name type before version")]
     #[test_case(json!({"name": "", "version": 1}), "`devEngines.packageManager.name` must not be empty", "\"\"" ; "empty name before version")]
     #[test_case(json!({"name": " pnpm", "version": 1}), "`devEngines.packageManager.name` must not contain leading or trailing whitespace", "\" pnpm\"" ; "name whitespace before version")]
-    #[test_case(json!({"name": "pip", "version": 1}), "`devEngines.packageManager.name` must be one of `npm`, `pnpm`, `yarn`, `bun`, `nub`, or `aube`", "\"pip\"" ; "unknown name before version")]
+    #[test_case(json!({"name": "pip", "version": 1}), "`devEngines.packageManager.name` must be one of `npm`, `pnpm`, `yarn`, `bun`, `vlt`, `nub`, or `aube`", "\"pip\"" ; "unknown name before version")]
     #[test_case(json!({"name": "pnpm", "onFail": "ignore"}), "`devEngines.packageManager.version` is required", "\"packageManager\"" ; "name-only ignores onFail")]
     #[test_case(json!({"name": "pnpm", "version": 1}), "`devEngines.packageManager.version` must be a string", "1" ; "version type")]
     #[test_case(json!({"name": "pnpm", "version": ""}), "`devEngines.packageManager.version` must not be empty", "\"\"" ; "empty version")]
@@ -2036,7 +2202,7 @@ mod tests {
         let (_dir, repo_root) = temp_repo_root()?;
         let contents = json!({"devEngines": {"packageManager": entry}}).to_string();
         let package_json = PackageJson::load_from_str(&contents, "package.json").unwrap();
-        let err = PackageManager::read_package_manager(&repo_root, &package_json).unwrap_err();
+        let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
         let Error::InvalidDevEnginesPackageManager {
             message,
             span: Some(span),
@@ -2086,7 +2252,7 @@ mod tests {
 }"#;
         let package_json = PackageJson::load_from_str(contents, "package.json").unwrap();
 
-        let err = PackageManager::read_package_manager(&repo_root, &package_json).unwrap_err();
+        let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
 
         let Error::InvalidDevEnginesPackageManager {
             span: Some(span), ..
@@ -2105,7 +2271,7 @@ mod tests {
         let (_dir, repo_root) = temp_repo_root()?;
         let package_json = package_json(json!({}));
 
-        let err = PackageManager::read_package_manager(&repo_root, &package_json).unwrap_err();
+        let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
 
         assert!(matches!(err, Error::MissingPackageManager));
         assert!(err.to_string().contains("devEngines.packageManager"));
@@ -2120,8 +2286,139 @@ mod tests {
 
         let err =
             PackageManager::read_or_detect_package_manager(&package_json, &repo_root).unwrap_err();
-
         assert!(matches!(err, Error::MissingPackageManager));
+
+        let err = PackageManager::read_or_detect_package_manager_info(&package_json, &repo_root)
+            .unwrap_err();
+        assert!(matches!(err, Error::MissingPackageManager));
+        Ok(())
+    }
+
+    #[test]
+    fn package_manager_info_displays_raw_declaration_not_compatibility_name() -> Result<(), Error> {
+        let (_dir, repo_root) = temp_repo_root()?;
+        let cases = [
+            ("pnpm@10.0.0", PackageManager::Pnpm9, "pnpm@10.0.0"),
+            ("pnpm@11.0.0", PackageManager::Pnpm9, "pnpm@11.0.0"),
+            ("pnpm@12.0.0", PackageManager::Pnpm9, "pnpm@12.0.0"),
+            (
+                "pnpm@12.0.0+sha512.abc",
+                PackageManager::Pnpm9,
+                "pnpm@12.0.0+sha512.abc",
+            ),
+            ("yarn@4.5.0", PackageManager::Berry, "yarn@4.5.0"),
+        ];
+        for (declaration, expected_manager, expected_display) in cases {
+            let package_json = package_json(json!({"packageManager": declaration}));
+            assert_eq!(
+                PackageManager::get_package_manager(&repo_root, &package_json)?,
+                expected_manager,
+                "{declaration}"
+            );
+            let info =
+                PackageManager::read_or_detect_package_manager_info(&package_json, &repo_root)?;
+            assert_eq!(info.to_string(), expected_display, "{declaration}");
+            assert_eq!(
+                PackageManager::read_or_detect_package_manager(&package_json, &repo_root)?,
+                expected_manager,
+                "{declaration}"
+            );
+        }
+
+        let prerelease = package_json(json!({"packageManager": "pnpm@12.0.0-alpha.1"}));
+        let prerelease_manager = PackageManager::get_package_manager(&repo_root, &prerelease)?;
+        assert_eq!(
+            PackageManager::read_or_detect_package_manager_info(&prerelease, &repo_root)?
+                .to_string(),
+            "pnpm@12.0.0-alpha.1"
+        );
+        assert_eq!(
+            PackageManager::read_or_detect_package_manager(&prerelease, &repo_root)?,
+            prerelease_manager
+        );
+
+        let range = dev_engines_package_manager(json!("pnpm"), json!("^12.0.0"));
+        assert_eq!(
+            PackageManager::get_package_manager(&repo_root, &range)?,
+            PackageManager::Pnpm9
+        );
+        assert_eq!(
+            PackageManager::read_or_detect_package_manager_info(&range, &repo_root)?.to_string(),
+            "pnpm@^12.0.0"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn package_manager_field_display_precedes_dev_engines() -> Result<(), Error> {
+        let (_dir, repo_root) = temp_repo_root()?;
+        let package_json = package_json(json!({
+            "packageManager": "pnpm@8.15.9",
+            "devEngines": {
+                "packageManager": {"name": "pnpm", "version": "^12.0.0"}
+            }
+        }));
+
+        assert_eq!(
+            PackageManager::get_package_manager(&repo_root, &package_json)?,
+            PackageManager::Pnpm
+        );
+        assert_eq!(
+            PackageManager::read_or_detect_package_manager_info(&package_json, &repo_root)?
+                .to_string(),
+            "pnpm@8.15.9"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn url_and_rejected_declaration_display_omit_version() -> Result<(), Error> {
+        let (_dir, repo_root) = temp_repo_root()?;
+        repo_root
+            .join_component(pnpm::LOCKFILE)
+            .create_with_contents("lockfileVersion: '9.0'\n")?;
+
+        let url = package_json(json!({
+            "packageManager": "pnpm@https://registry.npmjs.org/pnpm/-/pnpm-12.0.0.tgz"
+        }));
+        assert_eq!(
+            PackageManager::read_or_detect_package_manager_info(&url, &repo_root)?.to_string(),
+            "pnpm"
+        );
+        assert_eq!(
+            PackageManager::read_or_detect_package_manager(&url, &repo_root)?,
+            PackageManager::Pnpm
+        );
+
+        let rejected = package_json(json!({"packageManager": "pnpm@latest"}));
+        assert!(PackageManager::get_package_manager(&repo_root, &rejected).is_err());
+        let rejected_info =
+            PackageManager::read_or_detect_package_manager_info(&rejected, &repo_root)?;
+        assert_eq!(rejected_info.to_string(), "pnpm");
+        assert_eq!(
+            PackageManager::read_or_detect_package_manager(&rejected, &repo_root)?,
+            PackageManager::Pnpm
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dev_engines_invalid_range_does_not_fall_back_to_lockfile() -> Result<(), Error> {
+        let (_dir, repo_root) = temp_repo_root()?;
+        repo_root
+            .join_component(pnpm::LOCKFILE)
+            .create_with_contents("lockfileVersion: '9.0'\n")?;
+        let package_json = dev_engines_package_manager(json!("pnpm"), json!(">=9.0.0"));
+
+        let err = PackageManager::read_or_detect_package_manager_info(&package_json, &repo_root)
+            .unwrap_err();
+        let Error::InvalidDevEnginesPackageManager { message, .. } = err else {
+            panic!("expected InvalidDevEnginesPackageManager, got {err:?}");
+        };
+        assert!(
+            message.contains("one major version"),
+            "expected {message:?} to contain one major version"
+        );
         Ok(())
     }
 
@@ -2238,7 +2535,7 @@ mod tests {
         )?;
         let package_json = PackageJson::load(&repo_root.join_component("package.json"))?;
 
-        let package_manager = PackageManager::read_package_manager(&repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(&repo_root, &package_json)?;
         let found: HashSet<AbsoluteSystemPathBuf> =
             HashSet::from_iter(package_manager.get_package_jsons(&repo_root)?);
 
@@ -2266,7 +2563,7 @@ mod tests {
         repo_root.join_component(pnpm::LOCKFILE).create()?;
         let package_json = dev_engines_package_manager(json!("nub"), json!("0.1.0"));
 
-        let package_manager = PackageManager::read_package_manager(&repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(&repo_root, &package_json)?;
 
         assert_eq!(
             package_manager,
@@ -2305,7 +2602,7 @@ mod tests {
         )?;
         let package_json = PackageJson::load(&repo_root.join_component("package.json"))?;
 
-        let package_manager = PackageManager::read_package_manager(&repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(&repo_root, &package_json)?;
         let found: HashSet<AbsoluteSystemPathBuf> =
             HashSet::from_iter(package_manager.get_package_jsons(&repo_root)?);
 
@@ -2337,7 +2634,7 @@ mod tests {
             .create_with_contents("lockfileVersion: '9.0'\n")?;
         let package_json = dev_engines_package_manager(json!("nub"), json!("0.6.0"));
 
-        let package_manager = PackageManager::read_package_manager(&repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(&repo_root, &package_json)?;
 
         assert_eq!(
             package_manager,
@@ -2358,7 +2655,7 @@ mod tests {
         std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}")?;
         let package_json = dev_engines_package_manager(json!("pnpm"), json!("9.12.3"));
 
-        let err = PackageManager::read_package_manager(&repo_root, &package_json).unwrap_err();
+        let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
 
         assert!(matches!(
             err,
@@ -2375,10 +2672,138 @@ mod tests {
         std::fs::write(repo_root.join_component(pnpm::LOCKFILE).as_std_path(), "")?;
         let package_json = dev_engines_package_manager(json!("pnpm"), json!("9.12.3"));
 
-        let err = PackageManager::read_package_manager(&repo_root, &package_json).unwrap_err();
+        let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
 
         assert!(matches!(err, Error::MultiplePackageManagers { .. }));
         Ok(())
+    }
+
+    #[test]
+    fn test_vlt_lockfile_is_detected() -> Result<(), Error> {
+        let (_dir, repo_root) = temp_repo_root()?;
+        std::fs::write(repo_root.join_component(vlt::LOCKFILE).as_std_path(), "{}")?;
+
+        assert_eq!(
+            PackageManager::detect_package_manager(&repo_root)?,
+            PackageManager::Vlt
+        );
+
+        // a declaration has to agree with it
+        let package_json = dev_engines_package_manager(json!("npm"), json!("10.5.0"));
+        let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::PackageManagerLockfileMismatch { declared, detected, .. }
+                if declared == "npm" && detected == "vlt"
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_vlt_lockfile_next_to_another_lockfile() -> Result<(), Error> {
+        let (_dir, repo_root) = temp_repo_root()?;
+        std::fs::write(repo_root.join_component(npm::LOCKFILE).as_std_path(), "{}")?;
+        std::fs::write(repo_root.join_component(vlt::LOCKFILE).as_std_path(), "{}")?;
+
+        // Two lockfiles do not say which package manager is in use, whether
+        // the question is asked without a declaration or to check
+        // `devEngines.packageManager`.
+        for declared in ["npm", "vlt"] {
+            let package_json = dev_engines_package_manager(json!(declared), json!("10.5.0"));
+            let err = PackageManager::get_package_manager(&repo_root, &package_json).unwrap_err();
+            assert!(matches!(
+                err,
+                Error::MultiplePackageManagers { managers } if managers == ["npm", "vlt"]
+            ));
+        }
+        let err = PackageManager::detect_package_manager(&repo_root).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::MultiplePackageManagers { managers } if managers == ["npm", "vlt"]
+        ));
+
+        // the `packageManager` field settles it without looking at lockfiles
+        let mut package_json = PackageJson::default();
+        for (declared, expected) in [
+            ("npm@10.5.0", PackageManager::Npm),
+            ("vlt@1.9.0", PackageManager::Vlt),
+        ] {
+            package_json.package_manager = Some(Spanned::new(declared.to_string()));
+            assert_eq!(
+                PackageManager::get_package_manager(&repo_root, &package_json)?,
+                expected
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_vlt_workspace_configuration() -> Result<(), Error> {
+        let (_dir, repo_root) = temp_repo_root()?;
+        let vlt = PackageManager::Vlt;
+        let write = |file: &str, contents: &str| {
+            std::fs::write(repo_root.join_component(file).as_std_path(), contents)
+        };
+        assert_eq!(
+            vlt.workspace_membership_paths(),
+            ["vlt.json", "pnpm-workspace.yaml"]
+        );
+
+        // a single package: nothing declares workspaces
+        write("package.json", "{}")?;
+        assert!(matches!(
+            vlt.get_workspace_globs(&repo_root),
+            Err(Error::Workspace(_))
+        ));
+        assert_eq!(vlt.workspace_configuration_paths(&repo_root)?, ["vlt.json"]);
+
+        // the fallback of the fallback is carried along while it is in use
+        write("pnpm-workspace.yaml", "packages:\n  - \"packages/*\"\n")?;
+        assert_eq!(
+            vlt.workspace_configuration_paths(&repo_root)?,
+            ["vlt.json", "pnpm-workspace.yaml"]
+        );
+        assert_eq!(
+            vlt.workspace_glob_source(&repo_root),
+            repo_root.join_component("pnpm-workspace.yaml")
+        );
+        write("package.json", r#"{"workspaces": ["packages/*"]}"#)?;
+        assert_eq!(vlt.workspace_configuration_paths(&repo_root)?, ["vlt.json"]);
+        assert_eq!(
+            vlt.workspace_glob_source(&repo_root),
+            repo_root.join_component("package.json")
+        );
+
+        // vlt refuses a vlt.json it cannot read, so there are no packages
+        // to fall back to
+        write("vlt.json", r#"{"workspaces": ["packages/*"],}"#)?;
+        let err = vlt.get_workspace_globs(&repo_root).unwrap_err();
+        assert!(!matches!(err, Error::Workspace(_)), "{err}");
+        assert!(err.to_string().starts_with("vlt.json: "), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_requires_dev_workspaces_on_install() {
+        for (manager, expected) in [
+            (PackageManager::Bun, true),
+            (PackageManager::Vlt, true),
+            (
+                PackageManager::Nub {
+                    lockfile: Box::new(PackageManager::Bun),
+                },
+                true,
+            ),
+            (PackageManager::Npm, false),
+            (PackageManager::Pnpm9, false),
+            (PackageManager::Berry, false),
+        ] {
+            assert_eq!(
+                manager.requires_dev_workspaces_on_install(),
+                expected,
+                "{manager:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2459,7 +2884,7 @@ mod tests {
             "# This file is generated by running \"yarn install\" inside your \
              project.\n\n__metadata:\n  version: 6\n  cacheKey: 8\n",
         )?;
-        let package_manager = PackageManager::read_package_manager(repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(package_manager, PackageManager::Berry);
 
         std::fs::write(
@@ -2467,7 +2892,7 @@ mod tests {
             "# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.\n# yarn lockfile \
              v1\n",
         )?;
-        let package_manager = PackageManager::read_package_manager(repo_root, &package_json)?;
+        let package_manager = PackageManager::get_package_manager(repo_root, &package_json)?;
         assert_eq!(package_manager, PackageManager::Yarn);
 
         Ok(())
@@ -2484,7 +2909,7 @@ mod tests {
         let lockfile_path = repo_root.join_component(yarn::LOCKFILE);
         std::fs::write(lockfile_path.as_std_path(), "not a yarn lockfile\n")?;
 
-        let err = PackageManager::read_package_manager(repo_root, &package_json).unwrap_err();
+        let err = PackageManager::get_package_manager(repo_root, &package_json).unwrap_err();
         assert!(matches!(err, Error::UnrecognizedYarnLockfile(_)));
 
         Ok(())
@@ -2574,6 +2999,7 @@ mod tests {
     #[test_case(PackageManager::Npm)]
     #[test_case(PackageManager::Yarn)]
     #[test_case(PackageManager::Bun)]
+    #[test_case(PackageManager::Vlt)]
     fn test_link_workspace_packages_enabled_by_default(pm: PackageManager) {
         let tmpdir = tempfile::tempdir().unwrap();
         let repo_root = AbsoluteSystemPath::from_std_path(tmpdir.path()).unwrap();

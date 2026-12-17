@@ -14,7 +14,7 @@ use tracing::warn;
 use turborepo_api_client::{CacheClient, Client};
 use turborepo_gitignore::ensure_turbo_is_gitignored;
 use turborepo_json_rewrite::{RewriteError, set_path, unset_path};
-use turborepo_types::SecretString;
+use turborepo_types::Credential;
 #[cfg(not(test))]
 use turborepo_ui::CYAN;
 use turborepo_ui::{BOLD, DialoguerTheme, GREY};
@@ -49,6 +49,13 @@ pub enum Error {
     TeamNotFound(String),
     #[error("Could not get teams information.")]
     TeamsRequest(#[source] turborepo_api_client::Error),
+    #[error(
+        "Could not get teams information. `turbo link` connects a repository to the Vercel Remote \
+         Cache through its `/v2/teams` route. To use a self-hosted Remote Cache, set \
+         `remoteCache.teamSlug` or `remoteCache.teamId` in `turbo.json`; a repository that \
+         already does is connected and needs no linking."
+    )]
+    SelfHostedTeamsRequest(#[source] turborepo_api_client::Error),
     #[error("Could not get caching status.")]
     CachingStatusNotFound(#[source] turborepo_api_client::Error),
     #[error("Failed to open browser. Please visit {0} to enable Remote Caching")]
@@ -70,29 +77,17 @@ pub(crate) const REMOTE_CACHING_INFO: &str =
 pub(crate) const REMOTE_CACHING_URL: &str =
     "https://turborepo.dev/docs/core-concepts/remote-caching";
 
-fn is_auth_rejection_error(error: &turborepo_api_client::Error) -> bool {
-    match error {
-        turborepo_api_client::Error::InvalidToken { .. }
-        | turborepo_api_client::Error::ForbiddenToken { .. } => true,
-        turborepo_api_client::Error::UnknownStatus { code, .. } => code == "forbidden",
-        turborepo_api_client::Error::ReqwestError(err) => {
-            err.status() == Some(reqwest::StatusCode::FORBIDDEN)
-        }
-        _ => false,
-    }
-}
-
 async fn retry_with_recovered_token<T, F, Fut>(
-    token: &mut SecretString,
+    token: &mut Credential,
     operation: F,
 ) -> turborepo_api_client::Result<T>
 where
-    F: Fn(SecretString) -> Fut,
+    F: Fn(Credential) -> Fut,
     Fut: std::future::Future<Output = turborepo_api_client::Result<T>>,
 {
     match operation(token.clone()).await {
         Ok(result) => Ok(result),
-        Err(err) if is_auth_rejection_error(&err) => {
+        Err(err) if err.is_auth_rejection() => {
             match turborepo_auth::recover_token_after_forbidden(token).await {
                 Ok(Some(recovered_token)) => {
                     *token = recovered_token;
@@ -122,7 +117,7 @@ where
 pub(crate) async fn verify_caching_enabled<'a>(
     api_client: &(impl Client + CacheClient),
     team_id: &str,
-    token: &SecretString,
+    token: &Credential,
     selected_team: Option<SelectedTeam<'a>>,
 ) -> Result<(), Error> {
     let team_slug = selected_team.as_ref().map(|team| match team {
@@ -177,24 +172,25 @@ pub async fn link(
     let homedir_path = home_dir().ok_or_else(|| Error::HomeDirectoryNotFound)?;
     let homedir = homedir_path.to_string_lossy();
     let repo_root_with_tilde = base.repo_root.to_string().replacen(&*homedir, "~", 1);
+    let api_url = base.opts().api_client_opts.api_url.clone();
     let api_client = base.api_client()?;
 
-    // Always try to get a valid token with automatic refresh if expired
-    let mut token: SecretString = match turborepo_auth::get_token_with_refresh().await {
-        Ok(Some(refreshed_token)) => refreshed_token,
-        Ok(None) | Err(_) => {
-            // Fall back to the token from config/CLI if refresh logic didn't work
-            base.opts()
-                .api_client_opts
-                .token
-                .clone()
-                .ok_or_else(|| Error::TokenNotFound {
-                    command: base.color_config.apply(BOLD.apply_to("`npx turbo login`")),
-                })?
-        }
-    };
+    let mut token =
+        base.opts()
+            .api_client_opts
+            .token
+            .clone()
+            .ok_or_else(|| Error::TokenNotFound {
+                command: base.color_config.apply(BOLD.apply_to("`npx turbo login`")),
+            })?;
+    if token.is_saved_vercel()
+        && let Ok(Some(refreshed)) = turborepo_auth::get_token_with_refresh().await
+        && refreshed.is_saved_vercel()
+    {
+        token = refreshed;
+    }
 
-    println!(
+    turborepo_stdio::stdoutln!(
         "\n{}\n\n{}\n\nFor more information, visit: {}\n",
         base.color_config.rainbow(">>> Remote Caching"),
         REMOTE_CACHING_INFO,
@@ -217,7 +213,7 @@ pub async fn link(
         async move { api_client.get_teams(&token).await }
     })
     .await
-    .map_err(Error::TeamsRequest)?;
+    .map_err(|err| teams_request_error(err, &api_url))?;
 
     let selected_team = if let Some(team_slug) = scope {
         SelectedTeam::Team(
@@ -278,7 +274,7 @@ pub async fn link(
         })?;
     }
 
-    println!(
+    turborepo_stdio::stdoutln!(
         "
     {}  Turborepo CLI authorized for {}
 
@@ -368,10 +364,20 @@ fn should_link_remote_cache(base: &CommandBase, location: &str) -> Result<bool, 
         .map_err(Error::UserCanceled)
 }
 
+/// Explains a failed team lookup when the API isn't Vercel's, since a
+/// self-hosted Remote Cache is connected through `turbo.json` instead.
+fn teams_request_error(error: turborepo_api_client::Error, api_url: &str) -> Error {
+    if turborepo_auth::is_vercel(api_url) {
+        Error::TeamsRequest(error)
+    } else {
+        Error::SelfHostedTeamsRequest(error)
+    }
+}
+
 fn enable_caching(url: &str) -> Result<(), Error> {
     webbrowser::open(url).map_err(|err| Error::OpenBrowser(url.to_string(), err))?;
 
-    println!("Visit {url} in your browser to enable Remote Caching");
+    turborepo_stdio::stdoutln!("Visit {url} in your browser to enable Remote Caching");
 
     // We return an error no matter what
     Err(Error::EnableCaching)
@@ -383,6 +389,7 @@ mod test {
 
     use anyhow::Result;
     use tempfile::{NamedTempFile, TempDir};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use turbopath::AbsoluteSystemPathBuf;
     use turborepo_run_opts::Opts;
     use turborepo_ui::ColorConfig;
@@ -392,6 +399,183 @@ mod test {
         commands::{CommandBase, link},
         config::TurborepoConfigBuilder,
     };
+
+    /// Runs `turbo link` in a repository whose `turbo.json` points at `api_url`
+    /// with the given `remoteCache` fields.
+    async fn link_configured_repo(api_url: &str, remote_cache: &str) -> Result<(), link::Error> {
+        let repo_root_tmp_dir = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(repo_root_tmp_dir.path()).unwrap();
+        repo_root
+            .join_component("turbo.json")
+            .create_with_contents(format!(
+                r#"{{"remoteCache": {{"apiUrl": "{api_url}"{remote_cache}}}}}"#
+            ))
+            .unwrap();
+        repo_root
+            .join_component("package.json")
+            .create_with_contents("{}")
+            .unwrap();
+
+        let user_config_file = NamedTempFile::new().unwrap();
+        fs::write(user_config_file.path(), r#"{ "token": "hello" }"#).unwrap();
+        let override_global_config_path =
+            AbsoluteSystemPathBuf::try_from(user_config_file.path().to_path_buf()).unwrap();
+
+        let config = TurborepoConfigBuilder::new(&repo_root)
+            .with_global_config_path(override_global_config_path)
+            .with_token(Some("hello".to_string()))
+            .build()
+            .unwrap();
+
+        let mut base = CommandBase::from_opts(
+            Opts::new(&repo_root, &Default::default(), &Default::default(), config).unwrap(),
+            repo_root.clone(),
+            "1.0.0",
+            ColorConfig::new(false),
+        );
+
+        let result = link::link(&mut base, None, false, false).await;
+
+        // Linking is the only thing that writes the local team, so a cache that
+        // can't be linked must never leave one behind.
+        assert!(
+            !repo_root
+                .join_components(&[".turbo", "config.json"])
+                .exists()
+        );
+
+        result
+    }
+
+    /// A self-hosted Remote Cache: it serves `/v2/user`, and like most of them
+    /// it has no `/v2/teams` route.
+    async fn spawn_self_hosted_cache() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..read]);
+                let (status, body) = if request.starts_with("GET /v2/user") {
+                    (
+                        "200 OK",
+                        r#"{"user":{"id":"usr_1","username":"user","email":"user@example.com","name":"User"}}"#,
+                    )
+                } else {
+                    ("401 Unauthorized", r#"{"message":"unknown route"}"#)
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: \
+                     {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+
+        url
+    }
+
+    #[tokio::test]
+    async fn test_link_points_self_hosted_cache_at_turbo_json() -> Result<()> {
+        let api_url = spawn_self_hosted_cache().await;
+
+        let err = link_configured_repo(&api_url, r#", "teamSlug": "my-team""#)
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, link::Error::SelfHostedTeamsRequest(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("`remoteCache.teamSlug`"), "{err}");
+
+        Ok(())
+    }
+
+    /// A 403 the API answered without a body, which arrives as a transport
+    /// error rather than an error code.
+    fn rejected_response() -> turborepo_api_client::Error {
+        let response = reqwest::Response::from(
+            http::Response::builder()
+                .status(reqwest::StatusCode::FORBIDDEN)
+                .body("")
+                .unwrap(),
+        );
+        turborepo_api_client::Error::ReqwestError(response.error_for_status().unwrap_err())
+    }
+
+    fn unavailable_response() -> turborepo_api_client::Error {
+        let response = reqwest::Response::from(
+            http::Response::builder()
+                .status(reqwest::StatusCode::SERVICE_UNAVAILABLE)
+                .body("")
+                .unwrap(),
+        );
+        turborepo_api_client::Error::ReqwestError(response.error_for_status().unwrap_err())
+    }
+
+    /// A token `--token` or `TURBO_TOKEN` supplied is never the stored Vercel
+    /// credential, so there is nothing to recover and the failure comes back
+    /// unchanged after a single attempt.
+    #[tokio::test]
+    async fn test_link_returns_a_rejected_token_unchanged_without_a_replacement() {
+        let mut token = turborepo_types::Credential::from("expired-token");
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let operation_attempts = attempts.clone();
+
+        let error = super::retry_with_recovered_token(&mut token, move |_| {
+            let operation_attempts = operation_attempts.clone();
+            async move {
+                operation_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err::<(), _>(rejected_response())
+            }
+        })
+        .await
+        .unwrap_err();
+
+        assert!(error.is_auth_rejection(), "{error}");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(token.expose(), "expired-token");
+    }
+
+    /// A failing service is not a rejected credential, so `link` hands the
+    /// failure back unchanged.
+    #[tokio::test]
+    async fn test_link_does_not_recover_after_an_unavailable_response() {
+        let mut token = turborepo_types::Credential::from("expired-token");
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let operation_attempts = attempts.clone();
+
+        let error = super::retry_with_recovered_token(&mut token, move |_| {
+            let operation_attempts = operation_attempts.clone();
+            async move {
+                operation_attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err::<(), _>(unavailable_response())
+            }
+        })
+        .await
+        .unwrap_err();
+
+        assert!(!error.is_auth_rejection(), "{error}");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_vercel_team_lookup_failure_keeps_its_own_message() {
+        let error = turborepo_api_client::Error::UnknownStatus {
+            code: "forbidden".to_string(),
+            message: "Not authorized".to_string(),
+            backtrace: std::backtrace::Backtrace::capture(),
+        };
+
+        assert!(matches!(
+            super::teams_request_error(error, "https://vercel.com/api"),
+            link::Error::TeamsRequest(_)
+        ));
+    }
 
     #[tokio::test]
     async fn test_link_remote_cache() -> Result<()> {
@@ -429,13 +613,17 @@ mod test {
 
         let override_global_config_path =
             AbsoluteSystemPathBuf::try_from(user_config_file.path().to_path_buf())?;
+        let file_inputs = turborepo_config::ConfigurationFileInputs {
+            global_config_path: override_global_config_path.clone(),
+            global_auth_path: override_global_config_path,
+            legacy_auth_path: None,
+        };
 
         let config = TurborepoConfigBuilder::new(&repo_root)
-            .with_global_config_path(override_global_config_path.clone())
             .with_api_url(Some(format!("http://localhost:{}", port)))
             .with_login_url(Some(format!("http://localhost:{}", port)))
             .with_token(Some("token".to_string()))
-            .build()?;
+            .build_with_inputs(std::collections::HashMap::new(), file_inputs.clone())?;
 
         let mut base = CommandBase::from_opts(
             Opts::new(&repo_root, &Default::default(), &Default::default(), config)?,
@@ -455,8 +643,7 @@ mod test {
 
         // read the config
         let updated_config = TurborepoConfigBuilder::new(&base.repo_root)
-            .with_global_config_path(override_global_config_path)
-            .build()?;
+            .build_with_inputs(std::collections::HashMap::new(), file_inputs)?;
         let team_id = updated_config.team_id();
 
         assert_eq!(team_id, Some(turborepo_vercel_api_mock::EXPECTED_TEAM_ID));

@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 
 use super::*;
 
+mod additional;
+
 fn fixture() -> Value {
     let part = |name: &str, digest: &str| {
         json!({
@@ -28,7 +30,7 @@ fn fixture() -> Value {
                 "format":"tar-gz", "rootPrefix":"package", "destination":"npm", "executables":{"npm":"bin/npm-cli.js"}}}}}},
         "pnpm":{"adapter":"pnpm","version":"10.9.0",
             "declarations":[{"file":"turbo.json","field":"/setup","request":"10.9.0"}],
-            "installation":{"kind":"verify-system","executables":["pnpm"]}}
+            "installation":{"kind":"managed","artifacts":{"any":{"distribution":part("pnpm","e")}}}}
     }})
 }
 
@@ -132,7 +134,7 @@ fn inactive_platforms_and_unselected_open_ids_do_not_change_identity() {
     changed["tools"]["javascript"]["installation"]["artifacts"]["windows-x64"]["runtime"]
         ["sha256"] = json!("f".repeat(64));
     changed["tools"]["future"] = json!({"adapter":"future-adapter","version":"release@1",
-        "declarations":[{"file":"turbo.json"}],"installation":{"kind":"verify-system","executables":["future"]}});
+        "declarations":[{"file":"turbo.json"}],"installation":{"kind":"managed","artifacts":{"any":{"distribution":{"url":"https://example.test/future.tgz","sha256":"f".repeat(64),"format":"tar-gz","executables":{"future":"bin/future"}}}}}});
     assert_eq!(
         snapshot(&original, context()).fingerprint(),
         snapshot(&changed, context()).fingerprint()
@@ -170,8 +172,8 @@ fn every_active_semantic_field_invalidates_the_golden() {
         ("/tools/npm/version".to_string(), json!("11.0.1")),
         ("/tools/pnpm/version".to_string(), json!("10.9.1")),
         (
-            "/tools/pnpm/installation/executables".to_string(),
-            json!(["pnpm", "pnpx"]),
+            "/tools/pnpm/installation/artifacts/any/distribution/executables".to_string(),
+            json!({"pnpm":"bin/pnpm", "pnpx":"bin/pnpx"}),
         ),
     ] {
         let mut changed = original.clone();
@@ -281,22 +283,19 @@ fn any_payload_never_erases_execution_isolation() {
 }
 
 #[test]
-fn system_requirements_are_exact_distinct_and_order_independent() {
+fn managed_exports_affect_identity_independently_of_map_order() {
     let mut value = fixture();
-    value["tools"]["pnpm"]["installation"]["executables"] = json!(["pnpm", "pnpx"]);
+    value["tools"]["pnpm"]["installation"]["artifacts"]["any"]["distribution"]["executables"] =
+        json!({"pnpm":"bin/pnpm", "pnpx":"bin/pnpx"});
     let selected = snapshot(&value, context());
-    let projected: Value = serde_json::from_slice(selected.canonical_identity()).unwrap();
-    assert_eq!(
-        projected["tools"]["pnpm"]["installation"],
-        json!({"kind":"verify-system", "executables":["pnpm","pnpx"]})
-    );
-    value["tools"]["pnpm"]["installation"]["executables"] = json!(["pnpx", "pnpm"]);
+    value["tools"]["pnpm"]["installation"]["artifacts"]["any"]["distribution"]["executables"] =
+        json!({"pnpx":"bin/pnpx", "pnpm":"bin/pnpm"});
     assert_eq!(
         snapshot(&value, context()).fingerprint(),
         selected.fingerprint()
     );
-    value["tools"]["pnpm"]["installation"] = json!({"kind":"managed", "artifacts":{"any":{"runtime":{
-        "url":"https://downloads.example.test/pnpm", "sha256":"a".repeat(64), "format":"binary", "executables":{"pnpm":"pnpm"}}}}});
+    value["tools"]["pnpm"]["installation"]["artifacts"]["any"]["distribution"]["executables"] =
+        json!({"pnpm":"bin/pnpm"});
     assert_ne!(
         snapshot(&value, context()).fingerprint(),
         selected.fingerprint()
@@ -427,4 +426,136 @@ fn explicit_context_rejects_unknown_or_incomplete_compatibility() {
             Err(Error::Execution)
         ));
     }
+}
+
+#[test]
+fn clone_local_identity_marks_its_resolution_and_keeps_artifact_binding() {
+    let selected = ids(&["javascript", "npm", "pnpm"]);
+    let committed = snapshot(&fixture(), context());
+    let local =
+        ExecutionSnapshot::select_clone_local(&lock(&fixture()), context(), &selected).unwrap();
+    assert_eq!(local.tools(), committed.tools());
+    assert!(local.clone_local() && !committed.clone_local());
+    assert_ne!(local.fingerprint(), committed.fingerprint());
+    let mut expected: Value = serde_json::from_slice(committed.canonical_identity()).unwrap();
+    expected["resolution"] = json!("clone-local");
+    let actual: Value = serde_json::from_slice(local.canonical_identity()).unwrap();
+    assert_eq!(actual, expected);
+    // Different verified bytes still change a clone-local identity.
+    let mut changed = fixture();
+    changed["tools"]["npm"]["installation"]["artifacts"]["any"]["distribution"]["sha256"] =
+        json!("e".repeat(64));
+    let other =
+        ExecutionSnapshot::select_clone_local(&lock(&changed), context(), &selected).unwrap();
+    assert_ne!(other.fingerprint(), local.fingerprint());
+}
+
+#[test]
+fn sha512_native_pnpm_parts_contribute_their_digest() {
+    let mut value = fixture();
+    let part = |digest: Value| {
+        let mut part = json!({"url":"https://downloads.example.test/exe.tgz", "format":"tar-gz",
+            "rootPrefix":"package", "executables":{"pnpm":"pnpm"}});
+        part.as_object_mut()
+            .unwrap()
+            .extend(digest.as_object().unwrap().clone());
+        part
+    };
+    let mut package =
+        value["tools"]["pnpm"]["installation"]["artifacts"]["any"]["distribution"].clone();
+    package["executables"] = json!({});
+    let sha512 = |digest: &str| {
+        let parts = json!({"native":part(json!({"sha512":digest.repeat(128)})), "package":package});
+        json!({"linux-x64-gnu":parts})
+    };
+    value["tools"]["pnpm"]["version"] = json!("12.0.0");
+    value["tools"]["pnpm"]["installation"]["artifacts"] = sha512("f");
+    let selected = snapshot(&value, context());
+    let identity: Value = serde_json::from_slice(selected.canonical_identity()).unwrap();
+    let parts = &identity["tools"]["pnpm"]["installation"]["parts"];
+    assert_eq!(parts["native"]["sha512"], json!("f".repeat(128)));
+    assert!(parts["native"].get("sha256").is_none());
+    assert_eq!(parts["package"]["sha256"], json!("e".repeat(64)));
+    assert!(parts["package"].get("sha512").is_none());
+    value["tools"]["pnpm"]["installation"]["artifacts"] = sha512("0");
+    assert_ne!(
+        snapshot(&value, context()).fingerprint(),
+        selected.fingerprint()
+    );
+}
+
+#[test]
+fn host_tools_hash_probed_version_and_kind_host_without_local_paths() {
+    use crate::host_tools::{HostKind, HostToolRecord, HostTools};
+
+    let mut value = fixture();
+    let js = value["tools"]
+        .as_object_mut()
+        .unwrap()
+        .remove("javascript")
+        .unwrap();
+    value["tools"]
+        .as_object_mut()
+        .unwrap()
+        .insert("node".into(), js);
+    let parsed = lock(&value);
+    let selected = ids(&["node", "npm", "pnpm"]);
+
+    let managed = ExecutionSnapshot::select(&parsed, context(), &selected).unwrap();
+    assert!(!managed.has_host_tools());
+
+    let host_record = |version: &str, path: &str| {
+        HostTools::from_map(BTreeMap::from([(
+            "node".into(),
+            HostToolRecord {
+                kind: HostKind::Host,
+                executable: path.into(),
+                version: version.into(),
+                bundled_npm_version: None,
+                executables: BTreeMap::from([("node".into(), path.into())]),
+            },
+        )]))
+        .unwrap()
+    };
+
+    // Host node with the same version as managed has kind: "host", so its
+    // fingerprint is distinct from managed.
+    let host_24_0_0 = ExecutionSnapshot::select_with_host(
+        &parsed,
+        context(),
+        &selected,
+        &host_record("24.0.0", "/usr/local/bin/node"),
+    )
+    .unwrap();
+    assert!(host_24_0_0.has_host_tools());
+    assert_ne!(host_24_0_0.fingerprint(), managed.fingerprint());
+    let identity: Value = serde_json::from_slice(host_24_0_0.canonical_identity()).unwrap();
+    assert_eq!(identity["tools"]["node"]["version"], json!("24.0.0"));
+    assert_eq!(
+        identity["tools"]["node"]["installation"],
+        json!({"kind": "host"})
+    );
+
+    // Different container paths with the exact same probed version produce the
+    // same Remote Cache fingerprint.
+    let host_relocated = ExecutionSnapshot::select_with_host(
+        &parsed,
+        context(),
+        &selected,
+        &host_record("24.0.0", "/nix/store/abc-nodejs/bin/node"),
+    )
+    .unwrap();
+    assert_eq!(host_relocated.fingerprint(), host_24_0_0.fingerprint());
+
+    // A container runtime patch (24.0.0 -> 24.0.1) changes the fingerprint.
+    let host_24_0_1 = ExecutionSnapshot::select_with_host(
+        &parsed,
+        context(),
+        &selected,
+        &host_record("24.0.1", "/usr/local/bin/node"),
+    )
+    .unwrap();
+    assert_ne!(host_24_0_1.fingerprint(), host_24_0_0.fingerprint());
+    let patched: Value = serde_json::from_slice(host_24_0_1.canonical_identity()).unwrap();
+    assert_eq!(patched["tools"]["node"]["version"], json!("24.0.1"));
 }

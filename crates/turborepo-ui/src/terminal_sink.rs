@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    io::{self, Write},
+    io::Write,
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -18,15 +18,46 @@ use crate::{ColorConfig, ColorSelector};
 /// output) and by the TUI's virtual terminal emulator.
 pub(crate) fn normalize_newlines(bytes: &[u8]) -> Vec<u8> {
     let mut result = Vec::with_capacity(bytes.len());
+    normalize_newlines_into(&mut result, bytes);
+    result
+}
+
+/// Append `bytes` to `out`, converting lone `\n` to `\r\n`. Same output as
+/// [`normalize_newlines`] for a single call.
+fn normalize_newlines_into(out: &mut Vec<u8>, bytes: &[u8]) {
+    if !has_bare_lf(bytes) {
+        out.extend_from_slice(bytes);
+        return;
+    }
     let mut prev_cr = false;
     for &b in bytes {
         if b == b'\n' && !prev_cr {
-            result.push(b'\r');
+            out.push(b'\r');
         }
-        result.push(b);
+        out.push(b);
         prev_cr = b == b'\r';
     }
-    result
+}
+
+/// Whether `bytes` contains a `\n` that isn't preceded by `\r` (a `\n` at the
+/// very start counts), i.e. whether newline normalization would change it.
+///
+/// Output read from a PTY normally has none, because the kernel already
+/// turns `\n` into `\r\n`. The scan is branch-free so it vectorizes.
+pub(crate) fn has_bare_lf(bytes: &[u8]) -> bool {
+    match bytes.first() {
+        None => false,
+        Some(b'\n') => true,
+        Some(_) => {
+            bytes[1..]
+                .iter()
+                .zip(bytes)
+                .fold(0u8, |found, (&b, &prev)| {
+                    found | u8::from((b == b'\n') & (prev != b'\r'))
+                })
+                != 0
+        }
+    }
 }
 
 const MODE_DISABLED: u8 = 0;
@@ -179,16 +210,13 @@ impl TerminalSink {
         }
     }
 
-    /// Generate the current prefix string for a task.
-    fn task_prefix(&self, base_prefix: &str) -> String {
-        base_prefix.to_string()
-    }
-
     /// Write task output bytes to stdout with per-line prefix.
     ///
     /// Buffers partial lines. On each complete line (ending with `\n`),
-    /// writes `prefix + line` to stdout. Handles `\r` for progress
-    /// bars by rewriting the prefix at the start of the line.
+    /// renders `prefix + line`. Handles `\r` for progress bars by
+    /// rewriting the prefix at the start of the line. All complete lines
+    /// in `bytes` are rendered into one buffer and written to stdout with
+    /// a single write, instead of one line-buffered write per line.
     fn write_task_output(&self, task: &str, bytes: &[u8]) {
         let mut tasks = self
             .tasks
@@ -196,42 +224,89 @@ impl TerminalSink {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(state) = tasks.get_mut(task) else {
             // Task not registered — write raw bytes as fallback
-            let stdout = io::stdout();
+            let stdout = turborepo_stdio::stdout();
             let mut handle = stdout.lock();
             self.write_bytes(&mut handle, bytes);
             return;
         };
 
-        let stdout = io::stdout();
-        let mut handle = stdout.lock();
+        let raw = self.raw_terminal.load(Ordering::Relaxed);
+        let mut rendered = Vec::with_capacity(bytes.len() + bytes.len() / 2);
 
-        // Split on newlines. For each complete line, write prefix + line.
-        for line in bytes.split_inclusive(|c| *c == b'\n') {
+        // Split on newlines. For each complete line, render prefix + line.
+        for line in split_inclusive_byte(bytes, b'\n') {
             if line.ends_with(b"\n") {
                 if state.line_buffer.is_empty() {
-                    self.write_prefixed_line(&mut handle, &state.prefix, line);
+                    render_prefixed_line(&mut rendered, &state.prefix, line, raw);
                 } else {
                     state.line_buffer.extend_from_slice(line);
-                    let buffered = std::mem::take(&mut state.line_buffer);
-                    self.write_prefixed_line(&mut handle, &state.prefix, &buffered);
+                    render_prefixed_line(&mut rendered, &state.prefix, &state.line_buffer, raw);
+                    state.line_buffer.clear();
                 }
             } else {
                 state.line_buffer.extend_from_slice(line);
             }
         }
-    }
 
-    /// Write a complete line with per-chunk prefix handling for `\r`.
-    fn write_prefixed_line(&self, handle: &mut io::StdoutLock<'_>, base_prefix: &str, line: &[u8]) {
-        let mut is_first = true;
-        for chunk in line.split_inclusive(|c| *c == b'\r') {
-            if is_first || chunk != b"\n" {
-                let prefix = self.task_prefix(base_prefix);
-                let _ = handle.write_all(prefix.as_bytes());
-            }
-            self.write_bytes(handle, chunk);
-            is_first = false;
+        if !rendered.is_empty() {
+            let stdout = turborepo_stdio::stdout();
+            let mut handle = stdout.lock();
+            let _ = handle.write_all(&rendered);
         }
+    }
+}
+
+/// Size of the blocks [`find_byte`] skips at a time.
+const SCAN_BLOCK: usize = 32;
+
+/// Index of the first `needle` in `bytes`.
+///
+/// Whole blocks without `needle` are skipped with a branch-free test that
+/// vectorizes, so long lines cost far less than a byte-at-a-time search.
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    let (blocks, _) = bytes.as_chunks::<SCAN_BLOCK>();
+    let skipped = blocks
+        .iter()
+        .take_while(|block| !block.iter().fold(false, |found, &b| found | (b == needle)))
+        .count();
+    let start = skipped * SCAN_BLOCK;
+    bytes[start..]
+        .iter()
+        .position(|&b| b == needle)
+        .map(|index| start + index)
+}
+
+/// Same pieces as `bytes.split_inclusive(|b| *b == needle)`, found with
+/// [`find_byte`].
+fn split_inclusive_byte(bytes: &[u8], needle: u8) -> impl Iterator<Item = &[u8]> {
+    let mut rest = bytes;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let end = find_byte(rest, needle).map_or(rest.len(), |index| index + 1);
+        let (piece, tail) = rest.split_at(end);
+        rest = tail;
+        Some(piece)
+    })
+}
+
+/// Render a complete line with per-chunk prefix handling for `\r`.
+///
+/// Under raw mode each `\r`-delimited chunk is newline-normalized on its
+/// own, exactly as if it had been written separately.
+fn render_prefixed_line(out: &mut Vec<u8>, prefix: &str, line: &[u8], raw: bool) {
+    let mut is_first = true;
+    for chunk in split_inclusive_byte(line, b'\r') {
+        if is_first || chunk != b"\n" {
+            out.extend_from_slice(prefix.as_bytes());
+        }
+        if raw {
+            normalize_newlines_into(out, chunk);
+        } else {
+            out.extend_from_slice(chunk);
+        }
+        is_first = false;
     }
 }
 
@@ -265,7 +340,7 @@ impl LogSink for TerminalSink {
                 if mode == MODE_STDERR_ONLY {
                     return;
                 }
-                let stdout = io::stdout();
+                let stdout = turborepo_stdio::stdout();
                 let mut handle = stdout.lock();
                 // Print the raw message — it may carry its own ANSI
                 // formatting (e.g., summary colors). Don't wrap in GREY.
@@ -287,7 +362,7 @@ impl LogSink for TerminalSink {
             // Single-task streaming shows the task's output verbatim —
             // no per-line prefix — matching what the TUI pane displays.
             StreamDisposition::Verbatim => {
-                let stdout = io::stdout();
+                let stdout = turborepo_stdio::stdout();
                 let mut handle = stdout.lock();
                 self.write_bytes(&mut handle, bytes);
             }
@@ -313,7 +388,7 @@ impl LogSink for TerminalSink {
             return;
         }
         if self.ci_annotations {
-            let stdout = io::stdout();
+            let stdout = turborepo_stdio::stdout();
             let mut handle = stdout.lock();
             if is_error {
                 let _ = writeln!(handle, "\x1b[;31m{task}\x1b[;0m");
@@ -330,7 +405,7 @@ impl LogSink for TerminalSink {
         // Error tasks use a red header instead of ::group::, so
         // emitting ::endgroup:: would be unpaired.
         if self.ci_annotations && !is_error {
-            let stdout = io::stdout();
+            let stdout = turborepo_stdio::stdout();
             let mut handle = stdout.lock();
             let _ = writeln!(handle, "::endgroup::");
         }
@@ -390,7 +465,7 @@ impl TerminalSink {
 
         line.push('\n');
 
-        let stderr = io::stderr();
+        let stderr = turborepo_stdio::stderr();
         let mut handle = stderr.lock();
         self.write_bytes(&mut handle, line.as_bytes());
     }
@@ -510,6 +585,71 @@ mod tests {
             buf, b"a\r\nb\r\n",
             "lone \\n becomes \\r\\n, existing \\r\\n untouched"
         );
+    }
+
+    #[test]
+    fn has_bare_lf_matches_normalization() {
+        for (bytes, bare) in [
+            (&b""[..], false),
+            (b"\n", true),
+            (b"\r\n", false),
+            (b"\r", false),
+            (b"a\r\nb\r\n", false),
+            (b"a\r\nb\n", true),
+            (b"\nb\r\n", true),
+            (b"\r\r\n\n", true),
+            (b"no newline", false),
+        ] {
+            assert_eq!(has_bare_lf(bytes), bare, "{bytes:?}");
+            assert_eq!(normalize_newlines(bytes) != bytes, bare, "{bytes:?}");
+        }
+        // Long input exercises the vectorized scan, with the only bare LF last.
+        let mut long = b"line\r\n".repeat(10_000);
+        assert!(!has_bare_lf(&long));
+        long.push(b'\n');
+        assert!(has_bare_lf(&long));
+    }
+
+    #[test]
+    fn split_inclusive_byte_matches_std() {
+        let long = "x".repeat(100);
+        let inputs = [
+            String::new(),
+            "\n".to_string(),
+            "a\nb".to_string(),
+            "a\n\n".to_string(),
+            "no break".to_string(),
+            format!("{long}\n{long}"),
+            format!("{}\n", "y".repeat(31)),
+            format!("{}\n", "y".repeat(32)),
+            format!("{}\n{}\n", "y".repeat(63), "z".repeat(64)),
+            format!("\r{long}\r\n{long}\r"),
+        ];
+        for input in &inputs {
+            for needle in *b"\n\r" {
+                let bytes = input.as_bytes();
+                let ours: Vec<&[u8]> = split_inclusive_byte(bytes, needle).collect();
+                let std: Vec<&[u8]> = bytes.split_inclusive(|b| *b == needle).collect();
+                assert_eq!(ours, std, "{input:?} split on {needle}");
+            }
+        }
+    }
+
+    #[test]
+    fn render_prefixed_line_matches_per_chunk_writes() {
+        let render = |line: &[u8], raw: bool| {
+            let mut out = Vec::new();
+            render_prefixed_line(&mut out, "P:", line, raw);
+            out
+        };
+        assert_eq!(render(b"a\n", false), b"P:a\n");
+        assert_eq!(render(b"b\r\n", false), b"P:b\r\n");
+        assert_eq!(render(b"x\ry\n", false), b"P:x\rP:y\n");
+        assert_eq!(render(b"a\n", true), b"P:a\r\n");
+        // Each `\r`-delimited chunk is normalized on its own, as when the
+        // chunks were written separately.
+        assert_eq!(render(b"b\r\n", true), b"P:b\r\r\n");
+        assert_eq!(render(b"x\ry\n", true), b"P:x\rP:y\r\n");
     }
 
     #[test]

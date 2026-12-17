@@ -52,13 +52,15 @@ pub struct PackageGraphBuilder<'a, T> {
     package_manager: Option<PackageManager>,
     /// Toolchains registered in addition to JavaScript (e.g. Cargo when
     /// `futureFlags.experimentalCargoWorkspaces` is enabled). Their packages
-    /// are discovered alongside JavaScript packages; name collisions across
-    /// toolchains are a hard error.
+    /// are discovered alongside JavaScript packages.
     extra_contributors: Vec<Arc<dyn RepositoryContributor>>,
     /// Resolve registry contributors at construction, after all builder options
     /// are known. Only adapters recognizing this repository root participate.
     bootstrap_registries: Vec<Registry>,
     bootstrap_plans: Vec<ContributorPlan>,
+    /// The caller will load every contributor, so lazy construction may start
+    /// their toolchain subprocesses up front.
+    prefetch_contributors: bool,
 }
 
 #[derive(Debug, Diagnostic, thiserror::Error)]
@@ -285,6 +287,7 @@ impl<'a> PackageGraphBuilder<'a, LocalPackageDiscoveryBuilder> {
             extra_contributors: Vec::new(),
             bootstrap_registries: Vec::new(),
             bootstrap_plans: Vec::new(),
+            prefetch_contributors: false,
         }
     }
 
@@ -339,8 +342,8 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
     }
 
     /// Register a contributor in addition to JavaScript. Its packages are
-    /// discovered alongside JavaScript packages; a package name collision
-    /// across ecosystems are a hard error, like any duplicate package name.
+    /// discovered alongside JavaScript packages. Shared names are qualified
+    /// by toolchain before graph assembly.
     pub fn with_contributor(mut self, contributor: Arc<dyn RepositoryContributor>) -> Self {
         self.extra_contributors.push(contributor);
         self
@@ -372,6 +375,17 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
 
     pub fn repository_root(&self) -> &AbsoluteSystemPath {
         self.repo_root
+    }
+
+    /// Declare that the caller will load every contributor of a lazy graph,
+    /// letting [`PackageGraphBuilder::build_lazy`] start a contributor's full
+    /// discovery subprocesses once its subprocess-free inventory has
+    /// succeeded with at least one scope, overlapping the rest of
+    /// construction. Results, errors, and warnings are unchanged; only
+    /// scheduling differs.
+    pub fn with_contributor_prefetch(mut self, prefetch: bool) -> Self {
+        self.prefetch_contributors = prefetch;
+        self
     }
 
     fn register_bootstrap_contributors(&mut self) -> Result<(), Error> {
@@ -425,6 +439,7 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
             extra_contributors: self.extra_contributors,
             bootstrap_registries: self.bootstrap_registries,
             bootstrap_plans: self.bootstrap_plans,
+            prefetch_contributors: self.prefetch_contributors,
         }
     }
 }
@@ -530,6 +545,7 @@ where
             load_lockfile,
             package_jsons,
             package_json_loader,
+            prefetch_contributors,
             ..
         } = self;
 
@@ -560,6 +576,32 @@ where
         // fails (for example a malformed manifest) fails construction with
         // the existing diagnostics — core never falls back to running the
         // toolchain for a run that may not need it.
+        //
+        // Inventories are taken before JavaScript discovery so that a
+        // prefetch, when requested, can start as soon as a contributor's
+        // static inventory proves it owns scopes, and still overlap the rest
+        // of construction. A contributor whose inventory fails or is empty is
+        // never prefetched: no toolchain subprocess starts until static
+        // analysis says the toolchain is in play. Errors still surface in
+        // their original order: JavaScript first, then each inventory.
+        let mut inventories = Vec::with_capacity(extra_contributors.len());
+        for contributor in &extra_contributors {
+            let inventory = contributor.discover_package_scopes().await;
+            let failed = match &inventory {
+                Ok(inventory) => {
+                    if prefetch_contributors && !inventory.scopes().is_empty() {
+                        contributor.prefetch_packages();
+                    }
+                    false
+                }
+                Err(_) => true,
+            };
+            inventories.push((contributor.id(), inventory));
+            if failed {
+                break;
+            }
+        }
+
         let mut observations = Vec::with_capacity(extra_contributors.len() + 1);
         if let Some(javascript) = javascript.as_ref() {
             let output = match package_jsons.as_ref() {
@@ -575,10 +617,8 @@ where
                 ContributorObservation::Full(output),
             ));
         }
-        for contributor in &extra_contributors {
-            let id = contributor.id();
-            let inventory = contributor.discover_package_scopes().await?;
-            observations.push((id, ContributorObservation::Inventory(inventory)));
+        for (id, inventory) in inventories {
+            observations.push((id, ContributorObservation::Inventory(inventory?)));
         }
 
         let mut plan = LazyPlan {
@@ -639,7 +679,62 @@ enum ContributorObservation {
     Inventory(DiscoveredPackageScopes),
 }
 
+// Compute names from the entire inventory, not just the loaded contributors.
+// Same-toolchain duplicates still reach the normal duplicate-scope diagnostic.
+fn qualify_shared_names(
+    outputs: &mut [(ToolchainId, ContributorObservation)],
+) -> HashMap<String, Vec<String>> {
+    let mut qualified = HashMap::<String, Vec<String>>::new();
+    if outputs.len() < 2 {
+        return qualified;
+    }
+    let mut owners = HashMap::new();
+    let mut shared = HashSet::new();
+    for (id, output) in outputs.iter() {
+        for name in output.names() {
+            if name != "//" && owners.insert(name, id).is_some_and(|first| first != id) {
+                shared.insert(name.to_owned());
+            }
+        }
+    }
+    if shared.is_empty() {
+        return qualified;
+    }
+    for (id, output) in outputs {
+        let names: HashMap<_, _> = output
+            .names()
+            .filter(|name| shared.contains(*name))
+            .map(|name| (name.to_owned(), format!("{id}:{name}")))
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        for (native, identity) in &names {
+            qualified
+                .entry(native.clone())
+                .or_default()
+                .push(identity.clone());
+        }
+        match output {
+            ContributorObservation::Full(output) => output.qualify_names(&names),
+            ContributorObservation::Inventory(output) => output.qualify_names(&names),
+        }
+    }
+    qualified
+}
+
 impl ContributorObservation {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        match self {
+            Self::Full(output) => {
+                itertools::Either::Left(output.packages().iter().filter_map(|p| p.name()))
+            }
+            Self::Inventory(output) => {
+                itertools::Either::Right(output.scopes().iter().filter_map(|p| p.name()))
+            }
+        }
+    }
+
     fn is_full(&self) -> bool {
         matches!(self, ContributorObservation::Full(_))
     }
@@ -1103,6 +1198,7 @@ where
             extra_contributors,
             bootstrap_registries: _,
             bootstrap_plans: _,
+            prefetch_contributors: _,
         } = builder;
         let assembler = PackageGraphAssembler::new(root_package_json.clone());
 
@@ -1282,7 +1378,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
         let mut inventory_descriptors: Vec<(String, PackageJson)> = Vec::new();
         // Lazy assembly injects precomputed observations; eager assembly
         // discovers from the contributors now.
-        let contributor_outputs = match self.contributions.take() {
+        let mut contributor_outputs = match self.contributions.take() {
             Some(outputs) => outputs,
             None => {
                 // A pre-supplied set of parsed package.json files (used by the
@@ -1311,6 +1407,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
                 contributor_outputs
             }
         };
+        let qualified_scopes = qualify_shared_names(&mut contributor_outputs);
         for (id, observation) in contributor_outputs {
             match observation {
                 ContributorObservation::Full(output) => {
@@ -1396,12 +1493,10 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
                 .as_ref()
                 .map(|name| name.as_inner().clone())
         });
-        let knowledge = Arc::new(RepositoryKnowledge::build(
-            self.repo_root,
-            root_name,
-            &observations,
-            &workspace_roots,
-        )?);
+        let mut knowledge =
+            RepositoryKnowledge::build(self.repo_root, root_name, &observations, &workspace_roots)?;
+        knowledge.qualified_scopes = qualified_scopes;
+        let knowledge = Arc::new(knowledge);
         for root in knowledge.workspace_roots() {
             tracing::debug!(
                 kind = root.kind(),
@@ -1600,6 +1695,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             external_declarations: std::sync::OnceLock::new(),
             relationship_projections: std::sync::OnceLock::new(),
             external_resolution: std::sync::Mutex::new(ExternalResolutionKnowledge::absent()),
+            external_package_identities: std::sync::OnceLock::new(),
             external_dep_to_internal_dependents: std::sync::OnceLock::new(),
             root_internal_dependencies: std::sync::OnceLock::new(),
             native_task_knowledge,
@@ -1613,11 +1709,16 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
     }
 }
 
+/// Below this many packages, dependency classification runs on the calling
+/// thread instead of the rayon pool.
+const PARALLEL_CLASSIFICATION_MIN_PACKAGES: usize = 32;
+
 impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T> {
-    #[tracing::instrument(skip(self))]
+    #[tracing::instrument(skip(self, lockfile))]
     fn connect_internal_dependencies(
         &mut self,
         package_manager: Option<&PackageManager>,
+        lockfile: Option<&dyn Lockfile>,
     ) -> Result<(), Error> {
         let knowledge = self
             .knowledge
@@ -1651,56 +1752,120 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
             .map(|identity| (identity, native_relationships.remove(identity)))
             .collect();
         debug_assert!(native_relationships.is_empty());
-        // Release the map's retained capacity before parallel classification allocates
+        // Release the map's retained capacity before classification allocates
         // results.
         drop(native_relationships);
-        // Classification is read-only and remains parallel across packages.
-        // RelationshipKnowledge sorts the indexed results before retaining
-        // the immutable generation.
-        let groups = {
+        // Classification is read-only. RelationshipKnowledge sorts the indexed
+        // results before retaining the immutable generation, so evaluation
+        // order doesn't matter.
+        let classify = |(identity, native)| -> Result<_, Error> {
+            let relationships = match native {
+                Some(relationships) => relationships,
+                None => {
+                    let name = package_name_from_identity(identity);
+                    let entry = self.assembler.package_jsons.get(&name).ok_or_else(|| {
+                        Error::MissingDescriptor {
+                            name: identity.to_string(),
+                        }
+                    })?;
+                    let definition_path =
+                        scope_definition_path(knowledge, &name).ok_or_else(|| {
+                            Error::MissingDescriptor {
+                                name: identity.to_string(),
+                            }
+                        })?;
+                    let source_name_index =
+                        if definition_path.as_path().file_name() == Some("package.json".as_ref()) {
+                            &name_index
+                        } else {
+                            legacy_name_index.get_or_init(|| {
+                                WorkspaceNameIndex::from_workspaces(&self.assembler.package_jsons)
+                            })
+                        };
+                    let mut relationships = Relationships::classify(
+                        self.repo_root,
+                        definition_path,
+                        &self.assembler.package_jsons,
+                        link_workspace_packages,
+                        entry.dependencies_with_kind(),
+                        &path_index,
+                        source_name_index,
+                        catalogs.as_ref(),
+                    );
+                    if let Some(lockfile) = lockfile {
+                        let workspace_dir = if identity == "//" {
+                            String::new()
+                        } else {
+                            definition_path
+                                .parent()
+                                .map(|dir| dir.to_unix().to_string())
+                                .unwrap_or_default()
+                        };
+                        if let Ok(linked) = lockfile.workspace_linked_workspaces(&workspace_dir) {
+                            for linked_ws in linked {
+                                let Ok(rel) = turbopath::RelativeUnixPath::new(&linked_ws.path)
+                                else {
+                                    continue;
+                                };
+                                let anchored = rel.to_anchored_system_path_buf();
+                                let Some(target) = path_index.get(&anchored) else {
+                                    continue;
+                                };
+                                if *target == name {
+                                    continue;
+                                }
+                                let target_id = target.as_str();
+                                let already_internal = relationships.iter().any(|existing| {
+                                    matches!(
+                                        existing.target(),
+                                        RelationshipTarget::Internal(existing_target)
+                                            if existing_target == target_id
+                                    ) && matches!(
+                                        existing.kind(),
+                                        DependencyKind::Production
+                                            | DependencyKind::Optional
+                                            | DependencyKind::Development
+                                    )
+                                });
+                                if already_internal {
+                                    continue;
+                                }
+                                let kind = if linked_ws.dev_only {
+                                    DependencyKind::Development
+                                } else {
+                                    DependencyKind::Production
+                                };
+                                // Use a synthetic declaration name so a same-name
+                                // external declaration on this manifest cannot
+                                // shadow the lockfile-resolved workspace link in
+                                // relationship projections.
+                                relationships.push(Relationship::new(
+                                    format!("__lockfile_workspace__:{target_id}"),
+                                    kind,
+                                    RelationshipTarget::Internal(target_id.to_string()),
+                                ));
+                            }
+                        }
+                    }
+                    relationships
+                }
+            };
+            Ok(RelationshipGroup::new(identity, relationships))
+        };
+        // Classifying one package takes tens of microseconds. For a handful of
+        // packages, fanning out across the rayon pool (waking every worker,
+        // each of which then allocates in its own memory region) costs more
+        // than the work, so small workspaces classify on the calling thread.
+        let groups = if inputs.len() < PARALLEL_CLASSIFICATION_MIN_PACKAGES {
+            inputs
+                .into_iter()
+                .map(&classify)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
             use rayon::prelude::*;
             inputs
                 .into_par_iter()
-                .map(|(identity, native)| -> Result<_, Error> {
-                    let relationships = match native {
-                        Some(relationships) => relationships,
-                        None => {
-                            let name = package_name_from_identity(identity);
-                            let entry =
-                                self.assembler.package_jsons.get(&name).ok_or_else(|| {
-                                    Error::MissingDescriptor {
-                                        name: identity.to_string(),
-                                    }
-                                })?;
-                            let definition_path = scope_definition_path(knowledge, &name)
-                                .ok_or_else(|| Error::MissingDescriptor {
-                                    name: identity.to_string(),
-                                })?;
-                            let source_name_index = if definition_path.as_path().file_name()
-                                == Some("package.json".as_ref())
-                            {
-                                &name_index
-                            } else {
-                                legacy_name_index.get_or_init(|| {
-                                    WorkspaceNameIndex::from_workspaces(
-                                        &self.assembler.package_jsons,
-                                    )
-                                })
-                            };
-                            Relationships::classify(
-                                self.repo_root,
-                                definition_path,
-                                &self.assembler.package_jsons,
-                                link_workspace_packages,
-                                entry.dependencies_with_kind(),
-                                &path_index,
-                                source_name_index,
-                                catalogs.as_ref(),
-                            )
-                        }
-                    };
-                    Ok(RelationshipGroup::new(identity, relationships))
-                })
+                .map(&classify)
                 .collect::<Result<Vec<_>, _>>()?
         };
         let relationship_knowledge = Arc::new(RelationshipKnowledge::build(knowledge, groups)?);
@@ -1750,10 +1915,6 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
             ),
             None => None,
         };
-        turborepo_rayon_compat::block_in_place(|| {
-            self.connect_internal_dependencies(package_manager.as_ref())
-        })?;
-
         if self.load_lockfile
             && let Some(handle) = lockfile_future
             && let Ok(Some(lockfile)) = handle.await
@@ -1785,6 +1946,10 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
         } else {
             None
         };
+
+        turborepo_rayon_compat::block_in_place(|| {
+            self.connect_internal_dependencies(package_manager.as_ref(), lockfile.as_deref())
+        })?;
 
         let Self {
             repo_root,
@@ -1887,6 +2052,7 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
                     Ok(external_dependencies) => {
                         let mut snapshot = turborepo_rayon_compat::block_in_place(|| {
                             javascript::resolve_dependencies(
+                                self.repo_root,
                                 &knowledge,
                                 std::mem::take(&mut native_external_resolutions),
                                 lockfile.as_ref(),
@@ -2038,6 +2204,7 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
             external_declarations: std::sync::OnceLock::new(),
             relationship_projections: std::sync::OnceLock::new(),
             external_resolution: std::sync::Mutex::new(external_resolution),
+            external_package_identities: std::sync::OnceLock::new(),
             external_dep_to_internal_dependents: std::sync::OnceLock::new(),
             root_internal_dependencies: std::sync::OnceLock::new(),
             native_task_knowledge,
@@ -2238,6 +2405,113 @@ mod test {
         }
     }
 
+    #[tokio::test]
+    async fn missing_bun_patch_fails_with_external_resolution_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let manifest = root.join_component("package.json");
+        std::fs::write(
+            &manifest,
+            r#"{"name":"root","dependencies":{"foo":"1.0.0"}}"#,
+        )
+        .unwrap();
+        let lockfile: turborepo_lockfiles::BunLockfile = r#"{
+            "lockfileVersion": 1,
+            "workspaces": { "": { "name": "root" } },
+            "packages": { "foo": ["foo@1.0.0", "", {}, "sha512-foo"] },
+            "patchedDependencies": { "foo@1.0.0": "missing.patch" }
+        }"#
+        .parse()
+        .unwrap();
+        let error = PackageGraph::builder(root, PackageJson::load(&manifest).unwrap())
+            .with_package_manager(PackageManager::Bun)
+            .with_package_discovery(ManagerDiscovery(PackageManager::Bun))
+            .with_package_jsons(Some(HashMap::new()))
+            .with_lockfile(Some(Box::new(lockfile)))
+            .build()
+            .await
+            .unwrap_err();
+        let Error::Discovery(discovery::Error::Failed(source)) = &error else {
+            panic!("expected a discovery failure, got {error}");
+        };
+        assert!(
+            matches!(source.downcast_ref::<Error>(), Some(Error::ExternalResolution(message))
+                if message.contains("missing.patch") && message.contains("foo@1.0.0")),
+            "{error}"
+        );
+    }
+
+    // npm lets an `optionalDependencies` entry override a same-named
+    // `dependencies` entry, so the workspace declaration it shadows must not
+    // keep the installed registry package out of the external resolution.
+    #[tokio::test]
+    async fn optional_override_resolves_the_installed_external_package() {
+        let root =
+            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
+        let manifest = |value: serde_json::Value| PackageJson::from_value(value).unwrap();
+
+        let package_jsons = HashMap::from([
+            (
+                root.join_components(&["packages", "app", "package.json"]),
+                manifest(serde_json::json!({
+                    "name": "app",
+                    "version": "1.0.0",
+                    "dependencies": { "lib": "workspace:*" },
+                    "optionalDependencies": { "lib": "npm:external-lib@^1.0.0" }
+                })),
+            ),
+            (
+                root.join_components(&["packages", "lib", "package.json"]),
+                manifest(serde_json::json!({ "name": "lib", "version": "1.0.0" })),
+            ),
+        ]);
+        // npm installs the optional override, so `lib` under `node_modules` is
+        // the registry package the lockfile pins, not the workspace link.
+        let lockfile = turborepo_lockfiles::NpmLockfile::load(
+            br#"{
+                "name": "root",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "requires": true,
+                "packages": {
+                    "": { "name": "root", "version": "1.0.0", "workspaces": ["packages/*"] },
+                    "node_modules/app": { "resolved": "packages/app", "link": true },
+                    "packages/app": { "name": "app", "version": "1.0.0" },
+                    "packages/lib": { "name": "lib", "version": "1.0.0" },
+                    "node_modules/lib": {
+                        "name": "external-lib",
+                        "version": "1.2.0",
+                        "resolved": "https://registry.npmjs.org/external-lib/-/external-lib-1.2.0.tgz",
+                        "dependencies": { "transitive": "^1.0.0" }
+                    },
+                    "node_modules/transitive": {
+                        "version": "1.0.0",
+                        "resolved": "https://registry.npmjs.org/transitive/-/transitive-1.0.0.tgz"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let graph =
+            PackageGraphBuilder::new(&root, manifest(serde_json::json!({ "name": "root" })))
+                .with_single_package_mode(false)
+                .with_package_discovery(MockDiscovery)
+                .with_package_jsons(Some(package_jsons))
+                .with_lockfile(Some(Box::new(lockfile)))
+                .build()
+                .await
+                .unwrap();
+
+        let mut identities: Vec<&str> = graph
+            .external_package_identities()
+            .iter()
+            .map(|identity| identity.display_name())
+            .collect();
+        identities.sort_unstable();
+        assert_eq!(identities, vec!["external-lib@1.2.0", "transitive@1.0.0"]);
+    }
+
     struct RootObservingContributor {
         id: ToolchainId,
         roots: Vec<WorkspaceRoot>,
@@ -2350,6 +2624,8 @@ mod test {
         full_packages: Vec<DiscoveredPackage>,
         inventory_calls: Arc<AtomicUsize>,
         full_calls: Arc<AtomicUsize>,
+        prefetch_calls: Arc<AtomicUsize>,
+        inventory_fails: bool,
     }
 
     impl LazyContributor {
@@ -2375,6 +2651,8 @@ mod test {
                 full_packages,
                 inventory_calls: Arc::new(AtomicUsize::new(0)),
                 full_calls: Arc::new(AtomicUsize::new(0)),
+                prefetch_calls: Arc::new(AtomicUsize::new(0)),
+                inventory_fails: false,
             }
         }
 
@@ -2413,11 +2691,21 @@ mod test {
             })
         }
 
+        fn prefetch_packages(&self) {
+            self.prefetch_calls.fetch_add(1, Ordering::SeqCst);
+        }
+
         fn discover_package_scopes(&self) -> DiscoverPackageScopesFuture<'_> {
             self.inventory_calls.fetch_add(1, Ordering::SeqCst);
             let scopes = self.scopes.clone();
             let root = self.root.clone();
+            let fails = self.inventory_fails;
             Box::pin(async move {
+                if fails {
+                    return Err(crate::toolchain::Error::Failed(
+                        "malformed native manifest".into(),
+                    ));
+                }
                 Ok(DiscoveredPackageScopes::new(
                     scopes,
                     vec![WorkspaceRoot::new("lazy", root)],
@@ -2557,6 +2845,38 @@ mod test {
     }
 
     #[tokio::test]
+    async fn shared_names_survive_partial_and_full_loading() {
+        let root =
+            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
+        let mut builder = PackageGraphBuilder::new(&root, PackageJson::default())
+            .with_package_discovery(MockDiscovery);
+        let owners = [ToolchainId::GO, ToolchainId::PYTHON, ToolchainId::RUST];
+        for id in &owners {
+            let dir = root.join_components(&[id.as_str()]);
+            builder = builder.with_contributor(Arc::new(LazyContributor::new(
+                id.clone(),
+                &dir,
+                &["vercel-blob"],
+                vec![LazyContributor::native_package(&dir, "vercel-blob")],
+            )));
+        }
+        let (mut graph, mut plan) = builder.build_lazy().await.unwrap().into_parts();
+        for id in &owners {
+            let name = PackageName::from(format!("{id}:vercel-blob"));
+            assert_eq!(graph.unloaded_scope_owner(&name), Some(id));
+            graph = Arc::new(plan.load(&HashSet::from([id.clone()])).await.unwrap());
+            assert!(
+                graph
+                    .package_task_context(&name)
+                    .unwrap()
+                    .native_tasks()
+                    .registers("vercel-blob-check")
+            );
+        }
+        assert!(!graph.has_unloaded_scopes());
+    }
+
+    #[tokio::test]
     async fn lazy_build_inventories_scopes_without_full_discovery() {
         let root =
             AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
@@ -2602,6 +2922,45 @@ mod test {
             graph.package_toolchain(&native),
             Some(&ToolchainId::new("lazy-native"))
         );
+    }
+
+    #[tokio::test]
+    async fn lazy_prefetch_waits_for_a_successful_non_empty_inventory() {
+        let root =
+            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
+        // (scope names, inventory fails, prefetch requested, expected prefetches)
+        let cases: [(&[&str], bool, bool, usize); 4] = [
+            (&["native-pkg"], false, true, 1),
+            (&["native-pkg"], false, false, 0),
+            // Static analysis found nothing to own: no toolchain subprocess.
+            (&[], false, true, 0),
+            // Static analysis rejected the workspace: no toolchain subprocess.
+            (&["native-pkg"], true, true, 0),
+        ];
+        for (scope_names, inventory_fails, prefetch, expected) in cases {
+            let mut contributor = LazyContributor::new(
+                ToolchainId::new("lazy-native"),
+                &root,
+                scope_names,
+                Vec::new(),
+            );
+            contributor.inventory_fails = inventory_fails;
+            let (inventory_calls, prefetch_calls, full_calls) = (
+                contributor.inventory_calls.clone(),
+                contributor.prefetch_calls.clone(),
+                contributor.full_calls.clone(),
+            );
+            let result = PackageGraphBuilder::new(&root, PackageJson::default())
+                .with_package_discovery(MockDiscovery)
+                .with_contributor(Arc::new(contributor))
+                .with_contributor_prefetch(prefetch)
+                .build_lazy()
+                .await;
+            assert_eq!(result.is_err(), inventory_fails);
+            assert_eq!(inventory_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(prefetch_calls.load(Ordering::SeqCst), expected);
+            assert_eq!(full_calls.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]

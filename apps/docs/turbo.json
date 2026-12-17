@@ -6,9 +6,7 @@
       "env": [
         "TINYBIRD_TIME_SAVED_TOKEN",
         "ENABLE_EXPERIMENTAL_COREPACK",
-        "OG_IMAGE_SECRET",
-        "UPSTASH_REDIS_REST_URL",
-        "UPSTASH_REDIS_REST_TOKEN"
+        "OG_IMAGE_SECRET"
       ],
       "inputs": ["$TURBO_DEFAULT$", "content/**"],
       "outputs": [".next/**", "!.next/cache/**", "!.next/dev/**"],
@@ -44,11 +42,13 @@
         "content/**/*.mdx",
         "$TURBO_ROOT$/docs/link-checker/src/**"
       ],
-      "cache": false
+      "cache": false,
+      "tags": ["ci"]
     },
     "check-types": {
       "dependsOn": ["collect-examples-data", "check-types:mdx"],
-      "command": ["pnpm", "exec", "tsc", "--noEmit"]
+      "command": ["pnpm", "exec", "tsc", "--noEmit"],
+      "tags": ["ci"]
     },
     "check-types:next": {
       "cache": false,
@@ -68,7 +68,8 @@
         "--experimental-strip-types",
         "scripts/generate-openapi-docs.ts",
         "--check"
-      ]
+      ],
+      "tags": ["ci"]
     },
     "generate:openapi": {
       "cache": false,

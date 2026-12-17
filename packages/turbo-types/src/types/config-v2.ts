@@ -6,6 +6,18 @@ export type OutputLogs =
   | "errors-only";
 export type EnvMode = "loose" | "strict";
 export type UI = "tui" | "stream" | "stream-with-experimental-timestamps";
+export type ToolPolicy = "managed" | "skip";
+export type DependencyPolicy = "locked" | "skip";
+export type ArtifactPlatform =
+  | "macos-x64"
+  | "macos-arm64"
+  | "linux-x64-gnu"
+  | "linux-arm64-gnu"
+  | "linux-x64-musl"
+  | "linux-arm64-musl"
+  | "windows-x64"
+  | "windows-arm64";
+export type ArtifactFormat = "binary" | "tar" | "tar-gz" | "tar-xz" | "zip";
 /**
  * This is a relative Unix-style path (e.g. `./src/index.ts` or `src/index.ts`).  Absolute paths (e.g. `/tmp/foo`) are not valid.
  */
@@ -71,9 +83,9 @@ export interface RootSchema extends BaseSchema {
 
   /**
    * Controls whether turbo maintains a root AGENTS.md block for AI agents.
-   * Set to false to opt out of future automatic updates.
+   * Set to true to opt in to future automatic updates.
    *
-   * @defaultValue `true`
+   * @defaultValue `false`
    */
   agentGuidance?: boolean;
 
@@ -241,9 +253,24 @@ export interface RootSchema extends BaseSchema {
    * @defaultValue `{}`
    */
   futureFlags?: FutureFlags;
+
+  /**
+   * Repository policy for `turbo setup`. Only allowed in the root turbo.json
+   * and requires `futureFlags.experimentalSetup`.
+   */
+  setup?: SetupPolicy;
 }
 
 export interface FutureFlags {
+  /**
+   * Include file executable permissions in task hashes. Disabled by default.
+   * Enabling this flag changes all task hashes. On Unix, any executable bit
+   * marks a regular file as executable. On Windows, files are non-executable.
+   * Symlink permissions and other permission bits do not affect hashes.
+   *
+   * @defaultValue `false`
+   */
+  hashFilePermissions?: boolean;
   /**
    * When using `outputLogs: "errors-only"`, show task hashes when tasks
    * complete successfully. This provides visibility into which tasks are
@@ -525,6 +552,161 @@ export interface GlobalConfig {
    * @defaultValue `false`
    */
   noUpdateNotifier?: boolean;
+}
+
+export interface SetupPolicy {
+  /**
+   * How `turbo setup` prepares tools for every toolchain.
+   *
+   * - `"managed"`: Provision the locked version for this repository.
+   * - `"skip"`: Neither provision nor verify the tool, which also skips the toolchain's dependencies.
+   *
+   * Without `setup`, `turbo setup` infers what to prepare from native
+   * declaration files, and detected tools are managed. Toolchain keys
+   * override root values.
+   */
+  tools?: ToolPolicy;
+
+  /**
+   * How `turbo setup` prepares dependencies for every toolchain.
+   *
+   * - `"locked"`: Install from the committed ecosystem lockfile without changing it.
+   * - `"skip"`: Do not install dependencies.
+   */
+  dependencies?: DependencyPolicy;
+
+  /** Setup policy for the JavaScript toolchain. */
+  javascript?: ToolchainSetupPolicy;
+
+  /** Setup policy for the Rust toolchain. Requires `futureFlags.experimentalCargoWorkspaces`. */
+  rust?: ToolchainSetupPolicy;
+
+  /** Setup policy for the Python toolchain. Requires `futureFlags.experimentalPythonWorkspaces`. */
+  python?: ToolchainSetupPolicy;
+
+  /** Setup policy for the Go toolchain. Requires `futureFlags.experimentalGoWorkspaces`. */
+  go?: ToolchainSetupPolicy;
+
+  /**
+   * The registries that `turbo setup` asks where an additional tool comes
+   * from, in order. Without it, only `"aqua"` is asked. Leave `"aqua"` out to
+   * block it.
+   */
+  registries?: SetupRegistry[];
+
+  /** Tools that no built-in adapter manages, keyed by tool ID. */
+  additionalTools?: Record<string, AdditionalTool>;
+
+  /**
+   * Credential-free HTTPS mirrors for setup downloads. `turbo.lock` keeps the
+   * official URLs, and environment variables override these values.
+   */
+  mirrors?: SetupMirrors;
+
+  /**
+   * Toolchain IDs in the order `turbo setup` installs their dependencies,
+   * one at a time. Without it, every toolchain's installer runs at the same
+   * time. Set it when one ecosystem's install needs another's dependencies,
+   * such as a Python build hook that runs npm.
+   *
+   * It must list each of the repository's toolchains exactly once; a
+   * missing, unknown, or repeated toolchain is an error.
+   */
+  dependencyInstallOrder?: string[];
+}
+
+export interface SetupMirrors {
+  /** Replaces `https://nodejs.org/dist` for Node.js release metadata and archives. */
+  node?: string;
+
+  /** Replaces `https://registry.npmjs.org` for npm, pnpm, and Yarn packages. */
+  npmRegistry?: string;
+
+  /** Replaces the `https://github.com` origin for Bun releases, keeping official paths. */
+  bun?: string;
+
+  /** Replaces the `https://releases.astral.sh` origin for uv, keeping official paths. */
+  uv?: string;
+
+  /** Replaces the `https://releases.astral.sh` origin for CPython, keeping official paths. */
+  python?: string;
+
+  /** Replaces `https://go.dev` and `https://dl.google.com` for Go, keeping official paths. */
+  go?: string;
+
+  /** Replaces the `https://static.rust-lang.org` origin for rustup and Rust, keeping official paths. */
+  rust?: string;
+}
+
+/**
+ * A registry that `turbo setup` asks where an additional tool comes from.
+ * `"aqua"` is the registry built into `turbo`. An object is a registry file
+ * in the repository.
+ */
+export type SetupRegistry = "aqua" | SetupRegistryDeclaration;
+
+export interface SetupRegistryDeclaration {
+  /**
+   * The name that `from` and `turbo.lock` use for this registry: a lowercase
+   * letter, then lowercase letters, digits, `-`, or `_`. It cannot be `aqua`.
+   */
+  name: string;
+
+  /**
+   * The registry file, as a path relative to the repository root that ends in
+   * `.yaml` or `.yml`.
+   */
+  path: string;
+}
+
+/**
+ * A tool that `turbo setup` installs. A string is the exact version of a tool
+ * that a registry knows by its tool ID.
+ */
+export type AdditionalTool = string | AdditionalToolDeclaration;
+
+export interface AdditionalToolDeclaration {
+  /** The exact version of the tool. Ranges and channels are not allowed. */
+  version: string;
+
+  /**
+   * The registry entry that provides the downloads, as a registry from
+   * `setup.registries`, `:`, and a package ID, such as `aqua:jj-vcs/jj`.
+   * Without `from` and `artifacts`, the registries are asked for the tool ID
+   * in order. Not allowed with `artifacts`.
+   */
+  from?: string;
+
+  /**
+   * Artifacts keyed by platform. Platforms without an artifact are
+   * unsupported. Not allowed with `from`.
+   */
+  artifacts?: Partial<Record<ArtifactPlatform, AdditionalToolArtifact>>;
+}
+
+export interface AdditionalToolArtifact {
+  /** HTTPS download URL without credentials, a query, or a fragment. */
+  url: string;
+
+  /** Lowercase hex SHA-256 digest of the downloaded bytes. */
+  sha256: string;
+
+  /** `binary` for a single executable file, or the archive format. */
+  format: ArtifactFormat;
+
+  /** The single top-level archive directory. Omit it for archives without one. */
+  rootPrefix?: string;
+
+  /** Executable names mapped to paths relative to `rootPrefix` or the archive top level. */
+  executables: Record<string, string>;
+}
+
+export interface ToolchainSetupPolicy {
+  /** How `turbo setup` prepares this toolchain's tools. */
+  tools?: ToolPolicy;
+
+  /** How `turbo setup` prepares this toolchain's dependencies. */
+  dependencies?: DependencyPolicy;
 }
 
 export interface StartupInput {

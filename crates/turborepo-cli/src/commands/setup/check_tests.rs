@@ -3,11 +3,11 @@ use std::{os::unix::fs::MetadataExt, path::Path, time::SystemTime};
 use super::*;
 
 #[derive(Debug, PartialEq, Eq)]
-struct Entry(PathBuf, u32, SystemTime, Vec<u8>, Option<PathBuf>);
+pub(super) struct Entry(PathBuf, u32, SystemTime, Vec<u8>, Option<PathBuf>);
 
 // All owned files, including the Git index, ignored generations, links,
 // directories and synthetic user/system state. No host inputs or exclusions.
-fn snapshot(root: &Path) -> Vec<Entry> {
+pub(super) fn snapshot(root: &Path) -> Vec<Entry> {
     fn visit(path: &Path, entries: &mut Vec<Entry>) {
         let metadata = fs::symlink_metadata(path).unwrap();
         let link = metadata.file_type().is_symlink();
@@ -38,13 +38,15 @@ fn snapshot(root: &Path) -> Vec<Entry> {
     entries
 }
 
-const CHECK: &[&str] = &["--check", "--tools-only"];
+pub(super) const CHECK: &[&str] = &["--check", "--tools-only"];
 impl Fixture {
-    fn check(&self, flags: &[&str]) -> Result<i32, Error> {
+    pub(super) fn check(&self, flags: &[&str]) -> Result<i32, Error> {
         let before = snapshot(self.owned.root().parent().unwrap());
         let args = self.args(flags);
         let result = crate::cli::dispatch_setup(&args, |args, setup| {
-            run_with_policy(args, setup, None, || {
+            // An unreachable origin: check never downloads.
+            let transports = self.transports("http://127.0.0.1:1");
+            run_with_policy(args, setup, Some(transports), self.git.clone(), || {
                 Ok(self
                     .owned
                     .policy_at(&self.owned.root().join("apps/web/src"))?)
@@ -55,16 +57,45 @@ impl Fixture {
         self.no_execution();
         result
     }
-    fn install(&self, upstream: &Upstream) {
-        assert!(
-            std::process::Command::new("git")
-                .current_dir(self.owned.root())
-                .args(["add", "."])
-                .status()
-                .unwrap()
-                .success()
-        );
+    pub(super) fn install(&self, upstream: &Upstream) {
         assert_eq!(self.run(upstream, FROZEN).unwrap(), 0);
+    }
+}
+
+/// Any installed manager shares Node/pnpm's read-only check failures: a
+/// damaged tree, a switched manager, an edited lock, and missing inventory.
+pub(super) fn assert_manager_check_failures(
+    installed: impl Fn() -> (Fixture, LoopbackServer),
+    id: &str,
+    switched: &str,
+) {
+    for case in 0..4 {
+        let (f, u) = installed();
+        assert_eq!(f.run(&u, FROZEN).unwrap(), 0);
+        let hits = u.hits();
+        let root = f.owned.root();
+        let current = Installed::open(&f.owned).current().unwrap().unwrap();
+        match case {
+            0 => fs::write(current.tree(id).join("extra"), "x").unwrap(),
+            1 => fs::write(
+                root.join("package.json"),
+                json!({ "packageManager": switched }).to_string(),
+            )
+            .unwrap(),
+            2 => {
+                let mut lock: Value =
+                    serde_json::from_slice(&fs::read(root.join("turbo.lock")).unwrap()).unwrap();
+                lock["tools"][id]["version"] = json!("9.9.9");
+                fs::write(root.join("turbo.lock"), lock.to_string()).unwrap();
+            }
+            _ => fs::remove_dir_all(current.bin.parent().unwrap()).unwrap(),
+        }
+        let error = f.check(CHECK).unwrap_err().to_string();
+        assert!(
+            error.contains("turbo setup") || error.contains("lock"),
+            "{id} case {case}: {error}"
+        );
+        assert_eq!(u.hits(), hits);
     }
 }
 
@@ -74,9 +105,9 @@ fn install_repeat_and_check_all_readonly_modes_without_traffic_or_locks() {
     let u = Upstream::new(&f, false, None);
     assert!(matches!(
         f.check(CHECK),
-        Err(Error::Activation(
-            turborepo_setup::activation::Error::MissingInventory
-        ))
+        Err(Error::Install(turborepo_tool_install::Error::NotInstalled(
+            _
+        )))
     ));
     assert_eq!(u.hits(), 0);
     f.install(&u);
@@ -92,9 +123,9 @@ fn install_repeat_and_check_all_readonly_modes_without_traffic_or_locks() {
         assert_eq!(f.check(flags).unwrap(), 0);
     }
     assert_eq!(u.hits(), 3);
-    let sources = turborepo_setup::lock::Snapshot::capture(f.owned.root()).unwrap();
+    let sources = f.sources().unwrap();
     let writer = sources.guard().unwrap();
-    let store = turborepo_tool_install::Store::open(f.owned.root()).unwrap();
+    let store = Installed::open(&f.owned);
     // Held by another transaction. Check must neither wait for nor take locks.
     std::thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::channel();
@@ -115,13 +146,14 @@ fn check_damage_declaration_inventory_and_lock_drift_are_actionable_readonly_fai
         let mut f = Fixture::new();
         let u = Upstream::new(&f, false, None);
         f.install(&u);
-        let current = turborepo_tool_install::Store::inspect(f.owned.root())
-            .unwrap()
-            .unwrap();
+        let current = Installed::open(&f.owned).current().unwrap().unwrap();
         match case {
-            0 => fs::remove_file(f.owned.root().join(".turbo/tools/manifest.json")).unwrap(),
-            1 => fs::write(current.bin.join("../tools/node/resource"), "damage").unwrap(),
-            2 => fs::remove_file(current.bin.join("../tools/pnpm/dist/resource")).unwrap(),
+            0 => fs::remove_dir_all(current.bin.parent().unwrap()).unwrap(),
+            1 => turborepo_setup::test_support::damage(
+                &current.tree("node").join("resource"),
+                "damage",
+            ),
+            2 => fs::remove_file(current.tree("pnpm").join("dist/resource")).unwrap(),
             3 => fs::write(f.owned.root().join(".nvmrc"), "26.0.0").unwrap(),
             4 => {
                 f.lock["tools"]["pnpm"]["version"] = json!("11.0.0");
@@ -144,8 +176,11 @@ fn check_damage_declaration_inventory_and_lock_drift_are_actionable_readonly_fai
             .unwrap(),
             _ => {
                 fs::remove_file(current.bin.join("node")).unwrap();
-                std::os::unix::fs::symlink("../tools/pnpm/bin/pnpm.cjs", current.bin.join("node"))
-                    .unwrap();
+                std::os::unix::fs::symlink(
+                    current.tree("pnpm").join("bin/pnpm.cjs"),
+                    current.bin.join("node"),
+                )
+                .unwrap();
             }
         }
         let error = f.check(CHECK).unwrap_err().to_string();
@@ -159,7 +194,7 @@ fn check_damage_declaration_inventory_and_lock_drift_are_actionable_readonly_fai
 
 #[test]
 fn check_unsupported_policy_and_adapters_fail_without_mutation_or_traffic() {
-    for case in 0..7 {
+    for case in 0..5 {
         let mut f = Fixture::new();
         let u = Upstream::new(&f, false, None);
         match case {
@@ -169,13 +204,11 @@ fn check_unsupported_policy_and_adapters_fail_without_mutation_or_traffic() {
                 r#"{"futureFlags":{"experimentalSetup":true},"setup":{}}"#,
             )
             .unwrap(),
-            2 => fs::write(f.owned.root().join("apps/web/.npmrc"), "").unwrap(),
-            3 => fs::write(f.owned.home().join(".npmrc"), "").unwrap(),
-            4 => {
+            2 => {
                 f.lock["tools"]["node"]["adapter"] = json!("generic-download");
                 f.save();
             }
-            5 => {
+            3 => {
                 fs::write(f.owned.root().join("turbo.json"), r#"{"futureFlags":{"experimentalSetup":true,"experimentalCargoWorkspaces":true}}"#).unwrap();
                 fs::write(f.owned.root().join("Cargo.toml"), "not probed").unwrap();
             }
@@ -220,7 +253,8 @@ fn check_revalidates_captured_discovery_sources_and_policy_before_success() {
         let mut after_edit = None;
         let result = crate::cli::dispatch_setup(&args, |args, setup| {
             let after_edit = std::cell::RefCell::new(&mut after_edit);
-            run_with_policy(args, setup, None, || {
+            let transports = f.transports("http://127.0.0.1:1");
+            run_with_policy(args, setup, Some(transports), f.git.clone(), || {
                 calls.set(calls.get() + 1);
                 if calls.get() == 2 {
                     let (path, contents) = match case {
@@ -236,7 +270,7 @@ fn check_revalidates_captured_discovery_sources_and_policy_before_success() {
                             f.owned.root().join("apps/web/.git"),
                             "gitdir: /not-probed".into(),
                         ),
-                        6 => (f.owned.home().join(".npmrc"), "".into()),
+                        6 => (f.owned.root().join("turbo.json"), UNSUPPORTED_SETUP.into()),
                         7 => (
                             f.owned.root().join("turbo.json"),
                             r#"{"futureFlags":{"experimentalSetup":true},"setup":{}}"#.into(),

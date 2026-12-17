@@ -36,7 +36,9 @@
 //!   workspace-file rewriting, patches) remains on its native path rather than
 //!   the immutable prune-knowledge path.
 
-use std::{borrow::Cow, ffi::OsString, fmt, future::Future, pin::Pin, sync::Arc};
+use std::{
+    borrow::Cow, collections::HashMap, ffi::OsString, fmt, future::Future, pin::Pin, sync::Arc,
+};
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_errors::Spanned;
@@ -50,6 +52,10 @@ use crate::{
     prune_knowledge::PruneDomain,
     relationships::Relationship,
 };
+
+/// Below this many workspaces, JavaScript discovery parses `package.json`
+/// manifests on the calling thread instead of the rayon pool.
+const PARALLEL_MANIFEST_PARSE_MIN_WORKSPACES: usize = 32;
 
 /// Identifies a toolchain: the language ecosystem a package belongs to.
 ///
@@ -100,6 +106,26 @@ impl Default for ToolchainId {
 impl fmt::Display for ToolchainId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// Whether a task namespace inherits the root JavaScript package's dependency
+/// closure (its internal packages and its external lockfile closure) as
+/// implied dependencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RootDependencyInputs {
+    Inherited,
+    NotInherited,
+}
+
+impl RootDependencyInputs {
+    pub fn for_namespace(is_root_namespace: bool, toolchain: Option<&ToolchainId>) -> Self {
+        match toolchain {
+            _ if is_root_namespace => Self::Inherited,
+            None => Self::Inherited,
+            Some(id) if *id == ToolchainId::JAVASCRIPT => Self::Inherited,
+            Some(_) => Self::NotInherited,
+        }
     }
 }
 
@@ -197,6 +223,28 @@ pub type DiscoveredPackagesParts = (
 );
 
 impl DiscoveredPackages {
+    /// Translate repository references only. Native command arguments, external
+    /// dependency identities and lockfile contents keep their original names.
+    pub(crate) fn qualify_names(&mut self, names: &HashMap<String, String>) {
+        for package in &mut self.packages {
+            if let Some(name) = package.name.as_mut()
+                && let Some(identity) = names.get(name)
+            {
+                name.clone_from(identity);
+                package.descriptor.name = Some(Spanned::new(identity.clone()));
+            }
+            for edge in package.native_relationships.iter_mut().flatten() {
+                edge.qualify_target(names);
+            }
+        }
+        for domain in &mut self.external_resolutions {
+            domain.qualify_members(names);
+        }
+        for domain in &mut self.prune_domains {
+            *domain = crate::prune_knowledge::qualified_domain(domain.clone(), names);
+        }
+    }
+
     pub fn new(packages: Vec<DiscoveredPackage>, workspace_roots: Vec<WorkspaceRoot>) -> Self {
         Self {
             packages,
@@ -434,6 +482,16 @@ pub struct DiscoveredPackageScopes {
 pub type DiscoveredPackageScopesParts = (Vec<DiscoveredPackageScope>, Vec<WorkspaceRoot>);
 
 impl DiscoveredPackageScopes {
+    pub(crate) fn qualify_names(&mut self, names: &HashMap<String, String>) {
+        for scope in &mut self.scopes {
+            if let Some(name) = scope.name.as_mut()
+                && let Some(identity) = names.get(name)
+            {
+                name.clone_from(identity);
+            }
+        }
+    }
+
     pub fn new(scopes: Vec<DiscoveredPackageScope>, workspace_roots: Vec<WorkspaceRoot>) -> Self {
         Self {
             scopes,
@@ -539,6 +597,19 @@ pub trait RepositoryContributor: Send + Sync {
     /// Discover this contributor's packages/scopes and native workspace roots
     /// in one observation envelope.
     fn discover_packages(&self) -> DiscoverPackagesFuture<'_>;
+
+    /// Hint that [`RepositoryContributor::discover_packages`] will be
+    /// requested, so toolchain subprocesses may start in the background and
+    /// overlap other construction work.
+    ///
+    /// Core only issues this hint when the run will load every owner, and
+    /// only after [`RepositoryContributor::discover_package_scopes`] for this
+    /// contributor has succeeded with at least one scope. Static analysis
+    /// always decides eligibility first; a repository the inventory rejects
+    /// or finds empty never starts a toolchain subprocess through this hint.
+    /// Prefetching MUST NOT change any observable result: errors, warnings,
+    /// and facts are still produced by `discover_packages`. Default: no-op.
+    fn prefetch_packages(&self) {}
 
     /// Cheap, subprocess-free inventory of the scopes this contributor owns.
     ///
@@ -717,6 +788,23 @@ pub struct DerivedTaskIO {
     pub outputs: DerivedOutputs,
 }
 
+/// Input globs covering the sources of a directory a toolchain task reads
+/// besides its own package, such as a local dependency.
+///
+/// Explicit input globs hash the filesystem (unlike default hashing, which is
+/// git-index based), so files written by Git, Turborepo, and JavaScript
+/// package managers inside the directory are excluded. Otherwise a
+/// dependency's task logs or `node_modules` would change its dependents'
+/// hashes.
+pub(crate) fn directory_source_globs(directory: &str) -> [String; 4] {
+    [
+        format!("{directory}/**"),
+        format!("!{directory}/.git/**"),
+        format!("!{directory}/.turbo/**"),
+        format!("!{directory}/**/node_modules/**"),
+    ]
+}
+
 /// The JavaScript contributor: packages discovered from `package.json`
 /// manifests.
 ///
@@ -819,7 +907,7 @@ fn npm_direct_command(
 #[cfg(windows)]
 fn pnpm_direct_command(
     package_manager_binary: &std::path::Path,
-) -> Option<(std::path::PathBuf, OsString)> {
+) -> Option<(std::path::PathBuf, Vec<OsString>)> {
     if !package_manager_binary
         .file_name()?
         .to_str()?
@@ -829,6 +917,19 @@ fn pnpm_direct_command(
     }
 
     let bin_dir = package_manager_binary.parent()?;
+    // npm installs pnpm next to its shim. Prefer the native executable so
+    // Ctrl+C does not leave cmd.exe waiting at its batch termination prompt.
+    let pnpm_exe = bin_dir.join("node_modules").join("pnpm").join("pnpm.exe");
+    // Match the full template to preserve Corepack and custom launcher behavior.
+    if pnpm_exe.is_file()
+        && std::fs::read_to_string(package_manager_binary).is_ok_and(|shim| {
+            shim.lines()
+                .eq(include_str!("fixtures/pnpm-native.cmd").lines())
+        })
+    {
+        return Some((pnpm_exe, Vec::new()));
+    }
+
     let node = bin_dir.join("node.exe");
     let pnpm_cli = bin_dir
         .parent()?
@@ -837,7 +938,40 @@ fn pnpm_direct_command(
         .join("bin")
         .join("pnpm.mjs");
 
-    (node.is_file() && pnpm_cli.is_file()).then(|| (node, pnpm_cli.into_os_string()))
+    (node.is_file() && pnpm_cli.is_file()).then(|| (node, vec![pnpm_cli.into_os_string()]))
+}
+
+/// The program and leading arguments of a `.cmd` file that only forwards its
+/// arguments to files, as `turbo setup` writes one for each package manager:
+///
+/// ```text
+/// @"C:\store\trees\<tree>\root\node.exe" "C:\store\trees\<tree>\root\bin\pnpm.mjs" %*
+/// ```
+///
+/// Every word is the quoted absolute path of a file. `None` for every other
+/// file, so that cmd.exe still runs whatever this cannot read exactly. A
+/// literal argument is never read: task errors print the command, and a
+/// private shim can pass a credential.
+#[cfg(windows)]
+fn forwarded_command(
+    package_manager_binary: &std::path::Path,
+) -> Option<(std::path::PathBuf, Vec<std::path::PathBuf>)> {
+    let extension = package_manager_binary.extension()?.to_str()?;
+    if !extension.eq_ignore_ascii_case("cmd") {
+        return None;
+    }
+    let script = std::fs::read_to_string(package_manager_binary).ok()?;
+    let line = script.strip_suffix('\n').unwrap_or(&script);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let words = line.strip_prefix("@\"")?.strip_suffix("\" %*")?;
+    let mut files = words.split("\" \"").map(|word| {
+        let file = std::path::Path::new(word);
+        // cmd.exe expands `%` and `!` even between quotes.
+        let literal = !word.contains(['"', '%', '!', '\r', '\n']);
+        (literal && file.is_absolute() && file.is_file()).then(|| file.to_path_buf())
+    });
+    let program = files.next()??;
+    Some((program, files.collect::<Option<_>>()?))
 }
 
 #[cfg(windows)]
@@ -845,18 +979,39 @@ pub(crate) fn package_manager_command(
     package_manager: &PackageManager,
     package_manager_binary: &std::path::Path,
 ) -> (OsString, Vec<OsString>) {
-    if package_manager == &PackageManager::Npm
-        && let Some((node, npm_cli)) = npm_direct_command(package_manager_binary)
+    // A managed environment's bin has a forwarder to the package manager, not
+    // the package manager's own files.
+    let forwarded = forwarded_command(package_manager_binary);
+    let (binary, leading) = match &forwarded {
+        Some((program, args)) => (program.as_path(), args.as_slice()),
+        None => (package_manager_binary, [].as_slice()),
+    };
+
+    if leading.is_empty()
+        && package_manager == &PackageManager::Npm
+        && let Some((node, npm_cli)) = npm_direct_command(binary)
     {
         return (node.into_os_string(), vec![npm_cli]);
     }
 
-    if matches!(
-        package_manager,
-        PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9
-    ) && let Some((node, pnpm_cli)) = pnpm_direct_command(package_manager_binary)
+    if leading.is_empty()
+        && matches!(
+            package_manager,
+            PackageManager::Pnpm | PackageManager::Pnpm6 | PackageManager::Pnpm9
+        )
+        && let Some((program, args)) = pnpm_direct_command(binary)
     {
-        return (node.into_os_string(), vec![pnpm_cli]);
+        return (program.into_os_string(), args);
+    }
+
+    // Like `npm.cmd`, a forwarder would leave cmd.exe at its batch termination
+    // prompt after Ctrl+C. An executable that it names runs without cmd.exe.
+    let executable = binary
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"));
+    if forwarded.is_some() && executable {
+        let leading = leading.iter().map(OsString::from).collect();
+        return (binary.as_os_str().to_owned(), leading);
     }
 
     (package_manager_binary.as_os_str().to_owned(), Vec::new())
@@ -898,19 +1053,30 @@ impl<P: PackageDiscovery + Send + Sync> RepositoryContributor for JavaScriptCont
             let workspace_root =
                 WorkspaceRoot::new(package_manager.command(), self.repo_root.clone());
             // Parse manifests in parallel; manifest parsing dominates discovery
-            // time on large repositories.
+            // time on large repositories. A handful of manifests parse faster on
+            // the calling thread than fanned out across the rayon pool, where
+            // every woken worker also allocates in its own memory region.
             let _span = tracing::info_span!("manifest_parse").entered();
             let packages = turborepo_rayon_compat::block_in_place(|| {
-                use rayon::prelude::*;
-                response
-                    .workspaces
-                    .into_par_iter()
-                    .map(|workspace| {
-                        let (package_json, _) = workspace.into_paths();
-                        let descriptor = self.package_json_loader.load(&package_json)?;
-                        Ok(Self::package_from_json(package_json, descriptor))
-                    })
-                    .collect::<Result<Vec<_>, Error>>()
+                let parse = |workspace: discovery::WorkspaceData| -> Result<_, Error> {
+                    let (package_json, _) = workspace.into_paths();
+                    let descriptor = self.package_json_loader.load(&package_json)?;
+                    Ok(Self::package_from_json(package_json, descriptor))
+                };
+                if response.workspaces.len() < PARALLEL_MANIFEST_PARSE_MIN_WORKSPACES {
+                    response
+                        .workspaces
+                        .into_iter()
+                        .map(parse)
+                        .collect::<Result<Vec<_>, Error>>()
+                } else {
+                    use rayon::prelude::*;
+                    response
+                        .workspaces
+                        .into_par_iter()
+                        .map(parse)
+                        .collect::<Result<Vec<_>, Error>>()
+                }
             })?;
             Ok(DiscoveredPackages::new(packages, vec![workspace_root]))
         })
@@ -1232,6 +1398,120 @@ mod tests {
         assert!(args.is_empty());
     }
 
+    /// A managed environment on Windows: each tool's files in its own
+    /// directory, and a `bin` whose `.cmd` files forward to them.
+    #[cfg(windows)]
+    fn forwarder(
+        bin: &std::path::Path,
+        name: &str,
+        words: &[&std::path::Path],
+    ) -> std::path::PathBuf {
+        let words: Vec<_> = words
+            .iter()
+            .map(|word| format!("\"{}\"", word.display()))
+            .collect();
+        std::fs::create_dir_all(bin).unwrap();
+        let forwarder = bin.join(name);
+        std::fs::write(&forwarder, format!("@{} %*\r\n", words.join(" "))).unwrap();
+        forwarder
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_forwarder_to_npm_cmd_unwraps_to_node_and_npm_cli() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let tree = tempdir.path().join("trees").join("node").join("root");
+        let node = tree.join("node.exe");
+        let npm_cli = tree
+            .join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npm-cli.js");
+        std::fs::create_dir_all(npm_cli.parent().unwrap()).unwrap();
+        for file in [&tree.join("npm.cmd"), &node, &npm_cli] {
+            std::fs::write(file, "").unwrap();
+        }
+        let bin = tempdir.path().join("envs").join("env").join("bin");
+        let npm_cmd = forwarder(&bin, "npm.cmd", &[&tree.join("npm.cmd")]);
+        // The environment's `node.exe` is beside the forwarder, and npm's
+        // files are not.
+        std::fs::write(bin.join("node.exe"), "").unwrap();
+
+        let (program, args) = package_manager_command(&PackageManager::Npm, &npm_cmd);
+
+        assert_eq!(program, node.into_os_string());
+        assert_eq!(args, vec![npm_cli.into_os_string()]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_forwarder_to_an_executable_unwraps_to_its_command() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let bin = tempdir.path().join("envs").join("env").join("bin");
+        let node = tempdir.path().join("trees").join("node").join("node.exe");
+        let pnpm_cli = tempdir.path().join("trees").join("pnpm").join("pnpm.mjs");
+        let pnpm_exe = tempdir.path().join("trees").join("pnpm").join("pnpm.exe");
+        let yarn_js = tempdir.path().join("trees").join("yarn").join("yarn.js");
+        for file in [&node, &pnpm_cli, &pnpm_exe, &yarn_js] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "").unwrap();
+        }
+
+        // pnpm as a JavaScript entry point on the managed Node.js.
+        let pnpm_cmd = forwarder(&bin, "pnpm.cmd", &[&node, &pnpm_cli]);
+        let (program, args) = package_manager_command(&PackageManager::Pnpm, &pnpm_cmd);
+        assert_eq!(program, node.clone().into_os_string());
+        assert_eq!(args, vec![pnpm_cli.clone().into_os_string()]);
+
+        // Native pnpm.
+        let pnpm_cmd = forwarder(&bin, "pnpm.cmd", &[&pnpm_exe]);
+        let (program, args) = package_manager_command(&PackageManager::Pnpm, &pnpm_cmd);
+        assert_eq!(program, pnpm_exe.into_os_string());
+        assert!(args.is_empty());
+
+        // Every package manager, not only the ones with their own shims.
+        let yarn_cmd = forwarder(&bin, "yarn.cmd", &[&node, &yarn_js]);
+        let (program, args) = package_manager_command(&PackageManager::Berry, &yarn_cmd);
+        assert_eq!(program, node.into_os_string());
+        assert_eq!(args, vec![yarn_js.into_os_string()]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_cmd_file_that_does_more_than_forward_runs_as_it_is() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let node = tempdir.path().join("node.exe");
+        std::fs::write(&node, "").unwrap();
+        let node = node.display();
+        for script in [
+            // A literal argument, which could be a credential.
+            format!("@\"{node}\" \"--token=secret\" %*\r\n"),
+            format!("@\"{node}\" dlx %*\r\n"),
+            // A file that does not exist.
+            format!("@\"{node}\" \"{node}.missing\" %*\r\n"),
+            // cmd.exe would expand a variable.
+            "@\"%~dp0\\node.exe\" %*\r\n".to_owned(),
+            format!("@\"{node}\" \"%USERPROFILE%\\cli.js\" %*\r\n"),
+            // More than one command.
+            format!("@\"{node}\" %*\r\n@echo done\r\n"),
+            format!("@\"{node}\" & echo done %*\r\n"),
+            format!("@\"{node}\" > log.txt %*\r\n"),
+            // Arguments that it does not pass on.
+            format!("@\"{node}\"\r\n"),
+            // A program that cmd.exe would find on PATH.
+            "@\"node.exe\" %*\r\n".to_owned(),
+            "@node.exe %*\r\n".to_owned(),
+        ] {
+            let yarn_cmd = tempdir.path().join("yarn.cmd");
+            std::fs::write(&yarn_cmd, &script).unwrap();
+
+            let (program, args) = package_manager_command(&PackageManager::Berry, &yarn_cmd);
+
+            assert_eq!(program, yarn_cmd.into_os_string(), "{script}");
+            assert!(args.is_empty(), "{script}");
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn pnpm_cmd_unwraps_global_virtual_store_shim() {
@@ -1260,6 +1540,112 @@ mod tests {
 
         assert_eq!(program, node.into_os_string());
         assert_eq!(args, vec![pnpm_cli.into_os_string()]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pnpm_cmd_unwraps_npm_installation() {
+        for (package_manager, shim_name, with_node, line_ending) in [
+            (PackageManager::Pnpm, "pnpm.cmd", false, "\n"),
+            (PackageManager::Pnpm6, "pnpm.CMD", true, "\r\n"),
+            (PackageManager::Pnpm9, "pnpm.cmd", true, "\n"),
+            (PackageManager::Pnpm, "pnpm.CMD", false, "\r\n"),
+        ] {
+            let tempdir = tempfile::tempdir().unwrap();
+            let prefix = tempdir.path().join("First Last");
+            let pnpm_cmd = prefix.join(shim_name);
+            let pnpm_exe = prefix.join("node_modules").join("pnpm").join("pnpm.exe");
+            std::fs::create_dir_all(pnpm_exe.parent().unwrap()).unwrap();
+            // Generated by npm's cmd-shim 7.0.0 for pnpm.exe.
+            let shim = include_str!("fixtures/pnpm-native.cmd")
+                .replace("\r\n", "\n")
+                .replace('\n', line_ending);
+            std::fs::write(&pnpm_cmd, shim).unwrap();
+            std::fs::write(&pnpm_exe, "").unwrap();
+            if with_node {
+                std::fs::write(prefix.join("node.exe"), "").unwrap();
+            }
+
+            let (program, args) = package_manager_command(&package_manager, &pnpm_cmd);
+
+            assert_eq!(program, pnpm_exe.into_os_string());
+            assert!(args.is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pnpm_cmd_preserves_other_launchers_with_adjacent_executable() {
+        let npm_shim = include_str!("fixtures/pnpm-native.cmd");
+        for shim in [
+            include_str!("fixtures/pnpm-corepack.cmd").to_string(),
+            format!("{npm_shim}\necho additional behavior\n"),
+            npm_shim.replace("SET dp0=%~dp0", "SET dp0=C:\\other"),
+            npm_shim.replace("pnpm.exe", "another.exe"),
+            "@echo off\nrem node_modules\\pnpm\\pnpm.exe\ncustom-launcher %*\n".to_string(),
+        ] {
+            let tempdir = tempfile::tempdir().unwrap();
+            let pnpm_cmd = tempdir.path().join("pnpm.cmd");
+            let pnpm_exe = tempdir
+                .path()
+                .join("node_modules")
+                .join("pnpm")
+                .join("pnpm.exe");
+            std::fs::create_dir_all(pnpm_exe.parent().unwrap()).unwrap();
+            std::fs::write(&pnpm_cmd, shim).unwrap();
+            std::fs::write(&pnpm_exe, "").unwrap();
+
+            let (program, args) = package_manager_command(&PackageManager::Pnpm, &pnpm_cmd);
+
+            assert_eq!(program, pnpm_cmd.into_os_string());
+            assert!(args.is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pnpm_cmd_falls_back_when_native_shim_cannot_be_read() {
+        for unreadable in ["missing", "directory", "invalid utf8"] {
+            let tempdir = tempfile::tempdir().unwrap();
+            let pnpm_cmd = tempdir.path().join("pnpm.cmd");
+            let pnpm_exe = tempdir
+                .path()
+                .join("node_modules")
+                .join("pnpm")
+                .join("pnpm.exe");
+            std::fs::create_dir_all(pnpm_exe.parent().unwrap()).unwrap();
+            std::fs::write(&pnpm_exe, "").unwrap();
+            match unreadable {
+                "directory" => std::fs::create_dir(&pnpm_cmd).unwrap(),
+                "invalid utf8" => std::fs::write(&pnpm_cmd, [0xff]).unwrap(),
+                _ => {}
+            }
+            assert!(std::fs::read_to_string(&pnpm_cmd).is_err());
+
+            let (program, args) = package_manager_command(&PackageManager::Pnpm, &pnpm_cmd);
+
+            assert_eq!(program, pnpm_cmd.into_os_string());
+            assert!(args.is_empty());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pnpm_cmd_falls_back_when_npm_executable_is_a_directory() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let pnpm_cmd = tempdir.path().join("pnpm.cmd");
+        let pnpm_exe = tempdir
+            .path()
+            .join("node_modules")
+            .join("pnpm")
+            .join("pnpm.exe");
+        std::fs::write(&pnpm_cmd, include_str!("fixtures/pnpm-native.cmd")).unwrap();
+        std::fs::create_dir_all(&pnpm_exe).unwrap();
+
+        let (program, args) = package_manager_command(&PackageManager::Pnpm, &pnpm_cmd);
+
+        assert_eq!(program, pnpm_cmd.into_os_string());
+        assert!(args.is_empty());
     }
 
     #[cfg(windows)]

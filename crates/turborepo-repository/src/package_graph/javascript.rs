@@ -1,18 +1,23 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
-use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
+use turbopath::{
+    AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf, RelativeUnixPathBuf,
+};
 use turborepo_lockfiles::Lockfile;
 
-use super::{ExternalDependencyChange, PackageGraph, PackageName, ROOT_PKG_NAME, WorkspacePackage};
+use super::{
+    ExternalDependencyChange, PackageGraph, PackageName, ROOT_PKG_NAME, RootDependencyInputs,
+    WorkspacePackage,
+};
 use crate::{
     external_resolution::{
-        ExternalPackageIdentity, ExternalResolutionChanges, ExternalResolutionData,
-        ExternalResolutionDomain, ExternalResolutionGeneration, JAVASCRIPT_RESOLUTION_DOMAIN,
-        PackageResolution, ResolutionCompleteness, ResolutionUnavailableReason,
-        compare_resolution_data,
+        ExternalFileHashes, ExternalPackageIdentity, ExternalResolutionChanges,
+        ExternalResolutionData, ExternalResolutionDomain, ExternalResolutionGeneration,
+        JAVASCRIPT_RESOLUTION_DOMAIN, PackageResolution, ResolutionCompleteness,
+        ResolutionUnavailableReason, compare_resolution_data,
     },
     knowledge::{RelationshipKnowledge, RepositoryKnowledge},
     package_json::DependencyKind,
@@ -20,8 +25,6 @@ use crate::{
     toolchain::ToolchainId,
 };
 
-/// One JavaScript resolution snapshot. Both production paths create this
-/// exact generation-backed shape.
 pub(super) struct ResolutionSnapshot {
     pub generation: Arc<ExternalResolutionGeneration>,
     pub warning: Option<String>,
@@ -122,6 +125,7 @@ pub(super) fn unavailable_resolution(
 }
 
 pub(super) fn resolve_dependencies(
+    repo_root: &AbsoluteSystemPath,
     knowledge: &RepositoryKnowledge,
     mut domains: Vec<ExternalResolutionDomain>,
     lockfile: &dyn Lockfile,
@@ -129,13 +133,21 @@ pub(super) fn resolve_dependencies(
     ignore_missing_packages: bool,
     definition_source: AnchoredSystemPathBuf,
 ) -> Result<ResolutionSnapshot, String> {
-    let closures = match turborepo_lockfiles::all_transitive_closures_sorted(
+    let closures = match turborepo_lockfiles::all_transitive_closures_indexed(
         lockfile,
         external_dependencies,
         ignore_missing_packages,
     ) {
         Ok(closures) => closures,
         Err(error) => {
+            if (lockfile as &dyn std::any::Any).is::<turborepo_lockfiles::BunLockfile>()
+                && !lockfile
+                    .patches()
+                    .map_err(|error| error.to_string())?
+                    .is_empty()
+            {
+                return Err(format!("unable to resolve Bun patch file inputs: {error}"));
+            }
             let message = error.to_string();
             return unavailable_resolution(
                 knowledge,
@@ -147,96 +159,8 @@ pub(super) fn resolve_dependencies(
             );
         }
     };
-    // Workspaces sharing an identical external closure (common when a
-    // monorepo has many packages with the same dependencies) share one
-    // materialized identity list instead of each cloning every member's
-    // strings and re-reading its lockfile display name. Closure members
-    // are interned `Arc`s when the shared closure DP produced them, so an
-    // identical pointer sequence means an identical closure; formats that
-    // fall back to the legacy per-workspace walk produce distinct pointers
-    // and simply build their lists independently.
-    //
-    // The identity lists for the *distinct* closures are built in parallel:
-    // this is the bulk of resolution assembly on large monorepos (a string
-    // clone plus a lockfile `human_name` lookup per closure member). Raw
-    // pointers stay on the sequential bucketing side; only the borrowed
-    // closure slices cross into the parallel build.
-    use rayon::prelude::*;
-
-    let resolution_members = resolution_packages(knowledge);
-    let mut index_of: HashMap<Vec<*const turborepo_lockfiles::Package>, usize> = HashMap::new();
-    let mut distinct_closures: Vec<&[Arc<turborepo_lockfiles::Package>]> = Vec::new();
-    let mut plan: Vec<(&str, usize)> = Vec::with_capacity(resolution_members.len());
-    for &(identity, directory) in &resolution_members {
-        let members: &[Arc<turborepo_lockfiles::Package>] = closures
-            .get(directory.to_unix().as_str())
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let pointer_key: Vec<*const turborepo_lockfiles::Package> =
-            members.iter().map(Arc::as_ptr).collect();
-        let idx = *index_of.entry(pointer_key).or_insert_with(|| {
-            distinct_closures.push(members);
-            distinct_closures.len() - 1
-        });
-        plan.push((identity, idx));
-    }
-
-    // A shared dependency appears in many distinct closures. Intern one
-    // `ExternalPackageIdentity` per distinct package (the DP hands us the
-    // same `Arc<Package>` everywhere it occurs) so its key/version/human_name
-    // strings are allocated once and every closure that contains it clones a
-    // cheap `Arc<str>`-backed identity instead of re-cloning the strings.
-    let mut identity_of: HashMap<*const turborepo_lockfiles::Package, u32> = HashMap::new();
-    let mut distinct_packages: Vec<&Arc<turborepo_lockfiles::Package>> = Vec::new();
-    for members in &distinct_closures {
-        for package in *members {
-            identity_of.entry(Arc::as_ptr(package)).or_insert_with(|| {
-                distinct_packages.push(package);
-                (distinct_packages.len() - 1) as u32
-            });
-        }
-    }
-    // Build each distinct identity once, in parallel (the key/version clones
-    // and lockfile `human_name` lookup).
-    let interned: Vec<ExternalPackageIdentity> = distinct_packages
-        .par_iter()
-        .map(|package| {
-            let mut identity =
-                ExternalPackageIdentity::new(package.key.as_str(), package.version.as_str());
-            if let Some(human_name) = lockfile.human_name(package) {
-                identity = identity.with_human_name(human_name);
-            }
-            identity
-        })
-        .collect();
-    // Resolve each closure's members to interned indices sequentially (the
-    // raw pointers never leave this side), then assemble the lists in
-    // parallel by cloning interned identities.
-    let closure_indices: Vec<Vec<u32>> = distinct_closures
-        .iter()
-        .map(|members| {
-            members
-                .iter()
-                .map(|package| identity_of[&Arc::as_ptr(package)])
-                .collect()
-        })
-        .collect();
-    drop(distinct_closures);
-
-    let built: Vec<Arc<[ExternalPackageIdentity]>> = closure_indices
-        .par_iter()
-        .map(|indices| {
-            PackageResolution::shared_identity_list(
-                indices.iter().map(|&i| interned[i as usize].clone()),
-            )
-        })
-        .collect();
-
-    let packages: Vec<PackageResolution> = plan
-        .into_iter()
-        .map(|(identity, idx)| PackageResolution::from_shared(identity, Arc::clone(&built[idx])))
-        .collect();
-
+    let (package_files, file_hashes) = hash_file_inputs(repo_root, lockfile, &closures.packages)?;
+    let packages = package_resolutions(knowledge, lockfile, closures, &package_files, &file_hashes);
     let members = packages
         .iter()
         .map(|package| package.package().to_string())
@@ -258,6 +182,825 @@ pub(super) fn resolve_dependencies(
         generation: Arc::new(generation),
         warning: None,
     })
+}
+
+fn package_resolutions(
+    knowledge: &RepositoryKnowledge,
+    lockfile: &dyn Lockfile,
+    closures: turborepo_lockfiles::IndexedClosures,
+    package_files: &[Vec<RelativeUnixPathBuf>],
+    file_hashes: &ExternalFileHashes,
+) -> Vec<PackageResolution> {
+    // Workspaces sharing an identical external closure (common when a
+    // monorepo has many packages with the same dependencies) share one
+    // materialized identity list instead of each cloning every member's
+    // strings and re-reading its lockfile display name. Closures arrive as
+    // ascending indices into one sorted, duplicate-free package table, so an
+    // identical index sequence means an identical closure.
+    //
+    // The identity lists for the *distinct* closures are built in parallel:
+    // this is the bulk of resolution assembly on large monorepos (an
+    // identity clone per closure member).
+    use rayon::prelude::*;
+
+    let turborepo_lockfiles::IndexedClosures {
+        packages: table,
+        closures,
+    } = closures;
+    let resolution_members = resolution_packages(knowledge);
+    let mut index_of: HashMap<&[u32], usize, IndexHashBuilder> = HashMap::default();
+    let mut distinct_closures: Vec<&[u32]> = Vec::new();
+    let mut plan: Vec<(&str, usize)> = Vec::with_capacity(resolution_members.len());
+    for &(identity, directory) in &resolution_members {
+        let members: &[u32] = closures
+            .get(directory.to_unix().as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let idx = *index_of.entry(members).or_insert_with(|| {
+            distinct_closures.push(members);
+            distinct_closures.len() - 1
+        });
+        plan.push((identity, idx));
+    }
+    drop(index_of);
+
+    // Intern one `ExternalPackageIdentity` per package in the table, in
+    // parallel (the key/version clones and lockfile `human_name` lookup), so
+    // its strings are allocated once and every closure that contains it
+    // clones one shared identity.
+    let interned: Vec<ExternalPackageIdentity> = table
+        .par_iter()
+        .map(|package| {
+            let mut identity =
+                ExternalPackageIdentity::new(package.key.as_str(), package.version.as_str());
+            if let Some(human_name) = lockfile.human_name(package) {
+                identity = identity.with_human_name(human_name);
+            }
+            if let Some(artifact) = lockfile.artifact_identity(package) {
+                identity = identity.with_artifact(artifact);
+            }
+            identity
+        })
+        .collect();
+
+    // Assemble the lists in parallel by cloning interned identities.
+    let built: Vec<_> = distinct_closures
+        .par_iter()
+        .map(|indices| {
+            let identities = PackageResolution::shared_identity_list(
+                indices.iter().map(|&i| interned[i as usize].clone()),
+            );
+            let files: ExternalFileHashes = indices
+                .iter()
+                .flat_map(|&i| package_files.get(i as usize).into_iter().flatten())
+                .map(|path| (path.clone(), file_hashes[path]))
+                .collect();
+            (identities, Arc::new(files))
+        })
+        .collect();
+    drop(distinct_closures);
+
+    plan.into_iter()
+        .map(|(identity, idx)| {
+            let (identities, files) = &built[idx];
+            PackageResolution::from_shared(identity, Arc::clone(identities))
+                .with_file_inputs(Arc::clone(files))
+        })
+        .collect()
+}
+
+fn validate_file_input(
+    repo_root: &AbsoluteSystemPath,
+    path: &RelativeUnixPathBuf,
+) -> Result<(), String> {
+    // Reject Windows prefixes and separators on every host as these inputs
+    // must retain the same repository-relative meaning across platforms.
+    if path.as_str().contains('\\') || path.as_str().as_bytes().get(1) == Some(&b':') {
+        return Err(format!("not a repository-relative Unix path: {path}"));
+    }
+    let absolute = repo_root.resolve(&path.to_anchored_system_path_buf());
+    if !repo_root.contains(&absolute) {
+        return Err(format!("path escapes the repository: {path}"));
+    }
+    Ok(())
+}
+
+fn hash_file_inputs(
+    repo_root: &AbsoluteSystemPath,
+    lockfile: &dyn Lockfile,
+    packages: &[Arc<turborepo_lockfiles::Package>],
+) -> Result<(Vec<Vec<RelativeUnixPathBuf>>, ExternalFileHashes), String> {
+    let mut used_paths = BTreeMap::new();
+    let mut package_files = Vec::with_capacity(packages.len());
+    for package in packages {
+        let context = |error| format!("external file input for {}: {error}", package.key);
+        let paths = lockfile
+            .external_file_inputs(package)
+            .map_err(|error| context(error.to_string()))?;
+        for path in &paths {
+            validate_file_input(repo_root, path).map_err(&context)?;
+            used_paths
+                .entry(path.clone())
+                .or_insert(package.key.as_str());
+        }
+        package_files.push(paths);
+    }
+
+    let mut hashes = ExternalFileHashes::new();
+    if !used_paths.is_empty() {
+        let physical_root = dunce::canonicalize(repo_root.as_std_path())
+            .map_err(|error| format!("external file inputs in {repo_root}: {error}"))?;
+        for (path, package) in used_paths {
+            let context = |error| format!("external file input {path} for {package}: {error}");
+            let absolute = repo_root.resolve(&path.to_anchored_system_path_buf());
+            let physical_path = dunce::canonicalize(absolute.as_std_path())
+                .map_err(|error| context(error.to_string()))?;
+            if !physical_path.starts_with(&physical_root) {
+                return Err(context("symlink target escapes the repository".to_string()));
+            }
+            let bytes =
+                std::fs::read(&physical_path).map_err(|error| context(error.to_string()))?;
+            hashes.insert(path, xxhash_rust::xxh64::xxh64(&bytes, 0).to_le_bytes());
+        }
+    }
+    Ok((package_files, hashes))
+}
+
+pub(super) fn lockfile_identity_resolution(
+    knowledge: &RepositoryKnowledge,
+    lockfile: &dyn Lockfile,
+    dependencies: HashMap<String, BTreeMap<String, String>>,
+) -> Result<ExternalResolutionData, String> {
+    let closures =
+        turborepo_lockfiles::all_transitive_closures_indexed(lockfile, dependencies, true)
+            .map_err(|error| error.to_string())?;
+    Ok(ExternalResolutionData::Resolved {
+        completeness: ResolutionCompleteness::Complete,
+        packages: package_resolutions(
+            knowledge,
+            lockfile,
+            closures,
+            &[],
+            &ExternalFileHashes::new(),
+        ),
+    })
+}
+
+/// Multiplicative (Fx-style) hasher for closure index slices. Grouping
+/// hashes every closure member (workspaces x closure size on large
+/// monorepos), and the keys are internal, so SipHash's DoS resistance buys
+/// nothing; slices are consumed eight bytes at a time.
+#[derive(Default)]
+struct IndexHasher(u64);
+
+impl std::hash::Hasher for IndexHasher {
+    fn finish(&self) -> u64 {
+        self.0.rotate_left(26)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            self.write_u64(u64::from_le_bytes(chunk));
+        }
+        for &byte in remainder {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        const SEED: u64 = 0xf135_7aea_2e62_a9c5;
+        self.0 = self.0.wrapping_add(value).wrapping_mul(SEED);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+}
+
+type IndexHashBuilder = std::hash::BuildHasherDefault<IndexHasher>;
+
+#[cfg(test)]
+mod tests {
+    use std::hash::Hasher;
+
+    use turbopath::AbsoluteSystemPath;
+    use turborepo_lockfiles::{BunLockfile, NpmLockfile};
+
+    use super::*;
+    use crate::{
+        knowledge::{PackageScopeObservation, ScopeKind, WorkspaceRootObservation},
+        toolchain::WorkspaceRoot,
+    };
+
+    fn bun_lockfile(patch: &str) -> BunLockfile {
+        serde_json::json!({
+            "lockfileVersion": 1,
+            "workspaces": {
+                "": { "name": "root" },
+                "direct": { "name": "direct" },
+                "transitive": { "name": "transitive" },
+                "unrelated": { "name": "unrelated" }
+            },
+            "packages": {
+                "foo": ["foo@1.0.0", "", {}, "sha512-foo"],
+                "parent": ["parent@1.0.0", "", { "dependencies": { "foo": "1.0.0" } }, "sha512-parent"],
+                "bar": ["bar@1.0.0", "", {}, "sha512-bar"]
+            },
+            "patchedDependencies": {
+                "foo@1.0.0": patch,
+                "unused@1.0.0": "missing-unused.patch"
+            }
+        })
+        .to_string()
+        .parse()
+        .unwrap()
+    }
+
+    fn npm_lockfile(foo_integrity: &str) -> NpmLockfile {
+        let json = serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "name": "root", "dependencies": { "foo": "1.0.0" } },
+                "direct": { "name": "direct", "version": "1.0.0", "dependencies": { "foo": "1.0.0" } },
+                "transitive": { "name": "transitive", "version": "1.0.0", "dependencies": { "parent": "1.0.0" } },
+                "unrelated": { "name": "unrelated", "version": "1.0.0", "dependencies": { "bar": "1.0.0" } },
+                "node_modules/foo": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/foo/-/foo-1.0.0.tgz",
+                    "integrity": foo_integrity
+                },
+                "node_modules/parent": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/parent/-/parent-1.0.0.tgz",
+                    "integrity": "sha512-parent",
+                    "dependencies": { "foo": "1.0.0" }
+                },
+                "node_modules/bar": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/bar/-/bar-1.0.0.tgz",
+                    "integrity": "sha512-bar"
+                }
+            }
+        });
+        NpmLockfile::load(&serde_json::to_vec(&json).unwrap()).unwrap()
+    }
+
+    fn test_repository(root: &AbsoluteSystemPath) -> RepositoryKnowledge {
+        let observations =
+            ["direct", "transitive", "unrelated"].map(|name| PackageScopeObservation {
+                identity: Some(name.to_string()),
+                name_source: None,
+                definition_path: root.join_components(&[name, "package.json"]),
+                toolchain: ToolchainId::JAVASCRIPT,
+                scope_kind: ScopeKind::Package,
+            });
+        RepositoryKnowledge::build(
+            root,
+            Some(Some("root".to_string())),
+            &observations,
+            &[WorkspaceRootObservation::new(
+                WorkspaceRoot::new("bun", root.to_owned()),
+                ToolchainId::JAVASCRIPT,
+            )],
+        )
+        .unwrap()
+    }
+
+    fn test_dependencies() -> HashMap<String, BTreeMap<String, String>> {
+        [
+            ("", "foo"),
+            ("direct", "foo"),
+            ("transitive", "parent"),
+            ("unrelated", "bar"),
+        ]
+        .into_iter()
+        .map(|(workspace, dependency)| {
+            (
+                workspace.to_string(),
+                BTreeMap::from([(dependency.to_string(), "1.0.0".to_string())]),
+            )
+        })
+        .collect()
+    }
+
+    fn test_snapshot(
+        root: &AbsoluteSystemPath,
+        knowledge: &RepositoryKnowledge,
+        lockfile: &dyn Lockfile,
+    ) -> Result<ResolutionSnapshot, String> {
+        resolve_dependencies(
+            root,
+            knowledge,
+            Vec::new(),
+            lockfile,
+            test_dependencies(),
+            false,
+            AnchoredSystemPathBuf::from_raw("bun.lock").unwrap(),
+        )
+    }
+
+    #[test]
+    fn npm_artifact_substitution_invalidates_only_consuming_workspaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let knowledge = test_repository(root);
+        // The root workspace declares nothing, so only the workspaces whose own
+        // closure contains `foo` can be selected by the substitution.
+        let dependencies: HashMap<String, BTreeMap<String, String>> = [
+            ("direct", "foo"),
+            ("transitive", "parent"),
+            ("unrelated", "bar"),
+        ]
+        .into_iter()
+        .map(|(workspace, dependency)| {
+            (
+                workspace.to_string(),
+                BTreeMap::from([(dependency.to_string(), "1.0.0".to_string())]),
+            )
+        })
+        .collect();
+        let resolve = |integrity: &str| {
+            let snapshot = resolve_dependencies(
+                root,
+                &knowledge,
+                Vec::new(),
+                &npm_lockfile(integrity),
+                dependencies.clone(),
+                false,
+                AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
+            )
+            .unwrap();
+            resolution_data(&snapshot.generation).unwrap().clone()
+        };
+        // The lockfile keeps `foo`'s name and version and swaps only the bytes it
+        // installs.
+        let before = resolve("sha512-before");
+        let after = resolve("sha512-after");
+        let foo_version = |data: &ExternalResolutionData| {
+            data.package_resolution("direct")
+                .unwrap()
+                .identities()
+                .first()
+                .unwrap()
+                .version()
+                .to_string()
+        };
+        assert_eq!(foo_version(&before), foo_version(&after));
+
+        for name in ["direct", "transitive", "unrelated"] {
+            let before_package = before.package_resolution(name).unwrap();
+            let after_package = after.package_resolution(name).unwrap();
+            if name == "unrelated" {
+                assert_eq!(before_package.identities(), after_package.identities());
+                assert_eq!(before_package.fingerprint(), after_package.fingerprint());
+            } else {
+                assert_ne!(
+                    before_package.identities(),
+                    after_package.identities(),
+                    "{name}"
+                );
+                assert_ne!(
+                    before_package.fingerprint(),
+                    after_package.fingerprint(),
+                    "{name}"
+                );
+            }
+        }
+
+        let ExternalResolutionChanges::Packages(changes) =
+            compare_resolution_data(&after, &before, false, ROOT_PKG_NAME).unwrap()
+        else {
+            panic!("a dependency-level change must not invalidate every workspace");
+        };
+        assert_eq!(
+            changes
+                .iter()
+                .map(|change| change.package.as_str())
+                .collect::<Vec<_>>(),
+            ["direct", "transitive"]
+        );
+    }
+
+    #[test]
+    fn bun_nested_child_of_a_duplicate_install_invalidates_its_consumer() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let knowledge = test_repository(root);
+        // `foo@1.0.0` is installed twice with the same checksum: hoisted, with
+        // `child@1.0.0`, and nested under `parent`, with the resolved child of
+        // the install `transitive` reaches.
+        let lockfile_for = |nested_child: &str| -> BunLockfile {
+            serde_json::json!({
+                "lockfileVersion": 1,
+                "workspaces": {
+                    "": { "name": "root" },
+                    "direct": { "name": "direct" },
+                    "transitive": { "name": "transitive" },
+                    "unrelated": { "name": "unrelated" }
+                },
+                "packages": {
+                    "foo": ["foo@1.0.0", "", { "dependencies": { "child": "1.0.0" } }, "sha512-foo"],
+                    "parent": ["parent@1.0.0", "", { "dependencies": { "foo": "^1.0.0" } }, "sha512-parent"],
+                    "parent/foo": ["foo@1.0.0", "", { "dependencies": { "child": nested_child } }, "sha512-foo"],
+                    "child": ["child@1.0.0", "", {}, "sha512-child1"],
+                    "parent/child": [format!("child@{nested_child}"), "", {}, "sha512-child2"],
+                    "bar": ["bar@1.0.0", "", {}, "sha512-bar"]
+                }
+            })
+            .to_string()
+            .parse()
+            .unwrap()
+        };
+        let resolve = |nested_child: &str| {
+            let dependencies: HashMap<String, BTreeMap<String, String>> = [
+                ("direct", "foo"),
+                ("transitive", "parent"),
+                ("unrelated", "bar"),
+            ]
+            .into_iter()
+            .map(|(workspace, dependency)| {
+                (
+                    workspace.to_string(),
+                    BTreeMap::from([(dependency.to_string(), "1.0.0".to_string())]),
+                )
+            })
+            .collect();
+            let snapshot = resolve_dependencies(
+                root,
+                &knowledge,
+                Vec::new(),
+                &lockfile_for(nested_child),
+                dependencies,
+                false,
+                AnchoredSystemPathBuf::from_raw("bun.lock").unwrap(),
+            )
+            .unwrap();
+            resolution_data(&snapshot.generation).unwrap().clone()
+        };
+
+        let before = resolve("2.0.0");
+        let after = resolve("3.0.0");
+        let keys = |data: &ExternalResolutionData, workspace: &str| -> Vec<String> {
+            data.package_resolution(workspace)
+                .unwrap()
+                .identities()
+                .iter()
+                .map(|identity| identity.key().to_string())
+                .collect()
+        };
+        assert!(
+            keys(&before, "transitive").contains(&"child@2.0.0".to_string()),
+            "transitive must resolve the child of the install it reaches"
+        );
+        assert!(
+            keys(&after, "transitive").contains(&"child@3.0.0".to_string()),
+            "an update beneath that install must reach its consumer"
+        );
+
+        let ExternalResolutionChanges::Packages(changes) =
+            compare_resolution_data(&after, &before, false, ROOT_PKG_NAME).unwrap()
+        else {
+            panic!("a nested dependency change must not invalidate every workspace");
+        };
+        let changed: Vec<&str> = changes
+            .iter()
+            .map(|change| change.package.as_str())
+            .collect();
+        assert!(changed.contains(&"transitive"), "{changed:?}");
+        assert!(!changed.contains(&"unrelated"), "{changed:?}");
+    }
+
+    #[test]
+    fn bun_patch_bytes_change_only_consuming_fingerprints() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let knowledge = test_repository(root);
+        let lockfile = bun_lockfile("foo.patch");
+        std::fs::write(temp.path().join("foo.patch"), b"first patch\r\n").unwrap();
+        let before = test_snapshot(root, &knowledge, &lockfile).unwrap();
+        std::fs::write(temp.path().join("foo.patch"), b"second patch\xff\n").unwrap();
+        let after = test_snapshot(root, &knowledge, &lockfile).unwrap();
+        let before = resolution_data(&before.generation).unwrap();
+        let after = resolution_data(&after.generation).unwrap();
+        for name in ["//", "direct", "transitive", "unrelated"] {
+            let before = before.package_resolution(name).unwrap();
+            let after = after.package_resolution(name).unwrap();
+            assert_eq!(before.identities(), after.identities());
+            if name == "unrelated" {
+                assert_eq!(before.fingerprint(), after.fingerprint());
+            } else {
+                assert_ne!(before.fingerprint(), after.fingerprint(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn missing_used_bun_patch_is_fatal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let knowledge = test_repository(root);
+        let error = test_snapshot(root, &knowledge, &bun_lockfile("missing.patch"))
+            .err()
+            .expect("a missing patch must fail current resolution");
+        assert!(error.contains("missing.patch"), "{error}");
+        assert!(error.contains("foo@1.0.0"), "{error}");
+    }
+
+    #[test]
+    fn historical_bun_resolution_never_reads_current_patch_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let knowledge = test_repository(root);
+        let previous = lockfile_identity_resolution(
+            &knowledge,
+            &bun_lockfile("absent-old.patch"),
+            test_dependencies(),
+        )
+        .unwrap();
+        let old = previous.package_resolution("direct").unwrap();
+        assert_eq!(old.identities()[0].key(), "foo@1.0.0");
+        assert_eq!(old.identities()[0].version(), "1.0.0+absent-old.patch");
+        std::fs::write(temp.path().join("current.patch"), b"current patch").unwrap();
+        let current = test_snapshot(root, &knowledge, &bun_lockfile("current.patch")).unwrap();
+        assert_eq!(
+            compare_resolution_data(
+                resolution_data(&current.generation).unwrap(),
+                &previous,
+                false,
+                ROOT_PKG_NAME
+            )
+            .unwrap(),
+            ExternalResolutionChanges::All
+        );
+    }
+
+    #[test]
+    fn bun_closure_failure_with_patches_cannot_use_lockfile_only_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let knowledge = test_repository(root);
+        let resolve = |lockfile: &dyn Lockfile| {
+            resolve_dependencies(
+                root,
+                &knowledge,
+                Vec::new(),
+                lockfile,
+                HashMap::from([(
+                    "absent-workspace".to_string(),
+                    BTreeMap::from([("foo".to_string(), "1.0.0".to_string())]),
+                )]),
+                false,
+                AnchoredSystemPathBuf::from_raw("bun.lock").unwrap(),
+            )
+        };
+        let error = resolve(&bun_lockfile("missing.patch"))
+            .err()
+            .expect("patches must not be omitted on closure failure");
+        assert!(error.contains("Bun patch file inputs"), "{error}");
+
+        let unpatched: BunLockfile = r#"{
+            "lockfileVersion": 1,
+            "workspaces": { "": { "name": "root" } },
+            "packages": {}
+        }"#
+        .parse()
+        .unwrap();
+        let fallback = resolve(&unpatched).unwrap();
+        assert!(fallback.warning.is_some());
+        assert!(matches!(
+            resolution_data(&fallback.generation).unwrap(),
+            ExternalResolutionData::Unavailable(_)
+        ));
+    }
+
+    #[test]
+    fn external_file_inputs_preserve_and_deduplicate_declared_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        std::fs::create_dir(temp.path().join("nested")).unwrap();
+        std::fs::write(temp.path().join("foo.patch"), b"patch\0\xff\r\n").unwrap();
+        std::fs::write(temp.path().join(".gitignore"), "*.patch\n").unwrap();
+        let lockfile = bun_lockfile("./nested/../foo.patch");
+        let package = Arc::new(turborepo_lockfiles::Package::new("foo@1.0.0", "1.0.0"));
+        let (files, hashes) =
+            hash_file_inputs(root, &lockfile, &[Arc::clone(&package), package]).unwrap();
+        let path = RelativeUnixPathBuf::new("./nested/../foo.patch").unwrap();
+        assert_eq!(files, vec![vec![path.clone()], vec![path.clone()]]);
+        assert_eq!(hashes.len(), 1);
+        assert_eq!(
+            hashes[&path],
+            xxhash_rust::xxh64::xxh64(b"patch\0\xff\r\n", 0).to_le_bytes()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_file_inputs_reject_missing_intermediate_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        std::fs::write(temp.path().join("foo.patch"), b"patch").unwrap();
+        let lockfile = bun_lockfile("missing/../foo.patch");
+        let package = Arc::new(turborepo_lockfiles::Package::new("foo@1.0.0", "1.0.0"));
+        let error = hash_file_inputs(root, &lockfile, &[package]).unwrap_err();
+        assert!(error.contains("missing/../foo.patch"), "{error}");
+        assert!(error.contains("foo@1.0.0"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_file_inputs_follow_symlink_before_parent_directory() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        std::fs::create_dir_all(temp.path().join("target/nested")).unwrap();
+        std::fs::write(temp.path().join("foo.patch"), b"lexical").unwrap();
+        std::fs::write(temp.path().join("target/foo.patch"), b"physical").unwrap();
+        symlink("target/nested", temp.path().join("link")).unwrap();
+        let lockfile = bun_lockfile("link/../foo.patch");
+        let package = Arc::new(turborepo_lockfiles::Package::new("foo@1.0.0", "1.0.0"));
+        let (files, hashes) = hash_file_inputs(root, &lockfile, &[package]).unwrap();
+        let path = RelativeUnixPathBuf::new("link/../foo.patch").unwrap();
+        assert_eq!(hashes.len(), 1);
+        assert_eq!(
+            hashes.values().next().unwrap(),
+            &xxhash_rust::xxh64::xxh64(b"physical", 0).to_le_bytes()
+        );
+        assert_eq!(files, vec![vec![path.clone()]]);
+        assert!(hashes.contains_key(&path));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_file_inputs_reject_symlink_parent_escape() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        std::fs::create_dir(outside.path().join("nested")).unwrap();
+        std::fs::write(temp.path().join("foo.patch"), b"lexical").unwrap();
+        std::fs::write(outside.path().join("foo.patch"), b"outside").unwrap();
+        symlink(outside.path().join("nested"), temp.path().join("link")).unwrap();
+        let lockfile = bun_lockfile("link/../foo.patch");
+        let package = Arc::new(turborepo_lockfiles::Package::new("foo@1.0.0", "1.0.0"));
+        let error = hash_file_inputs(root, &lockfile, &[package]).unwrap_err();
+        assert!(error.contains("link/../foo.patch"), "{error}");
+        assert!(error.contains("foo@1.0.0"), "{error}");
+        assert!(error.contains("escapes"), "{error}");
+    }
+
+    #[test]
+    fn invalid_bun_patch_paths_and_directories_are_fatal() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let knowledge = test_repository(root);
+        std::fs::create_dir(temp.path().join("directory.patch")).unwrap();
+        for path in [
+            "../escape.patch",
+            "/absolute.patch",
+            "C:/absolute.patch",
+            r"C:\absolute.patch",
+            "directory.patch",
+        ] {
+            let error = test_snapshot(root, &knowledge, &bun_lockfile(path))
+                .err()
+                .expect(path);
+            assert!(error.contains("foo@1.0.0"), "{error}");
+            assert!(error.contains(path), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bun_patch_symlinks_hash_contained_target_bytes_and_reject_escapes() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let knowledge = test_repository(root);
+        let lockfile = bun_lockfile("link.patch");
+        std::fs::write(temp.path().join("target.patch"), b"first").unwrap();
+        symlink("target.patch", temp.path().join("link.patch")).unwrap();
+        let before = test_snapshot(root, &knowledge, &lockfile).unwrap();
+        std::fs::write(temp.path().join("target.patch"), b"second").unwrap();
+        let after = test_snapshot(root, &knowledge, &lockfile).unwrap();
+        assert_ne!(
+            resolution_data(&before.generation)
+                .unwrap()
+                .package_resolution("direct")
+                .unwrap()
+                .fingerprint(),
+            resolution_data(&after.generation)
+                .unwrap()
+                .package_resolution("direct")
+                .unwrap()
+                .fingerprint()
+        );
+        std::fs::remove_file(temp.path().join("link.patch")).unwrap();
+        std::fs::write(outside.path().join("outside.patch"), b"outside").unwrap();
+        symlink(
+            outside.path().join("outside.patch"),
+            temp.path().join("link.patch"),
+        )
+        .unwrap();
+        let error = test_snapshot(root, &knowledge, &lockfile)
+            .err()
+            .expect("escaping symlink must fail");
+        assert!(error.contains("link.patch"), "{error}");
+        assert!(error.contains("foo@1.0.0"), "{error}");
+        assert!(error.contains("escapes"), "{error}");
+    }
+
+    #[test]
+    fn index_hasher_preserves_byte_hashes_for_all_remainders_and_alignments() {
+        let bytes: Vec<u8> = (0..136).map(|i| (i * 73) as u8).collect();
+        for start in 0..8 {
+            for len in 0..=128 {
+                let bytes = &bytes[start..start + len];
+                let mut hasher = IndexHasher::default();
+                hasher.write(bytes);
+
+                let whole_bytes = bytes.len() / 8 * 8;
+                let words = bytes[..whole_bytes]
+                    .chunks(8)
+                    .map(|chunk| u64::from_le_bytes(chunk.try_into().unwrap()));
+                let tail = bytes[whole_bytes..].iter().copied().map(u64::from);
+                let expected = words.chain(tail).fold(0u64, |hash, value| {
+                    hash.wrapping_add(value).wrapping_mul(0xf135_7aea_2e62_a9c5)
+                });
+                assert_eq!(hasher.finish(), expected.rotate_left(26));
+            }
+        }
+    }
+}
+
+/// Packages whose dependency closure, before or after the change, contains the
+/// target of an override that changed between the two lockfiles. A scoped
+/// override (`parent>target`) only reaches packages that are `parent` or
+/// whose closure also contains `parent`.
+fn packages_reaching_changed_overrides(
+    current_lockfile: &dyn Lockfile,
+    previous_lockfile: &dyn Lockfile,
+    current: &ExternalResolutionData,
+    previous: &ExternalResolutionData,
+) -> HashSet<String> {
+    let overrides = current_lockfile.changed_overrides(previous_lockfile);
+    let (
+        ExternalResolutionData::Resolved {
+            completeness: ResolutionCompleteness::Complete,
+            packages: current,
+        },
+        ExternalResolutionData::Resolved {
+            completeness: ResolutionCompleteness::Complete,
+            packages: previous,
+        },
+    ) = (current, previous)
+    else {
+        return HashSet::new();
+    };
+    if overrides.is_empty() {
+        return HashSet::new();
+    }
+
+    let relevant = overrides
+        .iter()
+        .flat_map(|rule| std::iter::once(rule.target.as_str()).chain(rule.parent.as_deref()))
+        .collect::<HashSet<_>>();
+    let previous_by_package = previous
+        .iter()
+        .map(|package| (package.package(), package))
+        .collect::<HashMap<_, _>>();
+    // Closures share identities, so parse each key once.
+    let mut names = HashMap::<&str, Option<&str>>::new();
+    let mut affected = HashSet::new();
+    for package in current {
+        let closures = std::iter::once(package)
+            .chain(previous_by_package.get(package.package()).copied())
+            .flat_map(|resolution| resolution.identities());
+        let mut reached = HashSet::new();
+        for identity in closures {
+            let name = *names.entry(identity.key()).or_insert_with(|| {
+                current_lockfile
+                    .package_name(identity.key())
+                    .filter(|name| relevant.contains(name))
+            });
+            reached.extend(name);
+        }
+        let is_affected = overrides.iter().any(|rule| {
+            reached.contains(rule.target.as_str())
+                && rule
+                    .parent
+                    .as_deref()
+                    .is_none_or(|parent| parent == package.package() || reached.contains(parent))
+        });
+        if is_affected {
+            affected.insert(package.package().to_string());
+        }
+    }
+    affected
 }
 
 fn resolution_data(
@@ -300,18 +1043,13 @@ impl PackageGraph {
         previous_lockfile: &dyn Lockfile,
     ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
         let current_lockfile = self.lockfile().ok_or(ChangedPackagesError::NoLockfile)?;
-        let package_manager = self
-            .package_manager()
+        self.package_manager()
             .ok_or(ChangedPackagesError::NoLockfile)?;
-        let definition_source = AnchoredSystemPathBuf::from_raw(package_manager.lockfile_name())?;
         let previous_resolution = turborepo_rayon_compat::block_in_place(|| {
-            resolve_dependencies(
+            lockfile_identity_resolution(
                 &self.knowledge,
-                Vec::new(),
                 previous_lockfile,
                 external_dependencies(&self.knowledge, &self.relationship_knowledge),
-                true,
-                definition_source,
             )
         })
         .map_err(ChangedPackagesError::Resolution)?;
@@ -319,21 +1057,91 @@ impl PackageGraph {
             .external_resolution
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let changes = compare_resolution_data(
-            resolution_data(
-                current_resolution
-                    .generation
-                    .as_deref()
-                    .ok_or(ChangedPackagesError::ResolutionUnavailable)?,
-            )?,
-            resolution_data(&previous_resolution.generation)?,
-            current_lockfile.global_change(previous_lockfile),
-            ROOT_PKG_NAME,
+        let current_resolution = resolution_data(
+            current_resolution
+                .generation
+                .as_deref()
+                .ok_or(ChangedPackagesError::ResolutionUnavailable)?,
+        )?;
+        self.compare_lockfiles(
+            current_lockfile,
+            previous_lockfile,
+            current_resolution,
+            &previous_resolution,
         )
-        .map_err(|_| ChangedPackagesError::ResolutionUnavailable)?;
+    }
 
-        let all_changes = || {
+    /// Compares two lockfiles' resolutions, including packages a changed
+    /// override reaches without changing their resolved package set.
+    pub(super) fn compare_lockfiles(
+        &self,
+        current_lockfile: &dyn Lockfile,
+        previous_lockfile: &dyn Lockfile,
+        current_resolution: &ExternalResolutionData,
+        previous_resolution: &ExternalResolutionData,
+    ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
+        let global_change = current_lockfile.global_change(previous_lockfile);
+        let override_affected = if global_change {
+            HashSet::new()
+        } else {
+            packages_reaching_changed_overrides(
+                current_lockfile,
+                previous_lockfile,
+                current_resolution,
+                previous_resolution,
+            )
+        };
+        let mut changes = self.compare_lockfile_resolutions(
+            current_resolution,
+            previous_resolution,
+            global_change,
+        )?;
+
+        // Add the packages an override change reaches whose resolved package
+        // set didn't change, e.g. an override rewired to a version that was
+        // already installed elsewhere. The root package is left out: any
+        // lockfile change already marks it, and treating it like a root
+        // dependency change would invalidate every package for an override
+        // of anything the root's tooling installs.
+        let already_changed = changes
+            .iter()
+            .map(|change| change.package.name.to_string())
+            .collect::<HashSet<_>>();
+        let mut added = override_affected
+            .into_iter()
+            .filter(|name| name != ROOT_PKG_NAME && !already_changed.contains(name))
+            .collect::<Vec<_>>();
+        added.sort_unstable();
+        for name in added {
+            let name = PackageName::from(name);
+            let context = self
+                .package_task_context(&name)
+                .ok_or(ChangedPackagesError::ResolutionUnavailable)?;
+            changes.push(ExternalDependencyChange {
+                package: WorkspacePackage {
+                    name,
+                    path: context.directory().to_owned(),
+                },
+                added: Vec::new(),
+                removed: Vec::new(),
+            });
+        }
+        Ok(changes)
+    }
+
+    pub(super) fn compare_lockfile_resolutions(
+        &self,
+        current: &ExternalResolutionData,
+        previous: &ExternalResolutionData,
+        global_change: bool,
+    ) -> Result<Vec<ExternalDependencyChange>, ChangedPackagesError> {
+        let changes = compare_resolution_data(current, previous, global_change, ROOT_PKG_NAME)
+            .map_err(|_| ChangedPackagesError::ResolutionUnavailable)?;
+        let inheriting_changes = || {
             self.package_task_contexts()
+                .filter(|context| {
+                    context.root_dependency_inputs() == RootDependencyInputs::Inherited
+                })
                 .map(|context| ExternalDependencyChange {
                     package: WorkspacePackage {
                         name: context.package().clone(),
@@ -345,7 +1153,7 @@ impl PackageGraph {
                 .collect()
         };
         let ExternalResolutionChanges::Packages(changes) = changes else {
-            return Ok(all_changes());
+            return Ok(inheriting_changes());
         };
         changes
             .into_iter()
@@ -390,6 +1198,8 @@ pub enum ChangedPackagesError {
     Yarnrc(#[from] crate::package_manager::yarnrc::Error),
     #[error("uv lockfile error: {0}")]
     Uv(#[from] turborepo_lockfiles::UvLockError),
+    #[error("Cargo lockfile error: {0}")]
+    Cargo(#[from] turborepo_lockfiles::CargoLockError),
     #[error("Lockfile content is not UTF-8")]
     NonUtf8Lockfile,
 }

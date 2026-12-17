@@ -62,19 +62,38 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
                 Some((task_id.clone(), command))
             })
             .collect();
+        // So do the arguments the run adds to a native command.
+        let added_args = engine
+            .task_ids()
+            .filter_map(|task_id| {
+                let added_args = &engine.task_definition(task_id)?.added_args;
+                (!added_args.is_empty()).then(|| (task_id.clone(), added_args.clone()))
+            })
+            .collect();
         let pkg_graph_provider = ToolchainCommandProvider::new(
             &visitor.repo.pkg_dep_graph,
             visitor.run_opts.task_args(),
             visitor.micro_frontends_configs,
             command_overrides,
-        );
+        )
+        .with_added_args(added_args);
+        let pkg_graph_provider = if visitor.managed_environment.is_some() {
+            pkg_graph_provider.with_managed_path()
+        } else {
+            pkg_graph_provider
+        };
         let mut command_factory = CommandFactory::new();
         if let Some(micro_frontends_configs) = visitor.micro_frontends_configs {
-            command_factory.add_provider(MicroFrontendProxyProvider::new(
+            let provider = MicroFrontendProxyProvider::new(
                 visitor.repo.pkg_dep_graph.as_ref(),
                 engine.task_ids(),
                 micro_frontends_configs,
-            ));
+            );
+            command_factory.add_provider(if visitor.managed_environment.is_some() {
+                provider.with_managed_path()
+            } else {
+                provider
+            });
         }
         command_factory.add_provider(pkg_graph_provider);
 
@@ -85,6 +104,14 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
             engine,
             command_factory,
         })
+    }
+
+    /// Whether `exec_context` would produce a runnable task (and so a cache
+    /// restore) for `task_id`. Answered from the repository, not a run: which
+    /// provider handles a task does not depend on the environment, so nothing
+    /// is resolved and no managed selection is revalidated.
+    pub fn has_command(&self, task_id: &TaskId<'static>) -> bool {
+        self.command_factory.has_command(task_id)
     }
 
     pub fn exec_context(
@@ -98,6 +125,11 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
     ) -> Result<Option<ExecContext>, super::Error> {
         let task_id_for_display = self.visitor.display_task_id(&task_id);
         self.populate_env(&mut execution_env, &task_hash, &task_access);
+        // Overlay only managed values AFTER normal strict/loose filtering.
+        // Lookup sees the same freshly validated PATH as the task process.
+        if let Some(tools) = &self.visitor.managed_environment {
+            execution_env.union(&tools.revalidate().map_err(super::Error::ManagedTools)?);
+        }
 
         let Some(cmd) = self.command_factory.command(&task_id, &execution_env)? else {
             return Ok(None);
@@ -112,6 +144,7 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
             cmd,
             execution_env,
             manager: self.manager.clone(),
+            managed_environment: self.visitor.managed_environment.clone(),
             takes_input,
             continue_on_error: self.visitor.run_opts.continue_on_error(),
             ui_mode: self.visitor.run_opts.ui_mode(),

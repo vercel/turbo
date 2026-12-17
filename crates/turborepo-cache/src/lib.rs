@@ -20,6 +20,8 @@ pub mod cache_archive;
 pub mod config;
 /// Human-readable duration parsing (e.g. "7d", "24h")
 pub mod duration;
+/// On-disk file names for local cache entries.
+mod format;
 /// File system cache
 pub mod fs;
 /// Remote cache
@@ -33,93 +35,40 @@ mod outage_breaker;
 pub mod signature_authentication;
 /// Human-readable byte size parsing (e.g. "10GB", "500MB")
 pub mod size;
+mod store;
 #[cfg(test)]
 mod test_cases;
 mod upload_progress;
 
 use std::{
-    backtrace,
-    backtrace::Backtrace,
     sync::{Arc, OnceLock},
     time::Duration,
 };
 
 pub use async_cache::AsyncCache;
 use camino::Utf8PathBuf;
+pub use format::{EntryFile, EntryFileKind, EntryPaths, parse_entry_file_name};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::signature_authentication::SignatureError;
-
+/// A cache failure, kept to the place it came from: the local store, the remote
+/// store, the archive format, the cache configuration, or the cache's own
+/// lifecycle. Each store names its own failures, so a caller that triages one
+/// store cannot accidentally handle another's.
 #[derive(Debug, Error)]
 pub enum CacheError {
-    #[error("IO error: {0}")]
-    IO(#[from] std::io::Error, #[backtrace] backtrace::Backtrace),
-    #[error(
-        "artifact verification failed: Downloaded artifact is missing required x-artifact-tag \
-         header"
-    )]
-    ArtifactTagMissing(#[backtrace] Backtrace),
-    #[error("invalid artifact verification tag")]
-    InvalidTag(#[backtrace] Backtrace),
-    #[error("cannot untar file to {0}")]
-    InvalidFilePath(String, #[backtrace] Backtrace),
-    #[error("failed to contact remote cache: {0}")]
-    ApiClientError(Box<turborepo_api_client::Error>, #[backtrace] Backtrace),
-    #[error("the cache artifact for {0} was too large to upload within the timeout")]
-    TimeoutError(String),
-    #[error("could not connect to the cache")]
-    ConnectError,
-    #[error("artifact signature error")]
-    SignatureError(#[from] SignatureError, #[backtrace] Backtrace),
-    #[error("invalid duration")]
-    InvalidDuration(#[backtrace] Backtrace),
-    #[error("Invalid file path: {0}")]
-    PathError(#[from] turbopath::PathError, #[backtrace] Backtrace),
-    #[error("links in the cache are cyclic")]
-    CycleDetected(#[backtrace] Backtrace),
-    #[error("Invalid file path, link target does not exist: {0}")]
-    LinkTargetDoesNotExist(String, #[backtrace] Backtrace),
-    #[error("Invalid tar, link target does not exist on header")]
-    LinkTargetNotOnHeader(#[backtrace] Backtrace),
+    #[error(transparent)]
+    Local(#[from] fs::Error),
+    #[error(transparent)]
+    Remote(#[from] http::Error),
+    #[error(transparent)]
+    Archive(#[from] cache_archive::Error),
     #[error(transparent)]
     Config(#[from] config::Error),
-    #[error("attempted to restore unsupported file type: {0:?}")]
-    RestoreUnsupportedFileType(tar::EntryType, #[backtrace] Backtrace),
-    // We don't pass the `FileType` because there's no simple
-    // way to display it nicely.
-    #[error("attempted to create unsupported file type")]
-    CreateUnsupportedFileType(#[backtrace] Backtrace),
-    #[error("tar file is malformed")]
-    MalformedTar(#[backtrace] Backtrace),
-    #[error("file name is not Windows-safe: {0}")]
-    WindowsUnsafeName(String, #[backtrace] Backtrace),
-    #[error("tar attempts to write outside of directory: {0}")]
-    LinkOutsideOfDirectory(String, #[backtrace] Backtrace),
-    #[error("Invalid cache metadata file")]
-    InvalidMetadata(serde_json::Error, #[backtrace] Backtrace),
-    #[error("Failed to write cache metadata file")]
-    MetadataWriteFailure(serde_json::Error, #[backtrace] Backtrace),
     #[error("Unable to perform write as cache is shutting down")]
     CacheShuttingDown,
     #[error("blocking cache archive task failed to complete: {0}")]
     BlockingTask(#[from] tokio::task::JoinError),
-    #[error("Invalid restore manifest: {0}")]
-    InvalidManifest(String),
-    #[error("Unable to determine config cache base")]
-    ConfigCacheInvalidBase,
-    #[error("Unable to hash config cache inputs")]
-    ConfigCacheError,
-    #[error("Insufficient permissions to write to remote cache. Please verify that your role has write access for Remote Cache Artifact at https://vercel.com/docs/accounts/team-members-and-roles/access-roles/team-level-roles?resource=Remote+Cache+Artifact")]
-    ForbiddenRemoteCacheWrite,
-    #[error("Remote artifact cache is temporarily unavailable; retry after the outage cooldown")]
-    RemoteCacheUnavailable,
-}
-
-impl From<turborepo_api_client::Error> for CacheError {
-    fn from(value: turborepo_api_client::Error) -> Self {
-        CacheError::ApiClientError(Box::new(value), Backtrace::capture())
-    }
 }
 
 /// Git state captured once at the beginning of a `turbo run`.
@@ -325,5 +274,56 @@ impl RemoteCacheOpts {
 
     pub fn enforce_signature_key_length(&self) -> bool {
         self.enforce_signature_key_length
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::backtrace::Backtrace;
+
+    use super::*;
+
+    #[test]
+    fn every_cache_failure_keeps_the_message_users_see() {
+        let json_error = serde_json::from_str::<u32>("not json").unwrap_err();
+        let cases = [
+            (
+                CacheError::from(cache_archive::Error::MalformedTar(Backtrace::capture())),
+                "tar file is malformed",
+            ),
+            (
+                CacheError::from(http::Error::ArtifactTagMissing(Backtrace::capture())),
+                "artifact verification failed: Downloaded artifact is missing required \
+                 x-artifact-tag header",
+            ),
+            (
+                CacheError::from(http::Error::ForbiddenRemoteCacheWrite),
+                "Insufficient permissions to write to remote cache. Please verify that your role \
+                 has write access for Remote Cache Artifact at \
+                 https://vercel.com/docs/accounts/team-members-and-roles/access-roles/team-level-roles?resource=Remote+Cache+Artifact",
+            ),
+            (
+                CacheError::from(fs::Error::IO(
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+                    Backtrace::capture(),
+                )),
+                "IO error: missing",
+            ),
+            (
+                CacheError::from(fs::Error::InvalidMetadata(
+                    json_error,
+                    Backtrace::capture(),
+                )),
+                "Invalid cache metadata file",
+            ),
+            (
+                CacheError::CacheShuttingDown,
+                "Unable to perform write as cache is shutting down",
+            ),
+        ];
+
+        for (error, expected) in cases {
+            assert_eq!(error.to_string(), expected);
+        }
     }
 }

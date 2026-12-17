@@ -17,6 +17,8 @@ use super::{Error, LockfileVersion, SupportedLockfileVersion, dep_path::DepPath}
 // segment named `data`.
 #[path = "data_fast_parse.rs"]
 mod fast_parse;
+#[path = "next/mod.rs"]
+mod next;
 
 type Map<K, V> = std::collections::BTreeMap<K, V>;
 
@@ -49,17 +51,21 @@ pub struct PnpmLockfile {
     package_extensions_checksum: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     patched_dependencies: Option<Map<String, PatchFile>>,
-    // pnpm 6 single-project lockfiles store the project snapshot at the root
-    // instead of under `importers["."]`. These fields are normalized into an
-    // importer immediately after parsing.
+    // Single-project lockfiles (a repo without workspaces, or every workspace
+    // under `shared-workspace-lockfile=false`) store the project snapshot at
+    // the root instead of under `importers["."]`. Lockfile 5.x (pnpm 6 and 7)
+    // writes resolved versions as strings next to a `specifiers` map;
+    // lockfile 6.0 (pnpm 8) writes `{specifier, version}` entries like an
+    // importer. Lockfile 9.0 always writes `importers`. These fields are
+    // normalized into an importer immediately after parsing.
     #[serde(default, skip_serializing)]
     specifiers: Option<Map<String, String>>,
     #[serde(default, skip_serializing)]
-    dependencies: Option<Map<String, String>>,
+    dependencies: Option<Map<String, RootDependency>>,
     #[serde(default, rename = "optionalDependencies", skip_serializing)]
-    optional_dependencies: Option<Map<String, String>>,
+    optional_dependencies: Option<Map<String, RootDependency>>,
     #[serde(default, rename = "devDependencies", skip_serializing)]
-    dev_dependencies: Option<Map<String, String>>,
+    dev_dependencies: Option<Map<String, RootDependency>>,
     #[serde(default, rename = "dependenciesMeta", skip_serializing)]
     root_dependencies_meta: Option<Map<String, DependenciesMeta>>,
     #[serde(default)]
@@ -72,6 +78,16 @@ pub struct PnpmLockfile {
     dependency_index: FxHashMap<String, DepIndexEntry>,
     #[serde(skip_serializing_if = "Option::is_none")]
     time: Option<Map<String, String>>,
+    #[serde(skip)]
+    format: Format,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+enum Format {
+    #[default]
+    Suffixed,
+    Next(std::sync::Arc<next::NextLockfile>),
+    MergedNext,
 }
 
 /// Per-key lookup entry built once after parse so the hot resolution paths
@@ -180,6 +196,42 @@ pub struct Dependency {
     version: String,
 }
 
+/// One entry of a root-level dependency section in a single-project
+/// lockfile. Lockfile 5.x stores the resolved version as a string, lockfile
+/// 6.0 stores `{specifier, version}`.
+#[derive(Debug, Deserialize, PartialEq, Eq, Clone)]
+#[serde(untagged)]
+enum RootDependency {
+    Version(String),
+    Full(Dependency),
+}
+
+/// Convert one root dependency section of a single-project lockfile into the
+/// importer representation for its version. `pick` accepts the entry shape
+/// the version writes; any other shape is a hand-edited or corrupt file.
+fn root_section<T>(
+    section: &'static str,
+    entries: Option<Map<String, RootDependency>>,
+    version: &str,
+    pick: impl Fn(RootDependency) -> Option<T>,
+) -> Result<Option<Map<String, T>>, Error> {
+    entries
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|(name, entry)| match pick(entry) {
+                    Some(value) => Ok((name, value)),
+                    None => Err(Error::RootDependencyShape {
+                        section,
+                        name,
+                        version: version.to_owned(),
+                    }),
+                })
+                .collect()
+        })
+        .transpose()
+}
+
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct PackageSnapshot {
@@ -285,6 +337,9 @@ struct LockfileSettings {
 
 impl PnpmLockfile {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, crate::Error> {
+        if next::declares_next_format(bytes) {
+            return next::NextLockfile::read(bytes);
+        }
         // Machine-generated pnpm lockfiles parse on a fast event-driven path
         // (~2x the scanner throughput of the serde path). Inputs outside its
         // supported YAML subset — and malformed inputs — return `None` and
@@ -316,22 +371,22 @@ impl PnpmLockfile {
 
             let mut this: Self = Self::deserialize(document)?;
             this.leading_documents = leading_documents;
-            this.normalize_single_project_lockfile();
+            this.normalize_single_project_lockfile()?;
             this.cached_version = this.compute_version();
             this.build_dependency_index();
             return Ok(this);
         }
 
         let mut this: Self = serde_yaml_ng::from_slice(bytes)?;
-        this.normalize_single_project_lockfile();
+        this.normalize_single_project_lockfile()?;
         this.cached_version = this.compute_version();
         this.build_dependency_index();
         Ok(this)
     }
 
-    fn normalize_single_project_lockfile(&mut self) {
+    fn normalize_single_project_lockfile(&mut self) -> Result<(), Error> {
         if !self.importers.is_empty() {
-            return;
+            return Ok(());
         }
 
         let has_root_project = self.specifiers.is_some()
@@ -340,22 +395,72 @@ impl PnpmLockfile {
             || self.dev_dependencies.is_some()
             || self.root_dependencies_meta.is_some();
         if !has_root_project {
-            return;
+            return Ok(());
         }
+
+        let version = &self.lockfile_version.version;
+        let dependencies = if self.is_v6() {
+            let full = |entry| match entry {
+                RootDependency::Full(dependency) => Some(dependency),
+                RootDependency::Version(_) => None,
+            };
+            DependencyInfo::V6 {
+                dependencies: root_section(
+                    "dependencies",
+                    self.dependencies.take(),
+                    version,
+                    full,
+                )?,
+                optional_dependencies: root_section(
+                    "optionalDependencies",
+                    self.optional_dependencies.take(),
+                    version,
+                    full,
+                )?,
+                dev_dependencies: root_section(
+                    "devDependencies",
+                    self.dev_dependencies.take(),
+                    version,
+                    full,
+                )?,
+            }
+        } else {
+            let resolved = |entry| match entry {
+                RootDependency::Version(version) => Some(version),
+                RootDependency::Full(_) => None,
+            };
+            DependencyInfo::PreV6 {
+                specifiers: self.specifiers.take(),
+                dependencies: root_section(
+                    "dependencies",
+                    self.dependencies.take(),
+                    version,
+                    resolved,
+                )?,
+                optional_dependencies: root_section(
+                    "optionalDependencies",
+                    self.optional_dependencies.take(),
+                    version,
+                    resolved,
+                )?,
+                dev_dependencies: root_section(
+                    "devDependencies",
+                    self.dev_dependencies.take(),
+                    version,
+                    resolved,
+                )?,
+            }
+        };
 
         self.importers.insert(
             ".".to_string(),
             ProjectSnapshot {
-                dependencies: DependencyInfo::PreV6 {
-                    specifiers: self.specifiers.take(),
-                    dependencies: self.dependencies.take(),
-                    optional_dependencies: self.optional_dependencies.take(),
-                    dev_dependencies: self.dev_dependencies.take(),
-                },
+                dependencies,
                 dependencies_meta: self.root_dependencies_meta.take(),
                 publish_directory: None,
             },
         );
+        Ok(())
     }
 
     /// Merge per-workspace lockfiles into this lockfile.
@@ -380,6 +485,9 @@ impl PnpmLockfile {
         workspace_lockfiles.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
         for (workspace_path, bytes) in workspace_lockfiles {
             let ws_lockfile = PnpmLockfile::from_bytes(bytes)?;
+            if !matches!(ws_lockfile.format, Format::Suffixed) {
+                self.format = Format::MergedNext;
+            }
 
             // Re-key the "." importer to the workspace's relative path
             for (key, snapshot) in ws_lockfile.importers {
@@ -408,10 +516,149 @@ impl PnpmLockfile {
             }
         }
 
+        if !matches!(self.format, Format::Suffixed) {
+            self.format = Format::MergedNext;
+        }
         // Rebuild the dependency index after merging
         self.build_dependency_index();
 
         Ok(())
+    }
+
+    /// Same bytes as `serde_yaml_ng::to_string(self)`, with the large
+    /// top-level sections serialized concurrently.
+    ///
+    /// The document is a block mapping whose entries are emitted at column
+    /// zero, and serde_yaml_ng disables line wrapping, so each top-level entry
+    /// serializes independently of the others: the document is the
+    /// concatenation of single-entry documents in field order. The one piece
+    /// of cross-entry state is libyaml's open-ended marker (`...` after a
+    /// keep-chomped block scalar), so any section other than the last that
+    /// ends with it falls back to the single-pass serializer.
+    fn to_yaml(&self) -> Result<String, serde_yaml_ng::Error> {
+        self.to_yaml_chunked(YAML_CHUNK_MIN_ENTRIES)
+    }
+
+    fn to_yaml_chunked(&self, chunk_min_entries: usize) -> Result<String, serde_yaml_ng::Error> {
+        // Mirrors `PnpmLockfile`'s serialized fields up to `importers`, in
+        // declaration order. The exhaustive destructuring below makes adding a
+        // field to `PnpmLockfile` a compile error here until it is placed.
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Head<'a> {
+            lockfile_version: &'a LockfileVersion,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            settings: Option<&'a LockfileSettings>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            catalogs: Option<&'a Map<String, Map<String, Dependency>>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pnpmfile_checksum: Option<&'a String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            never_built_dependencies: Option<&'a Vec<String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            only_built_dependencies: Option<&'a Vec<String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            ignored_optional_dependencies: Option<&'a Vec<String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            overrides: Option<&'a Map<String, String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            package_extensions_checksum: Option<&'a String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            patched_dependencies: Option<&'a Map<String, PatchFile>>,
+        }
+        #[derive(Serialize)]
+        struct ImportersSection<'a> {
+            importers: &'a BTreeMap<String, ProjectSnapshot>,
+        }
+        #[derive(Serialize)]
+        struct TimeSection<'a> {
+            time: &'a Map<String, String>,
+        }
+
+        let PnpmLockfile {
+            lockfile_version,
+            cached_version: _,
+            leading_documents: _,
+            settings,
+            catalogs,
+            pnpmfile_checksum,
+            never_built_dependencies,
+            only_built_dependencies,
+            ignored_optional_dependencies,
+            overrides,
+            package_extensions_checksum,
+            patched_dependencies,
+            // Not serialized (normalized into `importers` after parsing).
+            specifiers: _,
+            dependencies: _,
+            optional_dependencies: _,
+            dev_dependencies: _,
+            root_dependencies_meta: _,
+            importers,
+            packages,
+            snapshots,
+            dependency_index: _,
+            time,
+            format: _,
+        } = self;
+
+        let head = Head {
+            lockfile_version,
+            settings: settings.as_ref(),
+            catalogs: catalogs.as_ref(),
+            pnpmfile_checksum: pnpmfile_checksum.as_ref(),
+            never_built_dependencies: never_built_dependencies.as_ref(),
+            only_built_dependencies: only_built_dependencies.as_ref(),
+            ignored_optional_dependencies: ignored_optional_dependencies.as_ref(),
+            overrides: overrides.as_ref(),
+            package_extensions_checksum: package_extensions_checksum.as_ref(),
+            patched_dependencies: patched_dependencies.as_ref(),
+        };
+        let ((head, importers), (packages, snapshots)) = rayon::join(
+            || {
+                rayon::join(
+                    || serde_yaml_ng::to_string(&head),
+                    || serde_yaml_ng::to_string(&ImportersSection { importers }),
+                )
+            },
+            || {
+                rayon::join(
+                    || {
+                        packages
+                            .as_ref()
+                            .map(|packages| {
+                                map_section_yaml("packages", packages, chunk_min_entries)
+                            })
+                            .transpose()
+                    },
+                    || {
+                        snapshots
+                            .as_ref()
+                            .map(|snapshots| {
+                                map_section_yaml("snapshots", snapshots, chunk_min_entries)
+                            })
+                            .transpose()
+                    },
+                )
+            },
+        );
+        let time = time
+            .as_ref()
+            .map(|time| serde_yaml_ng::to_string(&TimeSection { time }))
+            .transpose()?;
+        let sections: Vec<String> = [Some(head?), Some(importers?), packages?, snapshots?, time]
+            .into_iter()
+            .flatten()
+            .collect();
+
+        let self_contained = sections.split_last().is_some_and(|(_, rest)| {
+            rest.iter()
+                .all(|section| section.ends_with('\n') && !section.ends_with("\n...\n"))
+        });
+        if !self_contained {
+            return serde_yaml_ng::to_string(self);
+        }
+        Ok(sections.concat())
     }
 
     fn build_dependency_index(&mut self) {
@@ -510,6 +757,9 @@ impl PnpmLockfile {
     }
 
     fn compute_version(&self) -> SupportedLockfileVersion {
+        if !matches!(self.format, Format::Suffixed) {
+            return SupportedLockfileVersion::V7AndV9;
+        }
         if matches!(self.lockfile_version.format, super::VersionFormat::Float) {
             return SupportedLockfileVersion::V5;
         }
@@ -624,9 +874,10 @@ impl PnpmLockfile {
             Some(resolved_version)
         } else if self.has_package_by_parts(name, specifier, key_buf) {
             Some(specifier)
-        } else if resolved_specifier == resolved_version
-            && self.has_package_by_parts(name, resolved_version, key_buf)
-        {
+        } else if self.has_package_by_parts(name, resolved_version, key_buf) {
+            // pnpm can rewrite `specifier` to an override's range while
+            // `version` stays the installed package version, with its peer
+            // suffix when present.
             Some(resolved_version)
         } else if self.has_package_by_parts(name, override_specifier, key_buf) {
             Some(override_specifier)
@@ -750,176 +1001,31 @@ impl PnpmLockfile {
     // Create a projection of all fields in the lockfile that could affect all
     // workspaces
     fn global_fields(&self) -> GlobalFields<'_> {
+        // Lockfile v7/v9 snapshot keys carry `(patch_hash=...)` for every
+        // patched package, and those keys are the identities compared per
+        // workspace. Adding, removing, or editing a patch therefore already
+        // changes exactly the workspaces that resolve the patched package, so
+        // the patch map does not need to invalidate every workspace.
+        let patched_dependencies = match self.version() {
+            SupportedLockfileVersion::V7AndV9 => None,
+            SupportedLockfileVersion::V5 | SupportedLockfileVersion::V6 => {
+                self.patched_dependencies.as_ref()
+            }
+        };
         GlobalFields {
             version: &self.lockfile_version,
             checksum: self.package_extensions_checksum.as_deref(),
-            overrides: self.overrides.as_ref(),
-            patched_dependencies: self.patched_dependencies.as_ref(),
+            patched_dependencies,
             settings: self.settings.as_ref(),
             leading_documents: &self.leading_documents,
         }
     }
 
-    fn pruned_packages_and_snapshots(
-        &self,
-        packages: &[String],
-    ) -> Result<(Packages, Option<Snapshots>), crate::Error> {
-        let mut pruned_packages = BTreeMap::new();
-        if let Some(snapshots) = self.snapshots.as_ref() {
-            let mut pruned_snapshots = Some(BTreeMap::new());
-            for package in packages {
-                if !snapshots.contains_key(package.as_str()) {
-                    return Err(crate::Error::MissingPackage(package.clone()));
-                }
-
-                let package_key = self.package_key_for_snapshot(package.as_str())?;
-                if self.get_packages(&package_key).is_none() {
-                    return Err(crate::Error::MissingPackage(package_key));
-                }
-
-                self.retain_package(package, &mut pruned_packages, &mut pruned_snapshots)?;
-            }
-
-            return Ok((pruned_packages, pruned_snapshots));
-        }
-
-        for package in packages {
-            let entry = self
-                .get_packages(package.as_str())
-                .ok_or_else(|| crate::Error::MissingPackage(package.clone()))?;
-            pruned_packages.insert(package.clone(), entry.clone());
-        }
-        Ok((pruned_packages, None))
-    }
-
-    fn retain_package(
-        &self,
-        key: &str,
-        pruned_packages: &mut Packages,
-        pruned_snapshots: &mut Option<Snapshots>,
-    ) -> Result<(), crate::Error> {
-        if let Some(snapshots) = self.snapshots.as_ref() {
-            let Some(snapshot) = snapshots.get(key) else {
-                return Ok(());
-            };
-
-            if let Some(pruned_snapshots) = pruned_snapshots.as_mut()
-                && pruned_snapshots
-                    .insert(key.to_string(), snapshot.clone())
-                    .is_some()
-            {
-                return Ok(());
-            }
-
-            let package_key = self.package_key_for_snapshot(key)?;
-            if let Some(package) = self.get_packages(&package_key) {
-                pruned_packages
-                    .entry(package_key)
-                    .or_insert_with(|| package.clone());
-            }
-
-            for (dep_name, dep_version) in snapshot.dependencies() {
-                let dep_key = if self.has_package(&dep_version) {
-                    dep_version
-                } else {
-                    self.format_key(&dep_name, &dep_version)
-                };
-                self.retain_package(&dep_key, pruned_packages, pruned_snapshots)?;
-            }
-
-            return Ok(());
-        }
-
-        if let Some(package) = self.get_packages(key) {
-            pruned_packages
-                .entry(key.to_string())
-                .or_insert_with(|| package.clone());
-        }
-
-        Ok(())
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct GlobalFields<'a> {
-    version: &'a LockfileVersion,
-    checksum: Option<&'a str>,
-    overrides: Option<&'a BTreeMap<String, String>>,
-    patched_dependencies: Option<&'a BTreeMap<String, PatchFile>>,
-    settings: Option<&'a LockfileSettings>,
-    leading_documents: &'a [serde_yaml_ng::Value],
-}
-
-impl crate::Lockfile for PnpmLockfile {
-    fn resolve_package(
-        &self,
-        workspace_path: &str,
-        name: &str,
-        version: &str,
-    ) -> Result<Option<crate::Package>, crate::Error> {
-        // Check if version is a key
-        if self.has_package(version) {
-            let extracted_version = self.extract_version(version)?;
-            return Ok(Some(crate::Package {
-                key: version.into(),
-                version: extracted_version.into(),
-            }));
-        }
-
-        let mut key_buf = String::with_capacity(name.len() + version.len() + 2);
-
-        let Some(resolved_version) =
-            self.resolve_specifier(workspace_path, name, version, &mut key_buf)?
-        else {
-            return Ok(None);
-        };
-
-        self.format_key_into(&mut key_buf, name, resolved_version);
-
-        if self.has_package(&key_buf) {
-            let version = self
-                .package_version(&key_buf)
-                .unwrap_or(resolved_version)
-                .to_owned();
-            Ok(Some(crate::Package {
-                key: key_buf,
-                version,
-            }))
-        } else if self.has_package(resolved_version) {
-            let version = self.package_version(resolved_version).map_or_else(
-                || {
-                    self.extract_version(resolved_version)
-                        .map(|s| s.to_string())
-                },
-                |version| Ok(version.to_string()),
-            )?;
-            Ok(Some(crate::Package {
-                key: resolved_version.to_string(),
-                version,
-            }))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn all_dependencies(
-        &self,
-        key: &str,
-    ) -> Result<
-        Option<std::borrow::Cow<'_, std::collections::BTreeMap<String, String>>>,
-        crate::Error,
-    > {
-        Ok(self
-            .dependency_index
-            .get(key)
-            .map(|entry| std::borrow::Cow::Borrowed(&entry.deps)))
-    }
-
-    fn subgraph(
+    fn subgraph_suffixed(
         &self,
         workspace_packages: &[String],
         packages: &[String],
-    ) -> Result<Box<dyn crate::Lockfile>, crate::Error> {
+    ) -> Result<Self, crate::Error> {
         let mut importers: BTreeMap<_, _> = self
             .importers
             .iter()
@@ -1062,16 +1168,264 @@ impl crate::Lockfile for PnpmLockfile {
             settings: self.settings.clone(),
             pnpmfile_checksum: self.pnpmfile_checksum.clone(),
             catalogs,
+            format: Format::Suffixed,
         };
         // The pruned lockfile must be queryable like a parsed one
         // (has_package/all_dependencies consult the index).
         pruned.build_dependency_index();
-        Ok(Box::new(pruned))
+        Ok(pruned)
+    }
+
+    fn pruned_packages_and_snapshots(
+        &self,
+        packages: &[String],
+    ) -> Result<(Packages, Option<Snapshots>), crate::Error> {
+        let mut pruned_packages = BTreeMap::new();
+        if let Some(snapshots) = self.snapshots.as_ref() {
+            let mut pruned_snapshots = Some(BTreeMap::new());
+            for package in packages {
+                if !snapshots.contains_key(package.as_str()) {
+                    return Err(crate::Error::MissingPackage(package.clone()));
+                }
+
+                let package_key = self.package_key_for_snapshot(package.as_str())?;
+                if self.get_packages(&package_key).is_none() {
+                    return Err(crate::Error::MissingPackage(package_key));
+                }
+
+                self.retain_package(package, &mut pruned_packages, &mut pruned_snapshots)?;
+            }
+
+            return Ok((pruned_packages, pruned_snapshots));
+        }
+
+        for package in packages {
+            let entry = self
+                .get_packages(package.as_str())
+                .ok_or_else(|| crate::Error::MissingPackage(package.clone()))?;
+            pruned_packages.insert(package.clone(), entry.clone());
+        }
+        Ok((pruned_packages, None))
+    }
+
+    fn retain_package(
+        &self,
+        key: &str,
+        pruned_packages: &mut Packages,
+        pruned_snapshots: &mut Option<Snapshots>,
+    ) -> Result<(), crate::Error> {
+        if let Some(snapshots) = self.snapshots.as_ref() {
+            let Some(snapshot) = snapshots.get(key) else {
+                return Ok(());
+            };
+
+            if let Some(pruned_snapshots) = pruned_snapshots.as_mut() {
+                // Already retained: this is a revisit through another
+                // dependency edge, closure key, or importer. Checking first
+                // avoids cloning the snapshot only to replace an identical
+                // copy (most visits are revisits).
+                if pruned_snapshots.contains_key(key) {
+                    return Ok(());
+                }
+                pruned_snapshots.insert(key.to_string(), snapshot.clone());
+            }
+
+            let package_key = self.package_key_for_snapshot(key)?;
+            if let Some(package) = self.get_packages(&package_key) {
+                pruned_packages
+                    .entry(package_key)
+                    .or_insert_with(|| package.clone());
+            }
+
+            for (dep_name, dep_version) in snapshot.dependencies() {
+                let dep_key = if self.has_package(&dep_version) {
+                    dep_version
+                } else {
+                    self.format_key(&dep_name, &dep_version)
+                };
+                self.retain_package(&dep_key, pruned_packages, pruned_snapshots)?;
+            }
+
+            return Ok(());
+        }
+
+        if let Some(package) = self.get_packages(key) {
+            pruned_packages
+                .entry(key.to_string())
+                .or_insert_with(|| package.clone());
+        }
+
+        Ok(())
+    }
+}
+
+/// A top-level map section with fewer than twice this many entries is
+/// serialized in one piece; larger ones in about
+/// `rayon::current_num_threads()` chunks.
+const YAML_CHUNK_MIN_ENTRIES: usize = 256;
+
+/// Same bytes as serializing `name: map` as one entry of the root mapping.
+///
+/// Large maps are split into chunks that serialize concurrently as root-level
+/// mappings and are then nested under `name:` by indenting every line two
+/// spaces. With line wrapping disabled, libyaml's output for a mapping entry
+/// depends on its depth only through indentation, except for block scalars
+/// (whose blank lines carry no indentation) and the open-ended `...` marker.
+/// A chunk containing either falls back to serializing the whole map in one
+/// piece.
+fn map_section_yaml<V: Serialize + Sync>(
+    name: &str,
+    map: &BTreeMap<String, V>,
+    chunk_min_entries: usize,
+) -> Result<String, serde_yaml_ng::Error> {
+    use rayon::prelude::*;
+
+    let single = || serde_yaml_ng::to_string(&BTreeMap::from([(name, map)]));
+    let chunk_count = rayon::current_num_threads();
+    if map.len() < chunk_min_entries.max(1) * 2 || chunk_count < 2 {
+        return single();
+    }
+    let entries: Vec<(&String, &V)> = map.iter().collect();
+    let chunks = entries
+        .par_chunks(entries.len().div_ceil(chunk_count))
+        .map(|chunk| serde_yaml_ng::to_string(&MapEntries(chunk)))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut output = String::with_capacity(chunks.iter().map(|c| c.len() + c.len() / 8).sum());
+    output.push_str(name);
+    output.push_str(":\n");
+    for chunk in &chunks {
+        if !chunk.ends_with('\n') || chunk.ends_with("\n...\n") {
+            return single();
+        }
+        for line in chunk.split_terminator('\n') {
+            if line.is_empty() || is_block_scalar_header(line) {
+                return single();
+            }
+            output.push_str("  ");
+            output.push_str(line);
+            output.push('\n');
+        }
+    }
+    Ok(output)
+}
+
+/// Whether `line` may end with a block scalar header (`|`, `>-`, `|2+`, ...).
+/// Conservative: a plain scalar that happens to end the same way also matches,
+/// which only costs the chunked fast path.
+fn is_block_scalar_header(line: &str) -> bool {
+    let trimmed = line.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-' || c == '+');
+    trimmed.ends_with('|') || trimmed.ends_with('>')
+}
+
+/// A slice of map entries serialized as a mapping, with the same events as
+/// serializing the `BTreeMap` they came from.
+struct MapEntries<'a, V>(&'a [(&'a String, &'a V)]);
+
+impl<V: Serialize> Serialize for MapEntries<'_, V> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().copied())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GlobalFields<'a> {
+    version: &'a LockfileVersion,
+    checksum: Option<&'a str>,
+    patched_dependencies: Option<&'a BTreeMap<String, PatchFile>>,
+    settings: Option<&'a LockfileSettings>,
+    leading_documents: &'a [serde_yaml_ng::Value],
+}
+
+impl crate::Lockfile for PnpmLockfile {
+    fn resolve_package(
+        &self,
+        workspace_path: &str,
+        name: &str,
+        version: &str,
+    ) -> Result<Option<crate::Package>, crate::Error> {
+        // Check if version is a key
+        if self.has_package(version) {
+            let extracted_version = self.extract_version(version)?;
+            return Ok(Some(crate::Package {
+                key: version.into(),
+                version: extracted_version.into(),
+            }));
+        }
+
+        let mut key_buf = String::with_capacity(name.len() + version.len() + 2);
+
+        let Some(resolved_version) =
+            self.resolve_specifier(workspace_path, name, version, &mut key_buf)?
+        else {
+            return Ok(None);
+        };
+
+        self.format_key_into(&mut key_buf, name, resolved_version);
+
+        if self.has_package(&key_buf) {
+            let version = self
+                .package_version(&key_buf)
+                .unwrap_or(resolved_version)
+                .to_owned();
+            Ok(Some(crate::Package {
+                key: key_buf,
+                version,
+            }))
+        } else if self.has_package(resolved_version) {
+            let version = self.package_version(resolved_version).map_or_else(
+                || {
+                    self.extract_version(resolved_version)
+                        .map(|s| s.to_string())
+                },
+                |version| Ok(version.to_string()),
+            )?;
+            Ok(Some(crate::Package {
+                key: resolved_version.to_string(),
+                version,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn all_dependencies(
+        &self,
+        key: &str,
+    ) -> Result<
+        Option<std::borrow::Cow<'_, std::collections::BTreeMap<String, String>>>,
+        crate::Error,
+    > {
+        Ok(self
+            .dependency_index
+            .get(key)
+            .map(|entry| std::borrow::Cow::Borrowed(&entry.deps)))
+    }
+
+    fn subgraph(
+        &self,
+        workspace_packages: &[String],
+        packages: &[String],
+    ) -> Result<Box<dyn crate::Lockfile>, crate::Error> {
+        let kept = self.subgraph_suffixed(workspace_packages, packages)?;
+        match &self.format {
+            Format::Suffixed => Ok(Box::new(kept)),
+            Format::Next(next) => Ok(Box::new(next.prune(&kept)?)),
+            Format::MergedNext => Ok(Box::new(Self {
+                format: Format::MergedNext,
+                ..kept
+            })),
+        }
     }
 
     fn encode(&self) -> Result<Vec<u8>, crate::Error> {
+        match &self.format {
+            Format::Suffixed => {}
+            Format::Next(next) => return Ok(next.encode()),
+            Format::MergedNext => return Err(super::NextFormatError::Merged.into()),
+        }
         if self.leading_documents.is_empty() {
-            return Ok(serde_yaml_ng::to_string(&self)?.into_bytes());
+            return Ok(self.to_yaml()?.into_bytes());
         }
 
         let mut output = String::new();
@@ -1080,7 +1434,7 @@ impl crate::Lockfile for PnpmLockfile {
             output.push_str(&serde_yaml_ng::to_string(document)?);
         }
         output.push_str("---\n");
-        output.push_str(&serde_yaml_ng::to_string(&self)?);
+        output.push_str(&self.to_yaml()?);
         Ok(output.into_bytes())
     }
 
@@ -1110,6 +1464,45 @@ impl crate::Lockfile for PnpmLockfile {
         } else {
             true
         }
+    }
+
+    fn changed_overrides(&self, previous: &dyn crate::Lockfile) -> Vec<crate::ChangedOverride> {
+        let Some(previous) = (previous as &dyn Any).downcast_ref::<Self>() else {
+            return Vec::new();
+        };
+        let empty = Map::new();
+        let current = self.overrides.as_ref().unwrap_or(&empty);
+        let previous = previous.overrides.as_ref().unwrap_or(&empty);
+        let mut changed = Vec::new();
+        for selector in current.keys().chain(previous.keys()) {
+            let (before, after) = (previous.get(selector), current.get(selector));
+            if before == after {
+                continue;
+            }
+            let rule = parse_override_selector(selector);
+            // An alias (`npm:other@1.0.0`) installs `other`, so consumers
+            // reach it under that name rather than the selector's target.
+            for alias in [before, after]
+                .into_iter()
+                .flatten()
+                .filter_map(|value| value.strip_prefix("npm:"))
+            {
+                changed.push(crate::ChangedOverride {
+                    parent: rule.parent.clone(),
+                    target: override_spec_name(alias).to_string(),
+                });
+            }
+            changed.push(rule);
+        }
+        changed.sort();
+        changed.dedup();
+        changed
+    }
+
+    fn package_name<'a>(&self, key: &'a str) -> Option<&'a str> {
+        DepPath::parse(self.version(), key)
+            .ok()
+            .map(|dep_path| dep_path.name)
     }
 
     fn turbo_version(&self) -> Option<String> {
@@ -1325,6 +1718,38 @@ impl PackageSnapshotV7 {
     }
 }
 
+/// The package name in `name` or `name@range`, scoped or not.
+fn override_spec_name(spec: &str) -> &str {
+    let start = usize::from(spec.starts_with('@'));
+    spec[start..]
+        .find('@')
+        .map_or(spec, |at| &spec[..start + at])
+}
+
+/// Splits a pnpm override selector (`target`, `target@range`,
+/// `parent>target`, `@scope/parent@range>@scope/target@range`) into its
+/// parent and target package names. Version ranges are dropped, so a rule
+/// is treated as applying to every version of its target.
+fn parse_override_selector(selector: &str) -> crate::ChangedOverride {
+    let name = override_spec_name;
+    // A `>` right after `@` starts a version range (`parent@>1>target`), not
+    // the parent separator.
+    let separator = selector
+        .match_indices('>')
+        .map(|(index, _)| index)
+        .find(|&index| index > 0 && !selector[..index].ends_with('@'));
+    match separator {
+        Some(index) => crate::ChangedOverride {
+            parent: Some(name(&selector[..index]).to_string()),
+            target: name(&selector[index + 1..]).to_string(),
+        },
+        None => crate::ChangedOverride {
+            parent: None,
+            target: name(selector).to_string(),
+        },
+    }
+}
+
 pub fn pnpm_global_change(
     prev_contents: &[u8],
     curr_contents: &[u8],
@@ -1342,6 +1767,126 @@ mod tests {
 
     use super::*;
     use crate::Lockfile;
+
+    fn assert_to_yaml_matches_serde(lockfile: &PnpmLockfile, context: &str) {
+        let expected = serde_yaml_ng::to_string(lockfile).unwrap();
+        assert_eq!(
+            lockfile.to_yaml().unwrap(),
+            expected,
+            "sectioned encode diverged for {context}"
+        );
+        // Force chunking on every map with at least two entries.
+        assert_eq!(
+            lockfile.to_yaml_chunked(1).unwrap(),
+            expected,
+            "chunked encode diverged for {context}"
+        );
+    }
+
+    #[test]
+    fn test_to_yaml_matches_single_pass_on_fixtures() {
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lockfile-tests/fixtures");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&fixtures).unwrap() {
+            let path = entry.unwrap().path().join("pnpm-lock.yaml");
+            let Ok(contents) = std::fs::read(&path) else {
+                continue;
+            };
+            let lockfile = PnpmLockfile::from_bytes(&contents).unwrap();
+            if !matches!(lockfile.format, Format::Suffixed) {
+                continue;
+            }
+            assert_to_yaml_matches_serde(&lockfile, &path.display().to_string());
+
+            // Pruned lockfiles take the same path through `encode`.
+            let workspaces: Vec<String> = lockfile
+                .importers
+                .keys()
+                .filter(|key| key.as_str() != ".")
+                .cloned()
+                .collect();
+            let closures =
+                crate::all_transitive_closures(&lockfile, lockfile.test_workspaces(), true)
+                    .unwrap();
+            let mut packages: Vec<String> = closures
+                .values()
+                .flatten()
+                .map(|package| package.key.clone())
+                .collect();
+            packages.sort();
+            packages.dedup();
+            let pruned = lockfile.subgraph(&workspaces, &packages).unwrap();
+            let pruned = (pruned.as_ref() as &dyn Any)
+                .downcast_ref::<PnpmLockfile>()
+                .unwrap();
+            assert_to_yaml_matches_serde(pruned, &format!("pruned {}", path.display()));
+            checked += 1;
+        }
+        assert!(checked > 0, "expected pnpm fixtures");
+    }
+
+    #[test]
+    fn test_to_yaml_chunked_falls_back_on_block_scalar() {
+        // Block scalars' blank lines carry no indentation, so a chunk holding
+        // one can't be re-indented; the map must serialize in one piece.
+        let yaml = r#"lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      a:
+        specifier: ^1.0.0
+        version: 1.0.0
+packages:
+  a@1.0.0:
+    resolution: {integrity: sha512-a}
+    deprecated: "first\n\nsecond"
+  b@1.0.0:
+    resolution: {integrity: sha512-b}
+  c@1.0.0:
+    resolution: {integrity: sha512-c}
+  d@1.0.0:
+    resolution: {integrity: sha512-d}
+snapshots:
+  a@1.0.0: {}
+  b@1.0.0: {}
+  c@1.0.0: {}
+  d@1.0.0: {}
+"#;
+        let lockfile = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap();
+        assert_to_yaml_matches_serde(&lockfile, "block scalar in chunked map");
+        let encoded = lockfile.to_yaml_chunked(1).unwrap();
+        assert!(encoded.contains("deprecated: |-"), "{encoded}");
+        assert!(encoded.contains("\n\n"), "{encoded}");
+        assert!(is_block_scalar_header("    deprecated: |-"));
+        assert!(is_block_scalar_header("- >2+"));
+        assert!(!is_block_scalar_header("    engines: {node: '>=14'}"));
+    }
+
+    #[test]
+    fn test_to_yaml_falls_back_on_open_ended_section() {
+        // A trailing keep-chomped block scalar makes libyaml end a standalone
+        // `packages` document with `...`; that section is not self-contained,
+        // so the sectioned encode must produce the single-pass output.
+        let yaml = r#"lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      a:
+        specifier: ^1.0.0
+        version: 1.0.0
+packages:
+  a@1.0.0:
+    resolution: {integrity: sha512-a}
+    deprecated: "trailing\n\n"
+snapshots:
+  a@1.0.0: {}
+"#;
+        let lockfile = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap();
+        assert_to_yaml_matches_serde(&lockfile, "open-ended section");
+        let encoded = String::from_utf8(lockfile.encode().unwrap()).unwrap();
+        assert!(encoded.contains("deprecated: |+"), "{encoded}");
+    }
 
     #[test]
     fn test_subgraph_prunes_catalog_snapshots_by_importer_reference() {
@@ -1436,6 +1981,134 @@ packages:
         let encoded = std::str::from_utf8(&encoded).unwrap();
         assert!(encoded.contains("importers:"));
         assert!(!encoded.starts_with("specifiers:"));
+    }
+
+    // pnpm 8 writes this shape for a repo without workspaces and for every
+    // workspace under `shared-workspace-lockfile=false`.
+    const LOCKFILE_V6_SINGLE_PROJECT_WEB: &str = r#"lockfileVersion: '6.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+dependencies:
+  is-odd:
+    specifier: 3.0.1
+    version: 3.0.1
+  ui:
+    specifier: workspace:*
+    version: link:../../packages/ui
+
+packages:
+
+  /is-number@6.0.0:
+    resolution: {integrity: sha512-aaa}
+    engines: {node: '>=0.10.0'}
+    dev: false
+
+  /is-odd@3.0.1:
+    resolution: {integrity: sha512-bbb}
+    engines: {node: '>=4'}
+    dependencies:
+      is-number: 6.0.0
+    dev: false
+"#;
+
+    const LOCKFILE_V6_SINGLE_PROJECT_ROOT: &str = r#"lockfileVersion: '6.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+devDependencies:
+  left-pad:
+    specifier: 1.3.0
+    version: 1.3.0
+
+packages:
+
+  /left-pad@1.3.0:
+    resolution: {integrity: sha512-ccc}
+    dev: true
+"#;
+
+    #[test]
+    fn test_parses_lockfile_v6_single_project_lockfile() {
+        let lockfile = PnpmLockfile::from_bytes(LOCKFILE_V6_SINGLE_PROJECT_WEB.as_bytes()).unwrap();
+        let root = lockfile.importers.get(".").unwrap();
+        assert_eq!(
+            root.dependencies.find_resolution("is-odd"),
+            Some(("3.0.1", "3.0.1"))
+        );
+        assert_eq!(
+            root.dependencies.find_resolution("ui"),
+            Some(("workspace:*", "link:../../packages/ui"))
+        );
+        assert_eq!(
+            lockfile.resolve_package(".", "is-odd", "3.0.1").unwrap(),
+            Some(crate::Package {
+                key: "/is-odd@3.0.1".into(),
+                version: "3.0.1".into()
+            })
+        );
+
+        let encoded = lockfile.encode().unwrap();
+        let encoded = std::str::from_utf8(&encoded).unwrap();
+        assert!(encoded.contains("importers:"));
+        assert!(!encoded.contains("\ndependencies:\n"));
+        let reparsed = PnpmLockfile::from_bytes(encoded.as_bytes()).unwrap();
+        assert_eq!(reparsed.importers, lockfile.importers);
+    }
+
+    #[test]
+    fn test_merge_per_workspace_lockfiles_lockfile_v6() {
+        let mut lockfile =
+            PnpmLockfile::from_bytes(LOCKFILE_V6_SINGLE_PROJECT_ROOT.as_bytes()).unwrap();
+        lockfile
+            .merge_per_workspace_lockfiles(&[(
+                "apps/web",
+                LOCKFILE_V6_SINGLE_PROJECT_WEB.as_bytes(),
+            )])
+            .unwrap();
+
+        assert_eq!(
+            lockfile.importers.keys().collect::<Vec<_>>(),
+            vec![".", "apps/web"]
+        );
+        assert_eq!(
+            lockfile.resolve_package(".", "left-pad", "1.3.0").unwrap(),
+            Some(crate::Package {
+                key: "/left-pad@1.3.0".into(),
+                version: "1.3.0".into()
+            })
+        );
+        assert_eq!(
+            lockfile
+                .resolve_package("apps/web", "is-odd", "3.0.1")
+                .unwrap(),
+            Some(crate::Package {
+                key: "/is-odd@3.0.1".into(),
+                version: "3.0.1".into()
+            })
+        );
+        let packages = lockfile.packages.as_ref().unwrap();
+        assert!(packages.contains_key("/is-number@6.0.0"));
+        assert!(packages.contains_key("/left-pad@1.3.0"));
+
+        let encoded = lockfile.encode().unwrap();
+        let reparsed = PnpmLockfile::from_bytes(&encoded).unwrap();
+        assert_eq!(reparsed.importers, lockfile.importers);
+    }
+
+    #[test]
+    fn test_rejects_single_project_root_entries_of_the_wrong_shape() {
+        let yaml = r#"lockfileVersion: '6.0'
+
+dependencies:
+  is-odd: 3.0.1
+"#;
+        let err = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("`dependencies.is-odd`"), "{err}");
     }
 
     #[test]
@@ -1761,6 +2434,48 @@ snapshots:
     }
 
     #[test]
+    fn test_pnpm_v9_resolves_range_override_with_peer_suffix() {
+        let yaml = r#"lockfileVersion: '9.0'
+
+overrides:
+  axios@>=1 <1.20.0: ^1.20.0
+
+importers:
+
+  .: {}
+
+  apps/a:
+    dependencies:
+      axios:
+        specifier: ^1.20.0
+        version: 1.20.0(debug@4.4.3)
+
+packages:
+
+  axios@1.20.0:
+    resolution: {integrity: sha512-abc}
+
+  debug@4.4.3:
+    resolution: {integrity: sha512-def}
+
+snapshots:
+
+  axios@1.20.0(debug@4.4.3):
+    dependencies:
+      debug: 4.4.3
+
+  debug@4.4.3: {}
+"#;
+
+        let lockfile = PnpmLockfile::from_bytes(yaml.as_bytes()).unwrap();
+        let package = lockfile
+            .resolve_package("apps/a", "axios", "^1.7.2")
+            .unwrap()
+            .expect("override-rewritten range specifier should resolve");
+        assert_eq!(package.key, "axios@1.20.0(debug@4.4.3)");
+    }
+
+    #[test]
     fn test_pnpm_keeps_transitive_exact_version_when_importer_has_same_dep() {
         let yaml = r#"lockfileVersion: 5.4
 
@@ -1831,6 +2546,95 @@ snapshots:
         let curr_yaml = pnpm_v11_lockfile("11.0.0-rc.1");
 
         assert!(pnpm_global_change(prev_yaml.as_bytes(), curr_yaml.as_bytes()).unwrap());
+    }
+
+    #[test]
+    fn test_pnpm_global_change_ignores_patches_only_for_v7_and_v9() {
+        let lockfile = |version: &str, patches: &str| {
+            format!("lockfileVersion: '{version}'\n\n{patches}importers:\n  .: {{}}\n")
+        };
+        let patches = "patchedDependencies:\n  is-odd@3.0.1: abcd\n\n";
+
+        for version in ["7.0", "9.0"] {
+            assert!(
+                !pnpm_global_change(
+                    lockfile(version, "").as_bytes(),
+                    lockfile(version, patches).as_bytes(),
+                )
+                .unwrap(),
+                "{version}"
+            );
+        }
+        assert!(
+            pnpm_global_change(
+                lockfile("6.0", "").as_bytes(),
+                lockfile("6.0", patches).as_bytes(),
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_pnpm_changed_overrides() {
+        let lockfile = |overrides: &str| {
+            PnpmLockfile::from_bytes(
+                format!("lockfileVersion: '9.0'\n\n{overrides}importers:\n  .: {{}}\n").as_bytes(),
+            )
+            .unwrap()
+        };
+        let rule = |parent: Option<&str>, target: &str| crate::ChangedOverride {
+            parent: parent.map(str::to_string),
+            target: target.to_string(),
+        };
+        let previous =
+            lockfile("overrides:\n  kept: 1.0.0\n  changed: 1.0.0\n  removed: 1.0.0\n\n");
+        let current = lockfile(concat!(
+            "overrides:\n",
+            "  kept: 1.0.0\n",
+            "  changed: 2.0.0\n",
+            "  a>added: 1.0.0\n",
+            "  '@s/p@>1>@s/t@^2': 1.0.0\n",
+            "  'p@1>t@>=2': 1.0.0\n",
+            "  m>aliased: 'npm:@s/real@^2'\n",
+            "\n",
+        ));
+
+        assert_eq!(
+            current.changed_overrides(&previous),
+            vec![
+                rule(None, "changed"),
+                rule(None, "removed"),
+                rule(Some("@s/p"), "@s/t"),
+                rule(Some("a"), "added"),
+                rule(Some("m"), "@s/real"),
+                rule(Some("m"), "aliased"),
+                rule(Some("p"), "t"),
+            ]
+        );
+        assert_eq!(current.changed_overrides(&current), vec![]);
+        assert_eq!(
+            current.package_name("@s/t@2.0.0(react@18.0.0)"),
+            Some("@s/t")
+        );
+    }
+
+    #[test]
+    fn test_pnpm_global_change_ignores_overrides() {
+        let lockfile = |version: &str, overrides: &str| {
+            format!("lockfileVersion: '{version}'\n\n{overrides}importers:\n  .: {{}}\n")
+        };
+        let overrides = "overrides:\n  a>is-odd: 3.0.1\n  is-even: 1.0.0\n\n";
+
+        for version in ["5.4", "6.0", "7.0", "9.0"] {
+            assert!(
+                !pnpm_global_change(
+                    lockfile(version, "").as_bytes(),
+                    lockfile(version, overrides).as_bytes(),
+                )
+                .unwrap(),
+                "{version}"
+            );
+        }
     }
 
     #[test]

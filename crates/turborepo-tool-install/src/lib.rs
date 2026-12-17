@@ -1,43 +1,66 @@
-//! Clone-local installation transactions, not resolution or activation.
-//! Callers supply verified trees; one manifest replacement selects a complete
-//! generation with owned shims. Old generations stay inactive for later
-//! cleanup. This ignored inventory is NOT authorization: future activation must
-//! authorize setup-recorded tools using user state outside the repository,
-//! never repo data. Repository parents are trusted; same-user hostile mutation
-//! is out of scope, as with archive staging. Managed paths reject symlinks;
-//! staging is private. Native Windows qualification is deferred.
+//! The user's shared tool store. Each verified tool tree is installed once
+//! per user under a key derived from what makes its bytes, and each complete
+//! selection of tools gets one immutable environment of shims that every
+//! repository selecting it shares. Repositories hold none of this state:
+//! [`UserStore`] locates the store, [`SetupSession`] converges it, and
+//! [`UserStore::activate`] renders a recorded environment without locks and
+//! without reading trees. The store is NOT authorization: callers bind a
+//! repository to an environment with their own user-owned evidence. Managed
+//! paths reject symlinks; staging is private. Windows exports are `.exe`
+//! hard links, generated `.exe` launchers or generated `.cmd` forwarders,
+//! found through PATHEXT.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
+#[cfg(windows)]
+pub mod dacl;
+mod launcher;
+mod reclaim;
+mod repo_turbo;
+mod selection;
+mod store;
+mod user_store;
+
+pub use reclaim::{Live, Reclaimed};
+pub use selection::{Export, Launch, LaunchArg, LaunchProgram, ManagedVar, TreeRef, VarValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+pub use store::{Activation, Ensured, EnvKey, Reuse, Selection, SetupSession};
+pub use user_store::{TOOL_STORE_VAR, UserStore};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("unsafe managed installation path or tree")]
     UnsafePath,
-    #[error("invalid inventory, tool identity or executable collision")]
+    #[error("invalid tool selection, tool identity or executable collision")]
     InvalidInventory,
-    #[error("another setup transaction is running")]
-    Busy,
-    #[error("managed shims require a qualified Unix host")]
+    #[error("managed {0} is not installed in the tool store; run turbo setup")]
+    NotInstalled(String),
+    #[error("managed {0} changed since turbo setup installed it; run turbo setup --force")]
+    Damaged(String),
+    #[error("managed shims require a qualified Unix or Windows host and executable type")]
     UnsupportedPlatform,
-    #[error("generation published but durability sync failed; recheck local inventory")]
-    Published(#[source] Box<Error>),
     #[error("managed installation I/O failed")]
     Io(#[from] io::Error),
-    #[error("invalid local installation manifest")]
+    #[error("invalid tool store metadata")]
     Json(#[from] serde_json::Error),
+    #[error("cannot locate the user tool store; set TURBO_TOOL_STORE to an absolute directory")]
+    NoStore,
+    #[error(
+        "unsafe tool store {0}; TURBO_TOOL_STORE must name an absolute directory outside the \
+         repository that only you can write"
+    )]
+    UnsafeStore(PathBuf),
 }
 
 /// Exact identity independent of turbo.lock; artifact/platform identify bytes,
-/// not mirrors. Executables map portable names to paths within the full tree.
+/// not mirrors. Executables map portable names to what an environment's
+/// `bin` exports for them; `vars` are the variables those programs need.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tool {
@@ -45,627 +68,79 @@ pub struct Tool {
     pub version: String,
     pub platform: String,
     pub artifact_sha256: String,
-    pub executables: BTreeMap<String, String>,
+    pub executables: BTreeMap<String, Export>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<ManagedVar, VarValue>,
+    pub staging: Staging,
 }
 
+/// Everything beyond the verified artifact that decides the bytes setup
+/// stages into a tool's tree: the adapter whose staging code runs, that
+/// code's revision, and every input it reads. Trees are keyed by it, so two
+/// tools that stage the same artifact differently never share a tree.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Installed {
-    tool: Tool,
-    tree_sha256: String,
+pub struct Staging {
+    adapter: String,
+    revision: u32,
+    inputs: serde_json::Value,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Inventory {
-    schema: u32,
-    generation: String,
-    tools: Vec<Installed>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    record_sha256: Option<String>,
+/// Staging adapter tag reserved for host-provided tools (which have no store
+/// tree; their binaries live on the host filesystem).
+const HOST_ADAPTER: &str = "host";
+
+impl Staging {
+    /// `inputs` is one typed value holding every input the adapter's staging
+    /// reads. Bump `revision` whenever that staging code would write
+    /// different bytes for the same inputs.
+    pub fn new(adapter: &str, revision: u32, inputs: &impl Serialize) -> Result<Self, Error> {
+        component(adapter)?;
+        Ok(Self {
+            adapter: adapter.to_owned(),
+            revision,
+            inputs: serde_json::to_value(inputs)?,
+        })
+    }
+
+    /// Staging metadata for a host-provided tool (never staged into `trees/`).
+    pub fn host(inputs: &impl Serialize) -> Result<Self, Error> {
+        Self::new(HOST_ADAPTER, 1, inputs)
+    }
+
+    /// Whether this tool is provided by the host rather than a store tree.
+    pub fn is_host(&self) -> bool {
+        self.adapter == HOST_ADAPTER
+    }
+}
+
+impl Tool {
+    /// Whether this tool is provided by the host rather than installed into a
+    /// store tree.
+    pub fn is_host(&self) -> bool {
+        self.staging.is_host()
+    }
+
+    /// The paths in this tool's own tree that its exports run or pass.
+    pub fn tree_files(&self) -> Vec<&str> {
+        (self.executables.values())
+            .flat_map(|export| export.tree_files(&self.id))
+            .filter(|(id, ..)| *id == self.id)
+            .map(|(_, path, _)| path)
+            .collect()
+    }
+
+    /// The file names this tool's exports take in `bin`. On Windows the
+    /// extension is the export's PATHEXT type.
+    pub fn bin_entries(&self) -> Result<Vec<String>, Error> {
+        self.executables
+            .iter()
+            .map(|(name, export)| shim_name(name, export))
+            .collect()
+    }
 }
 
 const RECORD_LIMIT: u64 = 1024 * 1024;
-
-/// Opaque bookkeeping, never execution authorization. The caller must exclude
-/// secrets, raw source manifests and machine paths, and validate canonical
-/// encoding, provenance and native semantics. This backend cannot validate
-/// those properties; it only bounds and binds bytes to a complete generation.
-#[derive(Clone, PartialEq, Eq)]
-pub struct Record(Vec<u8>);
-
-impl Record {
-    pub fn new(bytes: Vec<u8>) -> Result<Self, Error> {
-        if bytes.is_empty() || bytes.len() as u64 > RECORD_LIMIT {
-            return Err(Error::InvalidInventory);
-        }
-        Ok(Self(bytes))
-    }
-
-    pub fn bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    fn hash(&self) -> String {
-        hex::encode(Sha256::digest(&self.0))
-    }
-}
-
-impl Inventory {
-    fn contains(&self, tool: &Tool) -> bool {
-        self.tools.iter().any(|installed| &installed.tool == tool)
-    }
-}
-
-pub struct Store {
-    root: PathBuf,
-    // Never unlink a lock file: all processes must lock the same inode.
-    _lock: File,
-    owner_pid: u32,
-    root_handle: File,
-    repo_handle: File,
-    identity: Arc<()>,
-}
-
-/// Sealed evidence from one live Store guard, not a caller-authored path or
-/// Current. Recheck after waits; hold caller source/writer guards through
-/// reconciliation. This is integrity evidence, never execution authorization.
-pub struct GenerationExpectation {
-    identity: Arc<()>,
-    manifest: Option<Vec<u8>>,
-    current: Option<Current>,
-}
-
-impl GenerationExpectation {
-    /// Full inspected trees and hash-bound metadata for caller validation.
-    /// None means truly absent manifest, not a broken selected generation.
-    pub fn current(&self) -> Option<&Current> {
-        self.current.as_ref()
-    }
-}
-
-impl Drop for Store {
-    fn drop(&mut self) {
-        // Closing alone can leave flock held by a forked child's inherited
-        // open-file description. A fork copy must only close its File, never
-        // unlock the surviving acquiring process's shared description.
-        if self.owner_pid == std::process::id() {
-            let _ = self._lock.unlock();
-        }
-    }
-}
-
-pub struct Current {
-    pub tools: Vec<Tool>,
-    /// For bookkeeping only; not a trusted activation PATH.
-    pub bin: PathBuf,
-    /// Hash-checked bookkeeping from this generation. Caller validation
-    /// required.
-    pub record: Option<Record>,
-}
-
-impl Current {
-    /// Resources for an inspected member, not execution authorization.
-    pub fn tool_tree(&self, tool: &Tool) -> Option<PathBuf> {
-        self.tools.contains(tool).then_some(())?;
-        Some(self.bin.parent()?.join("tools").join(&tool.id))
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Unchanged,
-    Replaced,
-}
-
-impl Store {
-    /// Locks this clone's ignored .turbo/tools, without touching global state.
-    pub fn open(repo: &Path) -> Result<Self, Error> {
-        if !cfg!(unix) {
-            return Err(Error::UnsupportedPlatform);
-        }
-        let repo = fs::canonicalize(repo)?;
-        real_directory(&repo)?;
-        let repo_handle = File::open(&repo)?;
-        let turbo = repo.join(".turbo");
-        directory(&turbo)?;
-        let root = turbo.join("tools");
-        directory(&root)?;
-        let root_handle = File::open(&root)?;
-        let path = root.join("transaction.lock");
-        match fs::symlink_metadata(&path) {
-            Ok(m) if !m.is_file() || m.file_type().is_symlink() => return Err(Error::UnsafePath),
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
-        let owner_pid = std::process::id();
-        lock.try_lock().map_err(|e| match e {
-            std::fs::TryLockError::WouldBlock => Error::Busy,
-            std::fs::TryLockError::Error(e) => Error::Io(e),
-        })?;
-        let store = Self {
-            root,
-            _lock: lock,
-            owner_pid,
-            root_handle,
-            repo_handle,
-            identity: Arc::new(()),
-        };
-        store.check_root()?;
-        Ok(store)
-    }
-
-    /// Canonical actual caller-selected repository, never derived from
-    /// metadata.
-    pub fn repository_root(&self) -> Result<&Path, Error> {
-        self.root
-            .parent()
-            .and_then(Path::parent)
-            .ok_or(Error::UnsafePath)
-    }
-
-    fn check_root(&self) -> Result<(), Error> {
-        real_directory(self.repository_root()?)?;
-        real_directory(self.root.parent().ok_or(Error::UnsafePath)?)?;
-        real_directory(&self.root)?;
-        if self.owner_pid != std::process::id() || fs::canonicalize(&self.root)? != self.root {
-            return Err(Error::UnsafePath);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            for (handle, path) in [
-                (&self.root_handle, self.root.as_path()),
-                (&self.repo_handle, self.repository_root()?),
-            ] {
-                let held = handle.metadata()?;
-                let now = fs::metadata(path)?;
-                if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
-                    return Err(Error::UnsafePath);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn manifest_bytes(root: &Path) -> Result<Option<Vec<u8>>, Error> {
-        let path = root.join("manifest.json");
-        match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-            Ok(m) if !m.is_file() || m.file_type().is_symlink() => return Err(Error::UnsafePath),
-            _ => {}
-        }
-        let mut bytes = Vec::new();
-        File::open(path)?
-            .take(RECORD_LIMIT + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > RECORD_LIMIT {
-            return Err(Error::InvalidInventory);
-        }
-        Ok(Some(bytes))
-    }
-
-    /// Capture the actual manifest and full healthy selection under this guard.
-    /// Present invalid metadata or a missing generation is not an absent
-    /// baseline.
-    pub fn generation(&self) -> Result<GenerationExpectation, Error> {
-        self.check_root()?;
-        let manifest = Self::manifest_bytes(&self.root)?;
-        let current = self.current()?;
-        if manifest.is_some() && current.is_none() {
-            return Err(Error::InvalidInventory);
-        }
-        let expected = GenerationExpectation {
-            identity: self.identity.clone(),
-            manifest,
-            current,
-        };
-        self.check_generation(&expected)?;
-        Ok(expected)
-    }
-
-    /// Reverify exact bytes, held root identity, complete trees/shims and
-    /// record. Tokens are valid only on the acquiring live Store, including
-    /// after waits.
-    pub fn check_generation(&self, expected: &GenerationExpectation) -> Result<(), Error> {
-        self.check_root()?;
-        if !Arc::ptr_eq(&self.identity, &expected.identity)
-            || Self::manifest_bytes(&self.root)? != expected.manifest
-            || self.current()?.is_none() != expected.current.is_none()
-            || Self::manifest_bytes(&self.root)? != expected.manifest
-        {
-            return Err(Error::InvalidInventory);
-        }
-        self.check_root()
-    }
-
-    /// Read-only readiness at this exact repository root, never an ancestor.
-    /// No directories, transaction lock, or user state are created. This is
-    /// integrity/bookkeeping evidence, NOT authorization to execute repo data.
-    /// Reject publication observed during inspection; callers must still handle
-    /// later changes (this does not lease a generation against hostile edits).
-    pub fn inspect(repo: &Path) -> Result<Option<Current>, Error> {
-        if !cfg!(unix) {
-            return Err(Error::UnsupportedPlatform);
-        }
-        let repo = fs::canonicalize(repo)?;
-        real_directory(&repo)?;
-        let turbo = repo.join(".turbo");
-        let root = turbo.join("tools");
-        for path in [&turbo, &root] {
-            match real_directory(path) {
-                Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                result => result?,
-            }
-        }
-        let root_handle = File::open(&root)?;
-        let before = Self::manifest_bytes(&root)?;
-        let Some(inventory) = Self::inventory(&root)? else {
-            return Ok(None);
-        };
-        let record = Self::check(&root, &inventory)?;
-        if Self::manifest_bytes(&root)? != before {
-            return Err(Error::InvalidInventory);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            real_directory(&turbo)?;
-            real_directory(&root)?;
-            let held = root_handle.metadata()?;
-            let now = fs::metadata(&root)?;
-            if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
-                return Err(Error::UnsafePath);
-            }
-        }
-        Ok(Some(Current {
-            bin: root.join(inventory.generation).join("bin"),
-            tools: inventory.tools.into_iter().map(|t| t.tool).collect(),
-            record,
-        }))
-    }
-
-    fn inventory(root: &Path) -> Result<Option<Inventory>, Error> {
-        let Some(bytes) = Self::manifest_bytes(root)? else {
-            return Ok(None);
-        };
-        let inventory: Inventory = serde_json::from_slice(&bytes)?;
-        if inventory.schema != 1
-            || inventory
-                .record_sha256
-                .as_ref()
-                .is_some_and(|h| !is_sha256(h))
-            || !inventory.generation.starts_with("generation-")
-            || inventory
-                .tools
-                .iter()
-                .any(|installed| !is_sha256(&installed.tree_sha256))
-        {
-            return Err(Error::InvalidInventory);
-        }
-        component(&inventory.generation.to_ascii_lowercase())?;
-        validate_tools(
-            &inventory
-                .tools
-                .iter()
-                .map(|t| t.tool.clone())
-                .collect::<Vec<_>>(),
-        )?;
-        match real_directory(&root.join(&inventory.generation)) {
-            Ok(()) => Ok(Some(inventory)),
-            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    pub fn current(&self) -> Result<Option<Current>, Error> {
-        self.check_root()?;
-        let Some(inventory) = Self::inventory(&self.root)? else {
-            return Ok(None);
-        };
-        let record = Self::check(&self.root, &inventory)?;
-        Ok(Some(Current {
-            bin: self.root.join(inventory.generation).join("bin"),
-            tools: inventory.tools.into_iter().map(|t| t.tool).collect(),
-            record,
-        }))
-    }
-
-    /// Readiness for a complete desired tool set, without downloading or
-    /// staging. Damaged trees return false so provisioning can repair them
-    /// atomically.
-    pub fn is_current(&self, desired: &[Tool]) -> Result<bool, Error> {
-        validate_tools(desired)?;
-        let mut desired = desired.to_vec();
-        desired.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(self
-            .healthy_inventory()?
-            .is_some_and(|old| old.tools.iter().map(|t| &t.tool).eq(desired.iter())))
-    }
-
-    /// Whether reconciliation can copy this exact tool without preparation.
-    /// A damaged sibling tree or shim invalidates reuse of the entire
-    /// generation.
-    pub fn can_reuse(&self, tool: &Tool) -> Result<bool, Error> {
-        validate_tools(std::slice::from_ref(tool))?;
-        Ok(self
-            .healthy_inventory()?
-            .is_some_and(|old| old.contains(tool)))
-    }
-
-    /// Healthy tree for adapter-specific resource verification while holding
-    /// this Store guard. Not activation authorization or resolution semantics.
-    pub fn reusable_tree(&self, tool: &Tool, desired: &[Tool]) -> Result<Option<PathBuf>, Error> {
-        validate_tools(desired)?;
-        if !desired.contains(tool) {
-            return Err(Error::InvalidInventory);
-        }
-        Ok(self
-            .healthy_inventory()?
-            .filter(|old| old.contains(tool))
-            .map(|old| self.root.join(old.generation).join("tools").join(&tool.id)))
-    }
-
-    fn healthy_inventory(&self) -> Result<Option<Inventory>, Error> {
-        self.check_root()?;
-        let Some(old) = Self::inventory(&self.root)? else {
-            return Ok(None);
-        };
-        match Self::check(&self.root, &old) {
-            Ok(_) => Ok(Some(old)),
-            // Metadata/path validation above remains fail-closed. Damaged install
-            // contents can be rebuilt, but must never be copied into staging.
-            Err(Error::InvalidInventory | Error::UnsafePath) => Ok(None),
-            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn record(root: &Path, inventory: &Inventory) -> Result<Option<Record>, Error> {
-        let path = root.join(&inventory.generation).join("record.json");
-        let metadata = match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound && inventory.record_sha256.is_none() => {
-                return Ok(None);
-            }
-            result => result?,
-        };
-        let expected = inventory
-            .record_sha256
-            .as_ref()
-            .ok_or(Error::InvalidInventory)?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return Err(Error::UnsafePath);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.nlink() != 1 || metadata.mode() & 0o7022 != 0 {
-                return Err(Error::UnsafePath);
-            }
-        }
-        let mut bytes = Vec::new();
-        File::open(path)?
-            .take(RECORD_LIMIT + 1)
-            .read_to_end(&mut bytes)?;
-        let record = Record::new(bytes)?;
-        if record.hash() != *expected {
-            return Err(Error::InvalidInventory);
-        }
-        Ok(Some(record))
-    }
-
-    fn check(root: &Path, inventory: &Inventory) -> Result<Option<Record>, Error> {
-        let generation = root.join(&inventory.generation);
-        real_directory(&generation)?;
-        let tools = generation.join("tools");
-        real_directory(&tools)?;
-        let bin = generation.join("bin");
-        real_directory(&bin)?;
-        let mut names = BTreeSet::new();
-        for installed in &inventory.tools {
-            let tree = tools.join(&installed.tool.id);
-            if tree_hash(&tree)? != installed.tree_sha256 {
-                return Err(Error::InvalidInventory);
-            }
-            check_executables(&tree, &installed.tool)?;
-            for (name, executable) in &installed.tool.executables {
-                names.insert(name.clone());
-                let shim = bin.join(name);
-                if !fs::symlink_metadata(&shim)?.file_type().is_symlink()
-                    || fs::read_link(shim)? != shim_target(&installed.tool.id, executable)
-                {
-                    return Err(Error::UnsafePath);
-                }
-            }
-        }
-        let actual = fs::read_dir(bin)?
-            .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
-            .collect::<Result<BTreeSet<_>, io::Error>>()?;
-        if actual != names {
-            return Err(Error::InvalidInventory);
-        }
-        Self::record(root, inventory)
-    }
-
-    /// Mutable access serializes transactions sharing this lock handle.
-    /// Stages a whole desired generation before publishing it. The callback
-    /// writes only into the provided empty private tool directory. It must
-    /// not mutate any prior generation or run untrusted installation hooks.
-    /// Failures before publication leave the prior manifest and trees
-    /// untouched. After publication a durability error may mean the new
-    /// state is selected.
-    pub fn reconcile(
-        &mut self,
-        desired: &[Tool],
-        stage_tool: impl FnMut(&Tool, &Path) -> Result<(), Error>,
-    ) -> Result<Outcome, Error> {
-        self.reconcile_checked(desired, stage_tool, || Ok(()))
-    }
-
-    /// Check the caller's transaction precondition after staging/flush and
-    /// before selecting the complete generation (also checked for an
-    /// unchanged result). Hold any caller-owned writer guard across this
-    /// call, not just the callback.
-    pub fn reconcile_checked(
-        &mut self,
-        desired: &[Tool],
-        stage_tool: impl FnMut(&Tool, &Path) -> Result<(), Error>,
-        before_publish: impl FnOnce() -> Result<(), Error>,
-    ) -> Result<Outcome, Error> {
-        self.reconcile_prepared(desired, false, None, stage_tool, before_publish)
-    }
-
-    /// Replace the whole generation using fresh adapter preparations, including
-    /// healthy identical tools. Never copy old trees or change readiness truth.
-    /// The same validation and final precondition apply as in ordinary
-    /// reconcile.
-    pub fn force_reconcile_checked(
-        &mut self,
-        desired: &[Tool],
-        stage_tool: impl FnMut(&Tool, &Path) -> Result<(), Error>,
-        before_publish: impl FnOnce() -> Result<(), Error>,
-    ) -> Result<Outcome, Error> {
-        self.reconcile_prepared(desired, true, None, stage_tool, before_publish)
-    }
-
-    /// Select caller-validated metadata atomically with the complete cohort.
-    /// Capture generation(), validate its record and full tool resources under
-    /// caller guards, and check_generation() after waits. This call rechecks at
-    /// entry and after the final caller check on BOTH unchanged and changed
-    /// paths. Metadata differences replace the generation; force freshly
-    /// stages every tool without changing can_reuse health truth. Ordinary
-    /// wrappers select record=None, rather than preserving potentially
-    /// stale caller metadata.
-    pub fn reconcile_recorded_checked(
-        &mut self,
-        desired: &[Tool],
-        record: &Record,
-        expected: &GenerationExpectation,
-        force: bool,
-        stage_tool: impl FnMut(&Tool, &Path) -> Result<(), Error>,
-        before_publish: impl FnOnce() -> Result<(), Error>,
-    ) -> Result<Outcome, Error> {
-        self.reconcile_prepared(
-            desired,
-            force,
-            Some((record, expected)),
-            stage_tool,
-            before_publish,
-        )
-    }
-
-    fn reconcile_prepared(
-        &mut self,
-        desired: &[Tool],
-        force: bool,
-        recorded: Option<(&Record, &GenerationExpectation)>,
-        mut stage_tool: impl FnMut(&Tool, &Path) -> Result<(), Error>,
-        before_publish: impl FnOnce() -> Result<(), Error>,
-    ) -> Result<Outcome, Error> {
-        validate_tools(desired)?;
-        if let Some((_, expected)) = recorded {
-            self.check_generation(expected)?;
-        }
-        let record_sha256 = recorded.map(|(record, _)| record.hash());
-        let old = self.healthy_inventory()?;
-        let valid_old = old.as_ref().filter(|_| !force);
-        let mut desired = desired.to_vec();
-        desired.sort_by(|a, b| a.id.cmp(&b.id));
-        if valid_old.is_some_and(|old| {
-            old.tools.iter().map(|t| &t.tool).eq(desired.iter())
-                && old.record_sha256 == record_sha256
-        }) {
-            before_publish()?;
-            self.check_root()?;
-            if let Some((_, expected)) = recorded {
-                self.check_generation(expected)?;
-            }
-            return Ok(Outcome::Unchanged);
-        }
-        let stage = tempfile::Builder::new()
-            .prefix("generation-")
-            .tempdir_in(&self.root)?;
-        let tools = stage.path().join("tools");
-        directory(&tools)?;
-        let bin = stage.path().join("bin");
-        directory(&bin)?;
-        let mut installed = Vec::new();
-        for tool in desired {
-            let tree = tools.join(&tool.id);
-            directory(&tree)?;
-            if let Some(old) = valid_old.filter(|old| old.contains(&tool)) {
-                copy_tree(
-                    &self.root.join(&old.generation).join("tools").join(&tool.id),
-                    &tree,
-                )?;
-            } else {
-                stage_tool(&tool, &tree)?;
-            }
-            let tree_sha256 = tree_hash(&tree)?;
-            check_executables(&tree, &tool)?;
-            for (name, path) in &tool.executables {
-                make_link(&shim_target(&tool.id, path), &bin.join(name))?;
-            }
-            installed.push(Installed { tool, tree_sha256 });
-        }
-        if let Some((record, _)) = recorded {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            options
-                .open(stage.path().join("record.json"))?
-                .write_all(record.bytes())?;
-        }
-        let inventory = Inventory {
-            schema: 1,
-            record_sha256,
-            generation: stage
-                .path()
-                .file_name()
-                .ok_or(Error::UnsafePath)?
-                .to_string_lossy()
-                .into_owned(),
-            tools: installed,
-        };
-        // Flush all files and containing directories BEFORE selecting this tree.
-        sync_tree(stage.path())?;
-        let mut manifest = tempfile::NamedTempFile::new_in(&self.root)?;
-        let bytes = serde_json::to_vec(&inventory)?;
-        if bytes.len() >= 1024 * 1024 {
-            return Err(Error::InvalidInventory);
-        }
-        manifest.write_all(&bytes)?;
-        manifest.write_all(b"\n")?;
-        manifest.as_file().sync_all()?;
-        // Keep before publication: a crash can leave an inactive orphan, never a
-        // manifest pointing to a dropped TempDir. Cleanup is a separate operation.
-        let _ = stage.keep();
-        sync_directory(&self.root)?;
-        before_publish()?;
-        self.check_root()?;
-        Self::check(&self.root, &inventory)?;
-        if let Some((_, expected)) = recorded {
-            self.check_generation(expected)?;
-        }
-        manifest
-            .persist(self.root.join("manifest.json"))
-            .map_err(|e| Error::Io(e.error))?;
-        sync_directory(&self.root).map_err(|e| Error::Published(Box::new(e)))?;
-        Ok(Outcome::Replaced)
-    }
-}
 
 fn component(value: &str) -> Result<(), Error> {
     // Conservative cross-filesystem spelling: no traversal, ADS, DOS devices or
@@ -737,23 +212,48 @@ fn is_sha256(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn validate_tool(tool: &Tool) -> Result<(), Error> {
+    component(&tool.id)?;
+    component(&tool.staging.adapter)?;
+    if tool.version.is_empty()
+        || tool.platform.is_empty()
+        || !is_sha256(&tool.artifact_sha256)
+        || tool.executables.is_empty()
+    {
+        return Err(Error::InvalidInventory);
+    }
+    for name in tool.executables.keys() {
+        component(name)?;
+    }
+    selection::validate(tool)
+}
+
+/// A complete selection: every tool valid, ids and export names unique, and
+/// every launcher naming only selected trees (never a host tool as a tree).
 fn validate_tools(tools: &[Tool]) -> Result<(), Error> {
     let mut ids = BTreeSet::new();
+    let mut tree_ids = BTreeSet::new();
     let mut names = BTreeSet::new();
     for tool in tools {
-        component(&tool.id)?;
-        if !ids.insert(&tool.id)
-            || tool.version.is_empty()
-            || tool.platform.is_empty()
-            || !is_sha256(&tool.artifact_sha256)
-            || tool.executables.is_empty()
-        {
+        validate_tool(tool)?;
+        if !ids.insert(tool.id.as_str()) || !tool.executables.keys().all(|n| names.insert(n)) {
             return Err(Error::InvalidInventory);
         }
-        for (name, path) in &tool.executables {
-            component(name)?;
-            relative(path)?;
-            if !names.insert(name) {
+        if !tool.is_host() {
+            tree_ids.insert(tool.id.as_str());
+        }
+    }
+    for tool in tools {
+        for export in tool.executables.values() {
+            if !export
+                .tree_files(&tool.id)
+                .iter()
+                .all(|(id, ..)| tree_ids.contains(id))
+            {
                 return Err(Error::InvalidInventory);
             }
         }
@@ -761,30 +261,118 @@ fn validate_tools(tools: &[Tool]) -> Result<(), Error> {
     Ok(())
 }
 
+/// A directory setup creates: real, owned by the effective user, and not
+/// writable by anyone else.
 fn real_directory(path: &Path) -> Result<(), Error> {
     let m = fs::symlink_metadata(path)?;
     if !m.is_dir() || m.file_type().is_symlink() {
         return Err(Error::UnsafePath);
     }
     #[cfg(unix)]
-    if std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o022 != 0 {
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !private_to_user(m.mode(), m.uid()) {
+            return Err(Error::UnsafePath);
+        }
+    }
+    // Opened without following, which rejects junctions and every other
+    // reparse point; owner and DACL are then read from that handle.
+    #[cfg(windows)]
+    match dacl::open(path, true) {
+        Ok(file) => store_object(&file)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e.into()),
+        Err(_) => return Err(Error::UnsafePath),
+    }
+    Ok(())
+}
+
+/// Windows store objects are owned by this user, SYSTEM or Administrators,
+/// and grant nobody else access: anyone else who could write a tree file
+/// could change what an unchanged seal vouches for.
+#[cfg(windows)]
+fn store_object(file: &File) -> Result<(), Error> {
+    dacl::check_store(file).map_err(|_| Error::UnsafePath)
+}
+
+#[cfg(unix)]
+fn private_to_user(mode: u32, uid: u32) -> bool {
+    mode & 0o022 == 0 && uid == rustix::process::geteuid().as_raw()
+}
+
+/// The repository root and the `.turbo` directory other turbo commands share
+/// keep the modes the user's umask gave them (0775 under Ubuntu's default),
+/// so only world-writable directories are rejected. Unix setup checks
+/// `.turbo` through a pinned descriptor instead (see `repo_turbo`).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn shared_directory(path: &Path) -> Result<(), Error> {
+    let m = fs::symlink_metadata(path)?;
+    if !m.is_dir() || m.file_type().is_symlink() {
+        return Err(Error::UnsafePath);
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o002 != 0 {
+        return Err(Error::UnsafePath);
+    }
+    #[cfg(windows)]
+    if std::os::windows::fs::MetadataExt::file_attributes(&m) & 0x400 != 0 {
         return Err(Error::UnsafePath);
     }
     Ok(())
 }
 
-fn directory(path: &Path) -> Result<(), Error> {
+/// Lock paths use `/`; never join them unsplit onto a Windows verbatim path.
+fn relative_path(value: &str) -> PathBuf {
+    value.split('/').collect()
+}
+
+/// PATHEXT type of a Windows export. Forwarders interpolate the target into a
+/// batch line, so `.cmd` targets use a conservative spelling without `%`/`!`.
+#[cfg(windows)]
+fn windows_kind(path: &str) -> Result<&'static str, Error> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".exe") {
+        Ok("exe")
+    } else if lower.ends_with(".cmd")
+        && path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./".contains(&b))
+    {
+        Ok("cmd")
+    } else {
+        Err(Error::UnsupportedPlatform)
+    }
+}
+
+/// The PATH entry for a portable export name. Windows keeps the target's
+/// PATHEXT extension so `name` resolves to `name.exe` or `name.cmd`.
+fn shim_name(name: &str, export: &Export) -> Result<String, Error> {
+    #[cfg(windows)]
+    return Ok(match export {
+        Export::File(path) | Export::InPlace { in_place: path } => {
+            format!("{name}.{}", windows_kind(path)?)
+        }
+        Export::Launch(_) => format!("{name}.cmd"),
+    });
+    #[cfg(not(windows))]
+    {
+        let _ = export;
+        Ok(name.to_owned())
+    }
+}
+
+/// Create an owner-only directory, or check an existing one with `existing`.
+/// A umask only clears bits, so any umask that leaves the owner its own
+/// permissions yields exactly 0700.
+fn create_directory(path: &Path, existing: fn(&Path) -> Result<(), Error>) -> Result<(), Error> {
     match fs::symlink_metadata(path) {
-        Ok(_) => real_directory(path),
+        Ok(_) => existing(path),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(false);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
+            match create_private_directory(path) {
+                Ok(()) => {}
+                // A concurrent setup created it first.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return existing(path),
+                Err(e) => return Err(e.into()),
             }
-            builder.create(path)?;
             sync_directory(path.parent().ok_or(Error::UnsafePath)?)?;
             Ok(())
         }
@@ -792,37 +380,98 @@ fn directory(path: &Path) -> Result<(), Error> {
     }
 }
 
-fn shim_target(id: &str, path: &str) -> PathBuf {
-    PathBuf::from("../tools").join(id).join(path)
+fn directory(path: &Path) -> Result<(), Error> {
+    create_directory(path, real_directory)
 }
 
-fn make_link(target: &Path, path: &Path) -> Result<(), Error> {
+/// A [`real_directory`] that other users cannot read either. The Cargo homes
+/// below it hold private dependency sources and credentials.
+fn owner_only_directory(path: &Path) -> Result<(), Error> {
+    real_directory(path)?;
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(target, path)?;
-        Ok(())
+        use std::os::unix::fs::MetadataExt;
+        if fs::symlink_metadata(path)?.mode() & 0o077 != 0 {
+            return Err(Error::UnsafePath);
+        }
     }
-    #[cfg(not(unix))]
+    Ok(())
+}
+
+/// A new directory only this user can access: mode 0700, or a protected
+/// owner-only DACL that its children inherit, so nothing under it inherits
+/// grants from wherever the store lives.
+fn create_private_directory(path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    return dacl::create_directory(path);
+    #[cfg(not(windows))]
     {
-        let _ = (target, path);
-        Err(Error::UnsupportedPlatform)
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(path)
     }
 }
 
-fn check_executables(root: &Path, tool: &Tool) -> Result<(), Error> {
-    for path in tool.executables.values() {
-        let resolved = fs::canonicalize(root.join(path))?;
-        if !resolved.starts_with(root) || !resolved.is_file() {
-            return Err(Error::UnsafePath);
+/// Every tree file an export runs or passes exists inside its own tree, and
+/// every file it runs is executable. Host executables must exist as executable
+/// files on the host. `tree` maps a tool id to its tree root.
+fn check_executables(tool: &Tool, tree: impl Fn(&str) -> Option<PathBuf>) -> Result<(), Error> {
+    for export in tool.executables.values() {
+        if let Some(host) = export.host_program() {
+            check_host_executable(Path::new(host))?;
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Installer-owned files need owner execute; group/other execute
-            // alone does not make the exported binary runnable by its owner.
-            if fs::metadata(resolved)?.permissions().mode() & 0o100 == 0 {
-                return Err(Error::InvalidInventory);
+        for (id, path, executed) in export.tree_files(&tool.id) {
+            let root = fs::canonicalize(tree(id).ok_or(Error::InvalidInventory)?)?;
+            let resolved = fs::canonicalize(root.join(relative_path(path)))?;
+            if !resolved.starts_with(&root) || !resolved.is_file() {
+                return Err(Error::UnsafePath);
             }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                // Installer-owned files need owner execute; group/other execute
+                // alone does not make the exported binary runnable by its owner.
+                if executed && fs::metadata(resolved)?.permissions().mode() & 0o100 == 0 {
+                    return Err(Error::InvalidInventory);
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = executed;
+        }
+    }
+    Ok(())
+}
+
+/// Checks that a host-provided executable still exists and is runnable.
+/// Follows symlinks because system tools (e.g. `/usr/bin/python3` or rustup
+/// proxies) are routinely symlinks owned by root.
+fn check_host_executable(path: &Path) -> Result<(), Error> {
+    if !path.is_absolute() {
+        return Err(Error::UnsafePath);
+    }
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(Error::NotInstalled(format!(
+                "host binary {}",
+                path.display()
+            )));
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if !metadata.is_file() {
+        return Err(Error::Damaged(format!("host binary {}", path.display())));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(Error::Damaged(format!("host binary {}", path.display())));
         }
     }
     Ok(())
@@ -844,7 +493,11 @@ fn tree_hash(root: &Path) -> Result<String, Error> {
         hash.update(name.as_bytes());
         if m.file_type().is_symlink() {
             let target = fs::read_link(path)?;
-            if target.is_absolute() || !fs::canonicalize(path)?.starts_with(root) {
+            let resolved = match fs::canonicalize(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Error::UnsafePath),
+                resolved => resolved?,
+            };
+            if target.is_absolute() || !resolved.starts_with(root) {
                 return Err(Error::UnsafePath);
             }
             hash.update(b"link");
@@ -852,6 +505,8 @@ fn tree_hash(root: &Path) -> Result<String, Error> {
             hash.update((target.len() as u64).to_le_bytes());
             hash.update(target.as_bytes());
         } else if m.is_file() {
+            // Unix never hard-links into trees. Windows `.exe` exports are hard
+            // links to tree files, so its link count is not checked.
             #[cfg(unix)]
             {
                 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -863,6 +518,8 @@ fn tree_hash(root: &Path) -> Result<String, Error> {
             hash.update(b"file");
             hash.update(m.len().to_le_bytes());
             let mut file = File::open(path)?;
+            #[cfg(windows)]
+            store_object(&file)?;
             let mut bytes = [0; 8192];
             loop {
                 let n = file.read(&mut bytes)?;
@@ -900,19 +557,54 @@ fn walk(dir: &Path, visit: &mut impl FnMut(&Path) -> Result<(), Error>) -> Resul
     Ok(())
 }
 
-fn copy_tree(source: &Path, dest: &Path) -> Result<(), Error> {
-    walk(source, &mut |path| {
-        let out = dest.join(path.strip_prefix(source).map_err(|_| Error::UnsafePath)?);
-        let m = fs::symlink_metadata(path)?;
-        if m.file_type().is_symlink() {
-            make_link(&fs::read_link(path)?, &out)?;
-        } else if m.is_dir() {
-            directory(&out)?;
-        } else {
-            fs::copy(path, out)?;
-        }
-        Ok(())
-    })
+/// Files only: directories stay writable so the store can still be deleted
+/// with `rm -rf`. Unix only: on Windows the read-only attribute also blocks
+/// the deletion and replacement the store relies on.
+fn make_read_only(root: &Path) -> Result<(), Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        walk(root, &mut |path| {
+            let m = fs::symlink_metadata(path)?;
+            let mode = m.permissions().mode() & 0o7777;
+            if m.is_file() && mode & 0o222 != 0 {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode & !0o222))?;
+            }
+            Ok(())
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    Ok(())
+}
+
+/// A new owner-only file in a private staging directory.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)?.write_all(bytes)?;
+    Ok(())
+}
+
+/// Bounded read of a regular, non-symlink file.
+fn read_bounded(path: &Path) -> Result<Vec<u8>, Error> {
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_file() || metadata.len() > RECORD_LIMIT {
+        return Err(Error::UnsafePath);
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(RECORD_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > RECORD_LIMIT {
+        return Err(Error::UnsafePath);
+    }
+    Ok(bytes)
 }
 
 fn sync_directory(path: &Path) -> Result<(), Error> {
@@ -927,6 +619,26 @@ fn sync_directory(path: &Path) -> Result<(), Error> {
     Ok(())
 }
 
+fn sync_entry(path: &Path, is_dir: bool) -> Result<(), Error> {
+    #[cfg(target_vendor = "apple")]
+    {
+        let _ = is_dir;
+        rustix::fs::fsync(File::open(path)?).map_err(io::Error::from)?;
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    if is_dir {
+        sync_directory(path)?;
+    } else {
+        // FlushFileBuffers requires write access on Windows.
+        OpenOptions::new()
+            .read(true)
+            .write(cfg!(windows))
+            .open(path)?
+            .sync_all()?;
+    }
+    Ok(())
+}
+
 fn sync_tree(root: &Path) -> Result<(), Error> {
     let mut dirs = vec![root.to_path_buf()];
     walk(root, &mut |path| {
@@ -934,15 +646,25 @@ fn sync_tree(root: &Path) -> Result<(), Error> {
         if m.is_dir() {
             dirs.push(path.to_path_buf());
         } else if m.is_file() {
-            File::open(path)?.sync_all()?;
+            sync_entry(path, false)?;
         }
         Ok(())
     })?;
     for dir in dirs.into_iter().rev() {
-        sync_directory(&dir)?;
+        sync_entry(&dir, true)?;
     }
+    // Each F_FULLFSYNC flushes the whole drive cache, so one here covers the tree.
+    #[cfg(target_vendor = "apple")]
+    rustix::fs::fcntl_fullfsync(File::open(root)?).map_err(io::Error::from)?;
     Ok(())
 }
 
+/// A program that exits 7 only when it runs from inside its own tree, built
+/// from `windows/probe.rs` for the Windows tests here and in `turborepo-cli`.
+#[cfg(all(windows, feature = "test-support"))]
+pub const IN_PLACE_PROBE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/probe.exe"));
+
 #[cfg(all(test, unix))]
 mod tests;
+#[cfg(all(test, windows))]
+mod windows_tests;

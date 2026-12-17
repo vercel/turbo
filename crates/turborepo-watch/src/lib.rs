@@ -136,8 +136,20 @@ impl OutputWatcher for InProcessOutputWatcher {
     }
 }
 
+/// Selects managed tools for one run exactly like a new `turbo run` does:
+/// `None` for an unmanaged repository, an error with `turbo setup` guidance
+/// for missing, stale or drifted managed state.
+pub type ManagedSelector =
+    Box<dyn Fn() -> Result<Option<Arc<run::ManagedRun>>, run::Error> + Send + Sync>;
+
+/// The selection's portable identity, `None` when unmanaged.
+fn managed_identity(selection: Option<&Arc<run::ManagedRun>>) -> Option<&str> {
+    selection.map(|tools| tools.snapshot().fingerprint())
+}
+
 pub struct WatchClient {
     run: Arc<Run>,
+    select_managed: ManagedSelector,
     /// The package graph from the most recent full run, reused by partial
     /// (`ChangedPackages::Some`) reruns whose changed files provably cannot
     /// alter it. See `package_graph_invalidated`.
@@ -216,9 +228,15 @@ impl<S: Clone> WatchRunLifecycle<S> {
         self.active_runs.push(handle);
     }
 
-    async fn settle_completed(&mut self) {
+    /// Returns the errors of runs that failed before or around their tasks,
+    /// such as a missing package manager or stale managed tools. Watch keeps
+    /// going, but must report them instead of idling silently.
+    async fn settle_completed(&mut self) -> Vec<run::Error> {
+        let mut failures = Vec::new();
         for handle in &mut self.active_runs {
-            let _ = (&mut handle.run_task).await;
+            if let Ok(Err(error)) = (&mut handle.run_task).await {
+                failures.push(error);
+            }
         }
         for handle in &self.active_runs {
             if handle.run_task.is_finished() {
@@ -227,6 +245,7 @@ impl<S: Clone> WatchRunLifecycle<S> {
         }
         self.active_runs
             .retain(|handle| !handle.run_task.is_finished());
+        failures
     }
 
     async fn stop_tasks<F, Fut>(&self, mut stop: F)
@@ -351,6 +370,10 @@ pub enum Error {
     PackageChangeClosed,
     #[error("Package change channel lagged.")]
     PackageChangeLagged,
+    #[error(
+        "Managed tools changed after `turbo watch` started. Restart `turbo watch` to use them."
+    )]
+    ManagedToolsChanged,
     #[error(transparent)]
     UI(#[from] turborepo_ui::Error),
     #[error("Invalid config: {0}")]
@@ -423,12 +446,15 @@ impl WatchTaskSelection<'_> {
 }
 
 impl WatchClient {
+    /// `base.managed_environment` is the startup selection, already activated
+    /// for turbo's own probes; `select_managed` reselects for each rerun.
     #[expect(
         clippy::result_large_err,
         reason = "retain the structured watch-mode error type"
     )]
     pub async fn new(
         base: RunBuilderInput,
+        select_managed: ManagedSelector,
         experimental_write_cache: bool,
         telemetry: CommandEventBuilder,
         query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
@@ -477,7 +503,13 @@ impl WatchClient {
             )
             .map_err(|e| Error::PackageWatcher(format!("{e:?}")))?,
         );
-        let scm = SCM::new(&base.repo_root);
+        let scm = SCM::new(&base.repo_root).with_file_hash_mode(
+            if base.opts.future_flags.hash_file_permissions {
+                turborepo_scm::FileHashMode::ExecutableBit
+            } else {
+                turborepo_scm::FileHashMode::ContentOnly
+            },
+        );
         let hash_watcher = Arc::new(HashWatcher::new(
             base.repo_root.clone(),
             package_watcher.watch_discovery(),
@@ -492,6 +524,7 @@ impl WatchClient {
         let package_changes_watcher = PackageChangesWatcher::new(
             base.repo_root.clone(),
             watcher.source(),
+            package_watcher.watch_discovery(),
             hash_watcher.clone(),
             custom_turbo_json_path,
             base.opts.run_opts.single_package,
@@ -575,6 +608,7 @@ impl WatchClient {
         Ok(Self {
             base,
             run,
+            select_managed,
             shared_pkg_graph,
             watched_packages,
             _watching: watching,
@@ -663,8 +697,8 @@ impl WatchClient {
 
         let run_fut = async {
             loop {
-                notify_run.notified().await;
-                let some_changed_packages = Self::take_pending_changes(&pending_changes);
+                let some_changed_packages =
+                    Self::wait_for_pending_changes(&pending_changes, &notify_run).await;
 
                 if let Some(mut changed_packages) = some_changed_packages {
                     // Stop impacted tasks and wait for prior runs to finish
@@ -702,7 +736,13 @@ impl WatchClient {
                         active_runs = self.lifecycle.active_runs.len(),
                         "waiting for runs to complete"
                     );
-                    self.lifecycle.settle_completed().await;
+                    for error in self.lifecycle.settle_completed().await {
+                        turborepo_log::error(
+                            turborepo_log::Source::turbo(turborepo_log::Subsystem::Run),
+                            error.to_string(),
+                        )
+                        .emit();
+                    }
                     debug!("all runs completed, ready for next event");
                 }
             }
@@ -740,6 +780,39 @@ impl WatchClient {
                     Self::handle_change_event(&pending, PackageChangeEvent::Rediscover);
                     notify.notify_one();
                 }
+            }
+        }
+    }
+
+    async fn wait_for_pending_changes(
+        pending: &Mutex<ChangedPackages>,
+        notify: &Notify,
+    ) -> Option<ChangedPackages> {
+        const QUIET: Duration = Duration::from_millis(200);
+        const MAXIMUM: Duration = Duration::from_secs(1);
+
+        notify.notified().await;
+        let maximum = tokio::time::Instant::now() + MAXIMUM;
+        loop {
+            {
+                let mut guard = pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.is_empty() {
+                    return None;
+                }
+                if matches!(*guard, ChangedPackages::All) {
+                    return Some(std::mem::take(guard.deref_mut()));
+                }
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= maximum
+                || tokio::time::timeout_at((now + QUIET).min(maximum), notify.notified())
+                    .await
+                    .is_err()
+            {
+                return Self::take_pending_changes(pending);
             }
         }
     }
@@ -865,6 +938,24 @@ impl WatchClient {
         selection.packages
     }
 
+    /// Reselects managed tools for a rerun like a new `turbo run`, so drift
+    /// fails with `turbo setup` guidance instead of running system tools.
+    /// turbo's own probes were activated once at startup, so a selection that
+    /// differs from the startup one needs a restart, not a silent switch.
+    #[expect(
+        clippy::result_large_err,
+        reason = "retain the structured watch-mode error type"
+    )]
+    fn reselect_managed(&self) -> Result<Option<Arc<run::ManagedRun>>, Error> {
+        let current = (self.select_managed)()?;
+        if managed_identity(current.as_ref())
+            != managed_identity(self.base.managed_environment.as_ref())
+        {
+            return Err(Error::ManagedToolsChanged);
+        }
+        Ok(current)
+    }
+
     /// Start executing tasks.
     ///
     /// If `changed_packages` is `Some(set)`, only tasks in those packages run.
@@ -899,6 +990,7 @@ impl WatchClient {
                     version: self.base.version,
                     color_config: self.base.color_config,
                     api_auth: self.base.api_auth.clone(),
+                    managed_environment: self.reselect_managed()?,
                 };
 
                 let signal_handler = self.handler.clone();
@@ -983,6 +1075,7 @@ impl WatchClient {
                     version: self.base.version,
                     color_config: self.base.color_config,
                     api_auth: self.base.api_auth.clone(),
+                    managed_environment: self.reselect_managed()?,
                 };
 
                 let mut run_builder = RunBuilder::new(base.clone(), None)?
@@ -1020,6 +1113,9 @@ impl WatchClient {
 }
 
 #[cfg(test)]
+mod coordinator_tests;
+
+#[cfg(test)]
 mod impacted_selection_tests;
 
 #[cfg(test)]
@@ -1027,6 +1123,7 @@ mod test {
     use std::{
         collections::HashSet,
         sync::{Arc, Mutex},
+        time::Duration,
     };
 
     use tokio::sync::{Notify, broadcast, oneshot};
@@ -1170,6 +1267,39 @@ mod test {
     }
 
     #[tokio::test]
+    async fn lifecycle_returns_failed_runs_for_reporting() {
+        // A run that fails outside its tasks, such as on stale managed tools,
+        // must surface instead of leaving watch silently idle.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut lifecycle = WatchRunLifecycle::new();
+        let (succeeded, done) = recording_run("succeeded", &events);
+        lifecycle.push(succeeded);
+        done.complete();
+        lifecycle.push(RunHandle {
+            stopper: RecordingStopper {
+                name: "failed",
+                events: events.clone(),
+                completion: Arc::new(Mutex::new(None)),
+            },
+            run_task: tokio::spawn(async {
+                Err(turborepo_run::Error::ManagedTools("run turbo setup".into()))
+            }),
+        });
+        let failures: Vec<_> = lifecycle
+            .settle_completed()
+            .await
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            failures,
+            ["managed setup validation failed: run turbo setup"]
+        );
+        assert!(lifecycle.active_runs.is_empty());
+        assert_eq!(lifecycle.background_stoppers.len(), 2);
+    }
+
+    #[tokio::test]
     async fn lifecycle_shutdown_joins_before_returning_cache_owners() {
         // The callback represents the signal-selected stop policy. Actual
         // RunStopper signal and cache behavior stays in the real watch smokes.
@@ -1208,6 +1338,176 @@ mod test {
                 ]
             );
         }
+    }
+
+    async fn assert_pending(mut future: std::pin::Pin<&mut impl Future>) {
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+    }
+
+    fn notify_change(pending: &Mutex<ChangedPackages>, notify: &Notify, event: PackageChangeEvent) {
+        WatchClient::handle_change_event(pending, event);
+        notify.notify_one();
+    }
+
+    fn assert_batch(batch: Option<ChangedPackages>, expected_packages: &[&str], paths: &[&str]) {
+        let Some(ChangedPackages::Some {
+            packages,
+            changed_files,
+        }) = batch
+        else {
+            panic!("expected a partial change batch");
+        };
+        assert_eq!(
+            packages,
+            expected_packages
+                .iter()
+                .copied()
+                .map(PackageName::from)
+                .collect()
+        );
+        assert_eq!(changed_files, files(paths));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_changes_coalesce_five_edits_until_quiet() {
+        let pending = Mutex::new(ChangedPackages::default());
+        let notify = Notify::new();
+        let batch = WatchClient::wait_for_pending_changes(&pending, &notify);
+        tokio::pin!(batch);
+
+        for edit in 0..5 {
+            notify_change(
+                &pending,
+                &notify,
+                make_package_changed_with_files("web", &[&format!("apps/web/{edit}.ts")]),
+            );
+            assert_pending(batch.as_mut()).await;
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+        assert_pending(batch.as_mut()).await;
+        tokio::time::advance(Duration::from_millis(99)).await;
+        assert_pending(batch.as_mut()).await;
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert_batch(
+            batch.await,
+            &["web"],
+            &[
+                "apps/web/0.ts",
+                "apps/web/1.ts",
+                "apps/web/2.ts",
+                "apps/web/3.ts",
+                "apps/web/4.ts",
+            ],
+        );
+        assert!(WatchClient::take_pending_changes(&pending).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_changes_flush_continuous_edits_at_maximum() {
+        let started = tokio::time::Instant::now();
+        let pending = Mutex::new(ChangedPackages::default());
+        let notify = Notify::new();
+        let batch = WatchClient::wait_for_pending_changes(&pending, &notify);
+        tokio::pin!(batch);
+
+        for _ in 0..10 {
+            notify_change(&pending, &notify, make_package_changed("web"));
+            assert_pending(batch.as_mut()).await;
+            tokio::time::advance(Duration::from_millis(100)).await;
+        }
+        notify_change(&pending, &notify, make_package_changed("ui"));
+        assert_batch(batch.await, &["web", "ui"], &[]);
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_changes_rediscover_is_immediate() {
+        let pending = Mutex::new(ChangedPackages::default());
+        let notify = Notify::new();
+        notify_change(&pending, &notify, make_rediscover());
+        let started = tokio::time::Instant::now();
+        assert!(matches!(
+            WatchClient::wait_for_pending_changes(&pending, &notify).await,
+            Some(ChangedPackages::All)
+        ));
+        assert_eq!(tokio::time::Instant::now(), started);
+
+        notify_change(&pending, &notify, make_package_changed("web"));
+        let batch = WatchClient::wait_for_pending_changes(&pending, &notify);
+        tokio::pin!(batch);
+        assert_pending(batch.as_mut()).await;
+        tokio::time::advance(Duration::from_millis(100)).await;
+        notify_change(&pending, &notify, make_rediscover());
+        let started = tokio::time::Instant::now();
+        assert!(matches!(batch.await, Some(ChangedPackages::All)));
+        assert_eq!(tokio::time::Instant::now(), started);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_changes_union_packages_and_files_and_retain_later_edits() {
+        let pending = Mutex::new(ChangedPackages::default());
+        let notify = Notify::new();
+        for (package, paths) in [
+            ("web", vec!["apps/web/a.ts"]),
+            ("ui", vec!["packages/ui/b.ts"]),
+            ("web", vec!["apps/web/a.ts", "apps/web/c.ts"]),
+        ] {
+            notify_change(
+                &pending,
+                &notify,
+                make_package_changed_with_files(package, &paths),
+            );
+        }
+        assert_batch(
+            WatchClient::wait_for_pending_changes(&pending, &notify).await,
+            &["web", "ui"],
+            &["apps/web/a.ts", "apps/web/c.ts", "packages/ui/b.ts"],
+        );
+
+        notify_change(
+            &pending,
+            &notify,
+            make_package_changed_with_files("web", &["apps/web/a.ts"]),
+        );
+        notify_change(
+            &pending,
+            &notify,
+            make_package_changed_with_files("ui", &["packages/ui/d.ts"]),
+        );
+        assert_batch(
+            WatchClient::wait_for_pending_changes(&pending, &notify).await,
+            &["web", "ui"],
+            &["apps/web/a.ts", "packages/ui/d.ts"],
+        );
+        assert!(WatchClient::take_pending_changes(&pending).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_changes_ignore_empty_stale_notifications() {
+        let pending = Mutex::new(ChangedPackages::default());
+        let notify = Notify::new();
+        notify.notify_one();
+        let started = tokio::time::Instant::now();
+        assert!(
+            WatchClient::wait_for_pending_changes(&pending, &notify)
+                .await
+                .is_none()
+        );
+        assert_eq!(tokio::time::Instant::now(), started);
+
+        let batch = WatchClient::wait_for_pending_changes(&pending, &notify);
+        tokio::pin!(batch);
+        assert_pending(batch.as_mut()).await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_pending(batch.as_mut()).await;
+        notify_change(&pending, &notify, make_package_changed("web"));
+        assert_pending(batch.as_mut()).await;
+        tokio::time::advance(Duration::from_millis(200)).await;
+        assert_batch(batch.await, &["web"], &[]);
     }
 
     #[tokio::test]

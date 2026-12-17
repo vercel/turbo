@@ -13,24 +13,29 @@ use crate::{
     config::{ConfigurationOptions, Error as ConfigError, resolve_turbo_config_path},
 };
 
+pub(crate) mod affected_tests;
 pub(crate) mod bin;
 pub(crate) mod boundaries;
 pub(crate) mod config;
 pub(crate) mod daemon;
 pub(crate) mod devtools;
 pub(crate) mod docs;
+pub(crate) mod exec;
 pub(crate) mod generate;
 pub(crate) mod get_mfe_port;
+pub(crate) mod hook;
 pub(crate) mod info;
 pub(crate) mod link;
 pub(crate) mod login;
 pub(crate) mod logout;
 pub(crate) mod ls;
+pub(crate) mod managed;
 pub(crate) mod prune;
 pub(crate) mod query;
 pub(crate) mod run;
 pub(crate) mod setup;
 pub(crate) mod telemetry;
+pub(crate) mod trace;
 pub(crate) mod unlink;
 
 #[derive(Debug, Clone)]
@@ -61,8 +66,8 @@ impl CommandBase {
         })
     }
 
-    // Used by link's in-module API integration test to inject a mock client.
-    #[cfg(test)]
+    // Used by devtools, which resolves fresh options for every rebuild, and by
+    // link's in-module API integration test to inject a mock client.
     pub fn from_opts(
         opts: Opts,
         repo_root: AbsoluteSystemPathBuf,
@@ -96,7 +101,22 @@ impl CommandBase {
             opts: self.opts.clone(),
             version: self.version,
             api_auth: self.api_auth()?,
+            managed_environment: None,
         })
+    }
+
+    pub fn managed_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
+        let managed = managed::activate(self)?;
+        let mut input = self.run_builder_input()?;
+        input.managed_environment = managed;
+        Ok(input)
+    }
+
+    pub fn discovery_builder_input(&self) -> Result<turborepo_run::RunBuilderInput, cli::Error> {
+        let managed = managed::activate_for_discovery(self)?;
+        let mut input = self.run_builder_input()?;
+        input.managed_environment = managed;
+        Ok(input)
     }
 
     // Getting all of the paths.

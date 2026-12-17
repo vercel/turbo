@@ -20,6 +20,7 @@ tokio = { workspace = true, features = ["full"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 turbopath = { workspace = true }
+turborepo-stdio = { workspace = true }
 unrs_resolver = { workspace = true }
 usage = { package = "usage-rs", version = "=6.5.0" }
 
@@ -27,6 +28,10 @@ usage = { package = "usage-rs", version = "=6.5.0" }
 dunce = { workspace = true }
 tempfile = { workspace = true }
 test-case = { workspace = true }
+turbopath = { workspace = true }
+turborepo-trace-core = { workspace = true }
+turborepo-trace-lang-js = { workspace = true }
+unrs_resolver = { workspace = true }
 
 [lints]
 workspace = true

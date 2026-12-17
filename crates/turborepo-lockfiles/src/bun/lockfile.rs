@@ -1,12 +1,12 @@
 use std::{
     any::Any,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
 };
 
 use semver::Version;
 use turbopath::RelativeUnixPathBuf;
 
-use super::{BunLockfile, VersionSpec};
+use super::{BunLockfile, VersionSpec, resolve::LOCKFILE_KEY_SPEC_PREFIX};
 use crate::Lockfile;
 
 impl Lockfile for BunLockfile {
@@ -23,6 +23,14 @@ impl Lockfile for BunLockfile {
             .get(workspace_path)
             .ok_or_else(|| crate::Error::MissingWorkspace(workspace_path.into()))?;
         let workspace_name = &workspace_entry.name;
+
+        // A dependency enumerated from a specific installation names the
+        // lockfile key it resolved to. Return that entry instead of searching
+        // by version again, which cannot tell two installations of one ident
+        // apart.
+        if let Some(entry_key) = name.strip_prefix(LOCKFILE_KEY_SPEC_PREFIX) {
+            return self.resolve_named_entry(entry_key);
+        }
 
         // Parse version spec using structured type
         let version_spec = VersionSpec::parse(version);
@@ -82,36 +90,34 @@ impl Lockfile for BunLockfile {
         Option<std::borrow::Cow<'_, std::collections::BTreeMap<String, String>>>,
         crate::Error,
     > {
-        let entry_key = self
-            .key_to_entry
-            .get(key)
-            .ok_or_else(|| crate::Error::MissingPackage(key.into()))?;
-        let entry = self
-            .data
-            .packages
-            .get(entry_key)
-            .ok_or_else(|| crate::Error::MissingPackage(key.into()))?;
+        let installations = self.index.keys_for_ident(key);
+        if installations.is_empty() {
+            return Err(crate::Error::MissingPackage(key.into()));
+        }
 
         let mut deps = std::collections::BTreeMap::new();
 
-        let Some(info) = &entry.info else {
-            return Ok(Some(std::borrow::Cow::Owned(deps)));
-        };
+        // Every installation of an ident is walked in its own context: two
+        // installs of one ident and checksum can resolve the same dependency to
+        // different nested entries, and a change beneath either has to reach
+        // the consumers of the ident.
+        for installation in installations {
+            let Some(entry) = self.data.packages.get(installation.as_ref()) else {
+                continue;
+            };
+            let Some(info) = &entry.info else {
+                continue;
+            };
 
-        for (dependency, version) in info.all_dependencies() {
-            // Bun resolves nested dependencies by walking up the parent chain
-            // from the current package.
-            let nested_entry = self
-                .nested_dependency_entry(entry_key, dependency, version)
-                .map(|(_, entry)| entry);
+            for (dependency, version) in info.all_dependencies() {
+                // Bun resolves nested dependencies by walking up the parent chain
+                // from the installation that declares them.
+                let nested_entry = self.nested_dependency_entry(installation, dependency, version);
 
-            let is_optional = info.optional_dependencies.contains_key(dependency)
-                || info.optional_peers.contains(dependency);
+                let is_optional = info.optional_dependencies.contains_key(dependency)
+                    || info.optional_peers.contains(dependency);
 
-            if is_optional {
-                let has_nested = nested_entry.is_some();
-
-                if !has_nested {
+                if is_optional && nested_entry.is_none() {
                     let is_optional_peer_only =
                         !info.optional_dependencies.contains_key(dependency);
                     let has_hoisted = self.data.packages.contains_key(dependency);
@@ -120,20 +126,23 @@ impl Lockfile for BunLockfile {
                         continue;
                     }
                 }
+
+                match nested_entry {
+                    // The same dependency name can resolve to two different
+                    // nested entries across installations of one ident, so the
+                    // dependency name cannot carry both. Name the entry itself
+                    // and let `resolve_package` return it.
+                    Some((nested_key, nested)) => {
+                        deps.insert(
+                            format!("{LOCKFILE_KEY_SPEC_PREFIX}{nested_key}"),
+                            format!("={}", nested.version()),
+                        );
+                    }
+                    None => {
+                        deps.insert(dependency.to_string(), version.to_string());
+                    }
+                }
             }
-
-            // When a nested entry exists for this dependency (e.g.,
-            // "chalk/ansi-styles/color-convert/color-name"), return an exact
-            // version constraint so resolve_package matches the correct
-            // nested version rather than a different nested entry that
-            // happens to also satisfy the semver range.
-            let resolved_version = if let Some(nested) = nested_entry {
-                format!("={}", nested.version())
-            } else {
-                version.to_string()
-            };
-
-            deps.insert(dependency.to_string(), resolved_version);
         }
 
         Ok(Some(std::borrow::Cow::Owned(deps)))
@@ -275,6 +284,19 @@ impl Lockfile for BunLockfile {
         Ok(patches)
     }
 
+    fn external_file_inputs(
+        &self,
+        package: &crate::Package,
+    ) -> Result<Vec<RelativeUnixPathBuf>, crate::Error> {
+        self.data
+            .patched_dependencies
+            .get(&package.key)
+            .map(|path| RelativeUnixPathBuf::new(path.clone()))
+            .transpose()
+            .map(|path| path.into_iter().collect())
+            .map_err(Into::into)
+    }
+
     fn global_change(&self, other: &dyn Lockfile) -> bool {
         let any_other = other as &dyn Any;
         let Some(other_bun) = any_other.downcast_ref::<Self>() else {
@@ -306,5 +328,102 @@ impl Lockfile for BunLockfile {
 
     fn format_version(&self) -> Option<String> {
         Some(self.data.lockfile_version.to_string())
+    }
+
+    fn transitive_edge_resolver(&self) -> Option<Box<dyn crate::TransitiveEdgeResolver + '_>> {
+        let workspace_path = self.data.workspaces.keys().next()?;
+        let workspace_names: HashSet<&str> = self
+            .data
+            .workspaces
+            .values()
+            .map(|workspace| workspace.name.as_str())
+            .collect();
+        Some(Box::new(BunEdgeResolver {
+            lockfile: self,
+            workspace_path,
+            sensitive_names: self.index.names_scoped_under(&workspace_names),
+        }))
+    }
+}
+
+/// Resolves transitive dependency edges for the shared closure DP.
+///
+/// [`Lockfile::resolve_package`] consults the workspace only through the
+/// workspace-scoped index (`<workspace name>/<dependency>` entries, checked by
+/// `find_matching_version` and `find_package`); catalog, override, workspace
+/// protocol, hoisted, and nested lookups ignore it. A dependency name with no
+/// entry nested under any workspace name therefore resolves identically for
+/// every workspace. Names that do have one are reported as sensitive so the
+/// DP falls back to the per-workspace walk.
+struct BunEdgeResolver<'a> {
+    lockfile: &'a BunLockfile,
+    // Any workspace: non-sensitive edges resolve identically for all of them.
+    workspace_path: &'a str,
+    sensitive_names: HashSet<&'a str>,
+}
+
+impl crate::TransitiveEdgeResolver for BunEdgeResolver<'_> {
+    fn resolve_edge(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Result<crate::TransitiveEdgeResolution, crate::Error> {
+        if self.sensitive_names.contains(name) {
+            return Ok(crate::TransitiveEdgeResolution::WorkspaceSensitive);
+        }
+        Ok(crate::TransitiveEdgeResolution::Global(
+            self.lockfile
+                .resolve_package(self.workspace_path, name, version)?,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_file_inputs_follow_resolved_keys_without_changing_identities() {
+        let lockfile: BunLockfile = serde_json::json!({
+            "lockfileVersion": 1,
+            "workspaces": { "": { "name": "root" } },
+            "packages": {
+                "foo": ["foo@1.0.0", "", {}, "sha512-one"],
+                "other/foo": ["foo@2.0.0", "", {}, "sha512-two"],
+                "renamed": ["foo@2.0.0", "", {}, "sha512-two"]
+            },
+            "overrides": { "foo": "2.0.0" },
+            "patchedDependencies": {
+                "foo@1.0.0": "patches/one.patch",
+                "foo@2.0.0": "patches/two.patch"
+            }
+        })
+        .to_string()
+        .parse()
+        .unwrap();
+        for (name, specifier) in [("foo", "^1.0.0"), ("renamed", "npm:foo@2.0.0")] {
+            let package = lockfile
+                .resolve_package("", name, specifier)
+                .unwrap()
+                .unwrap();
+            assert_eq!(package.key, "foo@2.0.0");
+            assert_eq!(package.version, "2.0.0+patches/two.patch");
+            assert_eq!(
+                lockfile.external_file_inputs(&package).unwrap(),
+                vec![RelativeUnixPathBuf::new("patches/two.patch").unwrap()]
+            );
+        }
+        assert_eq!(
+            lockfile
+                .external_file_inputs(&crate::Package::new("foo@1.0.0", "opaque+version"))
+                .unwrap(),
+            vec![RelativeUnixPathBuf::new("patches/one.patch").unwrap()]
+        );
+        assert!(
+            lockfile
+                .external_file_inputs(&crate::Package::new("foo@3.0.0", "3.0.0"))
+                .unwrap()
+                .is_empty()
+        );
     }
 }

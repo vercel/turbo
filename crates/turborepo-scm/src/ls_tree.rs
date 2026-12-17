@@ -1,6 +1,6 @@
 use std::{
     io::{BufRead, BufReader, Read},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 use nom::Finish;
@@ -64,10 +64,10 @@ impl GitRepo {
     #[tracing::instrument(skip(self))]
     pub fn git_ls_tree(&self, root_path: &AbsoluteSystemPathBuf) -> Result<GitHashes, Error> {
         let mut hashes = GitHashes::new();
-        let mut git = Command::new(self.bin.as_std_path())
+        let mut git = self
+            .cli
+            .command_in(root_path)
             .args(["ls-tree", "-r", "-z", "HEAD"])
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .current_dir(root_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -100,10 +100,10 @@ impl GitRepo {
     pub(crate) fn git_ls_tree_repo_root_sorted_with_unsupported(
         &self,
     ) -> Result<GitTreeState, Error> {
-        let mut git = Command::new(self.bin.as_std_path())
+        let mut git = self
+            .cli
+            .command()
             .args(["ls-tree", "-r", "-z", "HEAD"])
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .current_dir(&self.root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -118,7 +118,7 @@ impl GitRepo {
             .ok_or_else(|| Error::git_error("failed to get stderr for git ls-tree"))?;
         let mut state = GitTreeState::new();
         let parse_result = read_ls_tree_sorted_with_unsupported(stdout, &mut state);
-        wait_for_success(git, &mut stderr, "git ls-tree", &self.root, parse_result)?;
+        wait_for_success(git, &mut stderr, "git ls-tree", self.root(), parse_result)?;
         Ok(state)
     }
 
@@ -139,7 +139,9 @@ impl GitRepo {
     pub(crate) fn git_diff_index_repo_root_with_unsupported(
         &self,
     ) -> Result<GitStatusState, Error> {
-        let mut git = Command::new(self.bin.as_std_path())
+        let mut git = self
+            .cli
+            .command()
             .args([
                 "diff-index",
                 "HEAD",
@@ -147,8 +149,6 @@ impl GitRepo {
                 "--diff-filter=ADM",
                 "--no-renames",
             ])
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .current_dir(&self.root)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -163,7 +163,13 @@ impl GitRepo {
             .ok_or_else(|| Error::git_error("failed to get stderr for git diff-index"))?;
         let mut state = GitStatusState::new();
         let parse_result = read_diff_index_with_unsupported(stdout, &mut state);
-        wait_for_success(git, &mut stderr, "git diff-index", &self.root, parse_result)?;
+        wait_for_success(
+            git,
+            &mut stderr,
+            "git diff-index",
+            self.root(),
+            parse_result,
+        )?;
         state.entries.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(state)
     }
@@ -180,11 +186,20 @@ impl GitRepo {
         Ok(state.paths)
     }
 
+    pub(crate) fn git_ls_files_cached_with_unsupported(&self) -> Result<GitPathList, Error> {
+        self.git_ls_files(&["--cached"])
+    }
+
     pub(crate) fn git_ls_files_untracked_with_unsupported(&self) -> Result<GitPathList, Error> {
-        let mut git = Command::new(self.bin.as_std_path())
-            .args(["ls-files", "--others", "--exclude-standard", "-z"])
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .current_dir(&self.root)
+        self.git_ls_files(&["--others", "--exclude-standard"])
+    }
+
+    fn git_ls_files(&self, args: &[&str]) -> Result<GitPathList, Error> {
+        let mut git = self
+            .cli
+            .command()
+            .args(["ls-files", "-z"])
+            .args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -199,7 +214,7 @@ impl GitRepo {
             .ok_or_else(|| Error::git_error("failed to get stderr for git ls-files"))?;
         let mut state = GitPathList::new();
         let parse_result = read_null_terminated_paths_with_unsupported(stdout, &mut state);
-        wait_for_success(git, &mut stderr, "git ls-files", &self.root, parse_result)?;
+        wait_for_success(git, &mut stderr, "git ls-files", self.root(), parse_result)?;
         Ok(state)
     }
 }

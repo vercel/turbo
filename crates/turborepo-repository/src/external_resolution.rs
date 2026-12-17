@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
 };
 
-use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
+use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf, RelativeUnixPathBuf};
 
 use crate::{
     knowledge::{RelationshipKnowledge, RepositoryKnowledge},
@@ -140,19 +140,46 @@ impl<'a> PackageExternalDeclarations<'a> {
 
 /// An exact, opaque external package identity.
 ///
-/// Equality, ordering, and hashing are defined by `(key, version)` only.
+/// Equality, ordering, and hashing are defined by `(key, version, artifact)`.
 /// `human_name` is display metadata captured at observation time so query
-/// consumers do not re-read native lockfiles.
-#[derive(Debug, Clone)]
+/// consumers do not re-read native lockfiles; `artifact` is the bytes the
+/// entry installs, when the format records them, so a lockfile that keeps a
+/// name and version while swapping the artifact is a different identity.
+///
+/// The fields live behind one shared allocation: resolution assembly clones
+/// an identity into every closure that contains it (workspaces x closure
+/// size on large monorepos), so a clone or drop is one reference-count
+/// update instead of one per string.
+#[derive(Clone)]
 pub struct ExternalPackageIdentity {
+    inner: Arc<IdentityFields>,
+}
+
+#[derive(Clone)]
+struct IdentityFields {
     key: Arc<str>,
     version: Arc<str>,
     human_name: Option<Arc<str>>,
+    artifact: Option<Arc<str>>,
+}
+
+impl fmt::Debug for ExternalPackageIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExternalPackageIdentity")
+            .field("key", &self.inner.key)
+            .field("version", &self.inner.version)
+            .field("human_name", &self.inner.human_name)
+            .field("artifact", &self.inner.artifact)
+            .finish()
+    }
 }
 
 impl PartialEq for ExternalPackageIdentity {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.version == other.version
+        Arc::ptr_eq(&self.inner, &other.inner)
+            || (self.inner.key == other.inner.key
+                && self.inner.version == other.inner.version
+                && self.inner.artifact == other.inner.artifact)
     }
 }
 
@@ -166,42 +193,70 @@ impl PartialOrd for ExternalPackageIdentity {
 
 impl Ord for ExternalPackageIdentity {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        (&self.key, &self.version).cmp(&(&other.key, &other.version))
+        if Arc::ptr_eq(&self.inner, &other.inner) {
+            return std::cmp::Ordering::Equal;
+        }
+        (&self.inner.key, &self.inner.version, &self.inner.artifact).cmp(&(
+            &other.inner.key,
+            &other.inner.version,
+            &other.inner.artifact,
+        ))
     }
 }
 
 impl std::hash::Hash for ExternalPackageIdentity {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.key.hash(state);
-        self.version.hash(state);
+        self.inner.key.hash(state);
+        self.inner.version.hash(state);
+        self.inner.artifact.hash(state);
     }
 }
 
 impl ExternalPackageIdentity {
     pub fn new(key: impl Into<Arc<str>>, version: impl Into<Arc<str>>) -> Self {
         Self {
-            key: key.into(),
-            version: version.into(),
-            human_name: None,
+            inner: Arc::new(IdentityFields {
+                key: key.into(),
+                version: version.into(),
+                human_name: None,
+                artifact: None,
+            }),
         }
     }
 
     pub fn with_human_name(mut self, human_name: impl Into<Arc<str>>) -> Self {
-        self.human_name = Some(human_name.into());
+        Arc::make_mut(&mut self.inner).human_name = Some(human_name.into());
+        self
+    }
+
+    pub fn with_artifact(mut self, artifact: impl Into<Arc<str>>) -> Self {
+        Arc::make_mut(&mut self.inner).artifact = Some(artifact.into());
         self
     }
 
     pub fn key(&self) -> &str {
-        &self.key
+        &self.inner.key
     }
 
     pub fn version(&self) -> &str {
-        &self.version
+        &self.inner.version
+    }
+
+    /// The string the resolution fingerprint hashes in place of the version.
+    ///
+    /// A consumer's cached result belongs to the bytes it was computed against,
+    /// so the artifact joins the hashed resolution and a substitution re-runs
+    /// the consumer instead of restoring that result.
+    fn hashed_resolution(&self) -> Cow<'_, str> {
+        match &self.inner.artifact {
+            Some(artifact) => Cow::Owned(format!("{}\u{1f}{artifact}", self.inner.version)),
+            None => Cow::Borrowed(&self.inner.version),
+        }
     }
 
     /// Prefer the producer-supplied display name; otherwise the opaque key.
     pub fn display_name(&self) -> &str {
-        self.human_name.as_deref().unwrap_or(&self.key)
+        self.inner.human_name.as_deref().unwrap_or(&self.inner.key)
     }
 }
 
@@ -270,6 +325,8 @@ impl ResolutionFingerprint {
     }
 }
 
+pub(crate) type ExternalFileHashes = BTreeMap<RelativeUnixPathBuf, [u8; 8]>;
+
 /// Exact external identities attributed to one authoritative package.
 ///
 /// The identity list is immutable once constructed (`new` sorts and
@@ -281,6 +338,7 @@ impl ResolutionFingerprint {
 pub struct PackageResolution {
     package: String,
     identities: Arc<[ExternalPackageIdentity]>,
+    file_inputs: Option<Arc<ExternalFileHashes>>,
     fingerprint: Option<ResolutionFingerprint>,
 }
 
@@ -292,6 +350,7 @@ impl PackageResolution {
         Self {
             package: package.into(),
             identities: Self::shared_identity_list(identities),
+            file_inputs: None,
             fingerprint: None,
         }
     }
@@ -318,8 +377,49 @@ impl PackageResolution {
         Self {
             package: package.into(),
             identities,
+            file_inputs: None,
             fingerprint: None,
         }
+    }
+
+    pub(crate) fn with_file_inputs(mut self, files: Arc<ExternalFileHashes>) -> Self {
+        if !files.is_empty() {
+            self.file_inputs = Some(files);
+        }
+        self
+    }
+
+    fn compute_fingerprint(&self) -> Result<ResolutionFingerprint, ExternalResolutionError> {
+        let resolutions: Vec<Cow<'_, str>> = self
+            .identities
+            .iter()
+            .map(ExternalPackageIdentity::hashed_resolution)
+            .collect();
+        let base = turborepo_lockfile_hash::hash(
+            self.identities
+                .iter()
+                .zip(&resolutions)
+                .map(|(identity, resolution)| (identity.key(), resolution.as_ref())),
+        )
+        .map_err(ExternalResolutionError::Fingerprint)?;
+        let Some(files) = &self.file_inputs else {
+            return Ok(ResolutionFingerprint::new(base));
+        };
+
+        let mut hash = xxhash_rust::xxh64::Xxh64::new(0);
+        hash.update(b"turborepo:external-files:v1\0");
+        hash.update(&(base.len() as u64).to_le_bytes());
+        hash.update(base.as_bytes());
+        hash.update(&(files.len() as u64).to_le_bytes());
+        for (path, digest) in files.iter() {
+            hash.update(&(path.as_str().len() as u64).to_le_bytes());
+            hash.update(path.as_str().as_bytes());
+            hash.update(digest);
+        }
+        Ok(ResolutionFingerprint::new(format!(
+            "{:016x}",
+            hash.digest()
+        )))
     }
 
     pub fn package(&self) -> &str {
@@ -484,6 +584,20 @@ pub struct ExternalResolutionDomain {
 }
 
 impl ExternalResolutionDomain {
+    pub(crate) fn qualify_members(&mut self, names: &HashMap<String, String>) {
+        let qualify = |name: &mut String| {
+            if let Some(identity) = names.get(name) {
+                name.clone_from(identity);
+            }
+        };
+        self.members.iter_mut().for_each(qualify);
+        if let ExternalResolutionData::Resolved { packages, .. } = &mut self.data {
+            for row in packages {
+                qualify(&mut row.package);
+            }
+        }
+    }
+
     /// Creates a domain with explicit identity, provenance, root, and exclusive
     /// package membership. Complete resolved data must contain exactly one row
     /// for every member; member names use authoritative repository identities.
@@ -582,50 +696,31 @@ impl ExternalResolutionGeneration {
             domain.fallback_inputs.sort();
             domain.fallback_inputs.dedup();
             if let ExternalResolutionData::Resolved { packages, .. } = &mut domain.data {
-                // Identity lists are sorted and deduped at construction
-                // (`PackageResolution::new`) and immutable afterward, and
-                // packages sharing one list (via `from_shared`) share its
-                // `Arc`. Fingerprint each *distinct* list exactly once —
-                // keyed by slice address — and hash those distinct lists in
-                // parallel, since each is an independent Cap'n Proto
-                // canonicalization plus xxHash. On a monorepo with thousands
-                // of workspaces this is the dominant cost of building a
-                // generation. Output is unchanged: the canonical bytes are
-                // deterministic per input, and packages are re-sorted
-                // deterministically below.
                 use rayon::prelude::*;
 
-                // First-seen distinct lists, and each package's index into
-                // them. Raw pointers stay on this sequential side; only the
-                // borrowed slices cross into the parallel hash.
-                let mut index_of: HashMap<*const [ExternalPackageIdentity], usize> = HashMap::new();
-                let mut distinct: Vec<&[ExternalPackageIdentity]> = Vec::new();
+                let input_key = |package: &PackageResolution| {
+                    (
+                        Arc::as_ptr(&package.identities),
+                        package.file_inputs.as_ref().map(Arc::as_ptr),
+                    )
+                };
+                let mut index_of = HashMap::new();
+                let mut distinct = Vec::new();
                 for package in packages.iter() {
-                    let slice_ptr = Arc::as_ptr(&package.identities);
-                    index_of.entry(slice_ptr).or_insert_with(|| {
-                        distinct.push(&package.identities);
+                    index_of.entry(input_key(package)).or_insert_with(|| {
+                        distinct.push(package);
                         distinct.len() - 1
                     });
                 }
 
                 let fingerprints = distinct
                     .par_iter()
-                    .map(|identities| {
-                        Ok(ResolutionFingerprint::new(
-                            turborepo_lockfile_hash::hash(
-                                identities
-                                    .iter()
-                                    .map(|identity| (identity.key(), identity.version())),
-                            )
-                            .map_err(ExternalResolutionError::Fingerprint)?,
-                        ))
-                    })
+                    .map(|package| package.compute_fingerprint())
                     .collect::<Result<Vec<_>, ExternalResolutionError>>()?;
                 drop(distinct);
 
                 for package in packages.iter_mut() {
-                    let slice_ptr = Arc::as_ptr(&package.identities);
-                    package.set_fingerprint(fingerprints[index_of[&slice_ptr]].clone());
+                    package.set_fingerprint(fingerprints[index_of[&input_key(package)]].clone());
                 }
                 packages.sort_by(|left, right| left.package.cmp(&right.package));
             }
@@ -865,21 +960,78 @@ pub(crate) fn compare_resolution_data(
             return Ok(ExternalResolutionChanges::All);
         }
 
-        let previous: BTreeSet<_> = previous.identities().iter().collect();
-        let current: BTreeSet<_> = package.identities().iter().collect();
+        let (added, removed) =
+            sorted_identity_difference(package.identities(), previous.identities()).unwrap_or_else(
+                || set_identity_difference(package.identities(), previous.identities()),
+            );
         changes.push(PackageResolutionChange {
             package: package.package().to_string(),
-            added: current
-                .difference(&previous)
-                .map(|identity| (*identity).clone())
-                .collect(),
-            removed: previous
-                .difference(&current)
-                .map(|identity| (*identity).clone())
-                .collect(),
+            added,
+            removed,
         });
     }
     Ok(ExternalResolutionChanges::Packages(changes))
+}
+
+/// Returns `(current \ previous, previous \ current)` in ascending order.
+fn set_identity_difference(
+    current: &[ExternalPackageIdentity],
+    previous: &[ExternalPackageIdentity],
+) -> (Vec<ExternalPackageIdentity>, Vec<ExternalPackageIdentity>) {
+    let previous: BTreeSet<_> = previous.iter().collect();
+    let current: BTreeSet<_> = current.iter().collect();
+    (
+        current
+            .difference(&previous)
+            .map(|identity| (*identity).clone())
+            .collect(),
+        previous
+            .difference(&current)
+            .map(|identity| (*identity).clone())
+            .collect(),
+    )
+}
+
+/// Same result as [`set_identity_difference`] with one merge pass, or `None`
+/// if either list is not strictly increasing.
+///
+/// Identity lists are sorted and deduplicated when they are built
+/// ([`PackageResolution::shared_identity_list`]), so the merge gives the same
+/// result as set difference without building two ordered sets per package.
+fn sorted_identity_difference(
+    current: &[ExternalPackageIdentity],
+    previous: &[ExternalPackageIdentity],
+) -> Option<(Vec<ExternalPackageIdentity>, Vec<ExternalPackageIdentity>)> {
+    let strictly_increasing =
+        |identities: &[ExternalPackageIdentity]| identities.windows(2).all(|w| w[0] < w[1]);
+    if !strictly_increasing(current) || !strictly_increasing(previous) {
+        return None;
+    }
+
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let (mut current_index, mut previous_index) = (0, 0);
+    while let (Some(current_identity), Some(previous_identity)) =
+        (current.get(current_index), previous.get(previous_index))
+    {
+        match current_identity.cmp(previous_identity) {
+            std::cmp::Ordering::Less => {
+                added.push(current_identity.clone());
+                current_index += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                removed.push(previous_identity.clone());
+                previous_index += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                current_index += 1;
+                previous_index += 1;
+            }
+        }
+    }
+    added.extend_from_slice(&current[current_index..]);
+    removed.extend_from_slice(&previous[previous_index..]);
+    Some((added, removed))
 }
 
 #[cfg(test)]
@@ -1188,6 +1340,89 @@ mod tests {
     }
 
     #[test]
+    fn no_file_fingerprints_match_the_existing_lockfile_hash() {
+        for identities in [
+            Vec::new(),
+            vec![
+                ExternalPackageIdentity::new("z", "2"),
+                ExternalPackageIdentity::new("a", "1"),
+                ExternalPackageIdentity::new("a", "1"),
+            ],
+        ] {
+            let package = PackageResolution::new("app", identities);
+            let expected = turborepo_lockfile_hash::hash(
+                package
+                    .identities()
+                    .iter()
+                    .map(|identity| (identity.key(), identity.version())),
+            )
+            .unwrap();
+            let with_empty_files = package
+                .clone()
+                .with_file_inputs(Arc::new(ExternalFileHashes::new()));
+            assert_eq!(package.compute_fingerprint().unwrap().as_str(), expected);
+            assert_eq!(
+                with_empty_files.compute_fingerprint().unwrap().as_str(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn fingerprint_memoization_includes_files_with_shared_identities() {
+        let identities =
+            PackageResolution::shared_identity_list([ExternalPackageIdentity::new("foo", "1")]);
+        let package = |name: &str, path: &str, digest| {
+            PackageResolution::from_shared(name, Arc::clone(&identities)).with_file_inputs(
+                Arc::new(BTreeMap::from([(
+                    RelativeUnixPathBuf::new(path).unwrap(),
+                    digest,
+                )])),
+            )
+        };
+        let root = package("//", "foo.patch", [1; 8]);
+        let expected = root.compute_fingerprint().unwrap();
+        for app in [
+            package("app", "foo.patch", [2; 8]),
+            package("app", "renamed.patch", [1; 8]),
+            PackageResolution::from_shared("app", Arc::clone(&identities)),
+        ] {
+            let previous = resolved(vec![
+                PackageResolution::new("//", identities.iter().cloned()),
+                PackageResolution::new("app", identities.iter().cloned()),
+            ]);
+            let generation = ExternalResolutionGeneration::build(
+                &repository(),
+                vec![ExternalResolutionDomain::new(
+                    JAVASCRIPT_RESOLUTION_DOMAIN.clone(),
+                    ToolchainId::JAVASCRIPT,
+                    AnchoredSystemPathBuf::default(),
+                    vec!["//".to_string(), "app".to_string()],
+                    Vec::new(),
+                    resolved(vec![root.clone(), app]),
+                )],
+            )
+            .unwrap();
+            let data = generation
+                .domain(&JAVASCRIPT_RESOLUTION_DOMAIN)
+                .unwrap()
+                .data();
+            assert_eq!(
+                data.package_resolution("//").unwrap().fingerprint(),
+                Some(&expected)
+            );
+            assert_ne!(
+                data.package_resolution("//").unwrap().fingerprint(),
+                data.package_resolution("app").unwrap().fingerprint()
+            );
+            assert_eq!(
+                compare_resolution_data(data, &previous, false, "//").unwrap(),
+                ExternalResolutionChanges::Packages(Vec::new())
+            );
+        }
+    }
+
+    #[test]
     fn generation_rejects_duplicate_domains_and_unknown_packages() {
         let domain = || {
             ExternalResolutionDomain::new(
@@ -1280,5 +1515,53 @@ mod tests {
             Err(ExternalResolutionError::UnknownPackage { identity, .. })
                 if identity == "missing"
         ));
+    }
+
+    #[test]
+    fn sorted_identity_difference_matches_set_difference() {
+        fn ids(entries: &[(&str, &str, &str)]) -> Vec<ExternalPackageIdentity> {
+            entries
+                .iter()
+                .map(|(key, version, name)| {
+                    ExternalPackageIdentity::new(*key, *version).with_human_name(*name)
+                })
+                .collect()
+        }
+        fn display(list: &[ExternalPackageIdentity]) -> Vec<String> {
+            list.iter()
+                .map(|i| format!("{}@{} ({})", i.key(), i.version(), i.display_name()))
+                .collect()
+        }
+
+        let a = ids(&[
+            ("a", "1.0.0", "a"),
+            ("b", "1.0.0", "b"),
+            ("c", "2.0.0", "c"),
+        ]);
+        let b = ids(&[
+            ("a", "1.0.0", "a-previous"),
+            ("b", "1.0.1", "b"),
+            ("d", "1.0.0", "d"),
+        ]);
+        let empty = ids(&[]);
+        for (current, previous) in [
+            (&a, &b),
+            (&b, &a),
+            (&a, &a),
+            (&a, &empty),
+            (&empty, &b),
+            (&empty, &empty),
+        ] {
+            let (added, removed) =
+                sorted_identity_difference(current, previous).expect("sorted inputs");
+            let (expected_added, expected_removed) = set_identity_difference(current, previous);
+            assert_eq!(display(&added), display(&expected_added));
+            assert_eq!(display(&removed), display(&expected_removed));
+        }
+
+        let unsorted = ids(&[("b", "1.0.0", "b"), ("a", "1.0.0", "a")]);
+        let duplicated = ids(&[("a", "1.0.0", "a"), ("a", "1.0.0", "a")]);
+        assert!(sorted_identity_difference(&unsorted, &a).is_none());
+        assert!(sorted_identity_difference(&a, &duplicated).is_none());
     }
 }

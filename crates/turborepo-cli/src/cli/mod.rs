@@ -8,6 +8,7 @@ use turborepo_api_client::SharedHttpClient;
 use turborepo_config::ConfigurationFileInputs;
 use turborepo_repository::inference::{RepoMode, RepoState};
 use turborepo_shim::TurboState;
+use turborepo_signals::{ShutdownReason, SignalHandler, listeners::get_signal};
 use turborepo_telemetry::{
     TelemetryHandle,
     events::{EventBuilder, command::CommandEventBuilder, generic::GenericEventBuilder},
@@ -20,8 +21,8 @@ use turborepo_watch::WatchClient;
 use crate::{
     cli::error::print_potential_tasks,
     commands::{
-        CommandBase, bin, boundaries, config, daemon, docs, generate, get_mfe_port, info, link,
-        login, logout, ls, prune, query, run, setup, telemetry, unlink,
+        CommandBase, bin, boundaries, config, daemon, docs, exec, generate, get_mfe_port, hook,
+        info, link, login, logout, ls, managed, prune, query, run, setup, telemetry, trace, unlink,
     },
     get_version,
 };
@@ -31,6 +32,7 @@ mod args;
 mod configuration;
 mod error;
 mod observability;
+mod picker;
 #[cfg(test)]
 mod test;
 
@@ -38,8 +40,9 @@ mod test;
 pub use args::{
     AffectedArgs, Args, BoundariesIgnore, Command, ContinueModeArg, DaemonCommand, DryRunModeArg,
     EnvModeArg, ExecutionArgs, GenerateCommand, GenerateWorkspaceArgs, GeneratorCustomArgs,
-    GraphOutput, LogOrderArg, LogPrefixArg, LsArgs, NonEmptyPath, OutputFormat, OutputLogsModeArg,
-    QuerySubcommand, RunArgs, SetupArgs, TelemetryCommand, Verbosity,
+    GraphOutput, HookShell, LogOrderArg, LogPrefixArg, LsArgs, NonEmptyPath, OutputFormat,
+    OutputLogsModeArg, PrintEnv, QuerySubcommand, RunArgs, SetupArgs, TelemetryCommand,
+    TraceAffectedArgs, TraceCommand, TraceWhyArgs, Verbosity,
 };
 pub(crate) use configuration::resolve_configuration_from_args;
 
@@ -112,7 +115,7 @@ fn init_rayon_pool() {
     }
 }
 
-fn initialize_deferred_telemetry_client(
+pub(crate) fn initialize_deferred_telemetry_client(
     http_client: SharedHttpClient,
     color_config: ColorConfig,
     version: &str,
@@ -276,6 +279,31 @@ fn inferred_package_root(
     (!relative_path.as_str().is_empty()).then(|| relative_path.to_string().replace('\\', "/"))
 }
 
+/// The shim's inferred root, else `--cwd`, else the process cwd.
+fn repo_root(
+    repo_state: Option<&RepoState>,
+    cli_args: &Args,
+) -> Result<AbsoluteSystemPathBuf, Error> {
+    let cwd = repo_state
+        .map(|state| state.root.as_path())
+        .or(cli_args.cwd.as_deref());
+
+    let repo_root = if let Some(cwd) = cwd {
+        AbsoluteSystemPathBuf::from_cwd(cwd)?
+    } else {
+        AbsoluteSystemPathBuf::cwd()?
+    };
+
+    // Windows has this annoying habit of abbreviating paths
+    // like `C:\Users\Admini~1` instead of `C:\Users\Administrator`
+    // We canonicalize to get the proper, full length path
+    Ok(if cfg!(windows) {
+        repo_root.to_realpath()?
+    } else {
+        repo_root
+    })
+}
+
 fn default_to_run_command(cli_args: &Args) -> Result<Command, Error> {
     let run_args = cli_args.run_args().cloned().unwrap_or_default();
     let execution_args = cli_args
@@ -285,7 +313,7 @@ fn default_to_run_command(cli_args: &Args) -> Result<Command, Error> {
 
     if execution_args.tasks.is_empty() {
         if let Some(help) = Args::render_help(Args::command(), false) {
-            print!("{help}");
+            turborepo_stdio::stdout!("{help}");
         }
         exit_with_heap_profile(1);
     }
@@ -376,10 +404,38 @@ pub fn run(
         Args::new(env::args_os().collect())
     };
 
-    // Setup must not bootstrap task configuration, telemetry, agent guidance,
-    // HTTP clients, or worker runtimes. Help already exited during parsing.
-    if let Some(result) = dispatch_setup(&cli_args, setup::run) {
+    // Setup must not bootstrap task configuration, agent guidance, HTTP
+    // clients, or worker runtimes. Help already exited during parsing. Its
+    // standard telemetry starts only after the outcome is final.
+    if let Some(result) = dispatch_setup(&cli_args, |args, setup_args| {
+        setup::run_with_telemetry(args, setup_args, color_config)
+    }) {
         return result.map_err(Into::into);
+    }
+    // Runs at every prompt: no telemetry, update checks, agent guidance,
+    // repository-local handoff, or worker runtimes.
+    if let Some(Command::Hook { shell, export }) = &cli_args.command {
+        return Ok(hook::run(*shell, *export));
+    }
+
+    // Exec leaves stdout, stderr, and the repository to the program: no
+    // version banner, telemetry, agent guidance, or worker runtimes.
+    if let Some(Command::Exec { print_env, command }) = &cli_args.command {
+        let repo_root = repo_root(repo_state.as_ref(), &cli_args)?;
+        if let Some(format) = print_env {
+            return exec::print_env(&repo_root, &cli_args, *format, color_config);
+        }
+        return exec::run(&repo_root, &cli_args, command, color_config);
+    }
+
+    // `turbo trace` is experimental: without TURBO_EXPERIMENTAL_TRACE,
+    // `Args::new` already parsed `turbo trace ...` as `turbo run trace ...`.
+    // Arguments built another way stop here, before telemetry, agent guidance,
+    // worker runtimes or any repository discovery.
+    if matches!(cli_args.command, Some(Command::Trace { .. }))
+        && let Some(exit_code) = trace::refuse_unless_enabled()
+    {
+        return Ok(exit_code);
     }
 
     // Initialize rayon's global pool before the tokio runtime so we
@@ -426,14 +482,6 @@ async fn run_main(
 
     let version = get_version();
 
-    // Initialize telemetry immediately so events are captured from startup.
-    // The shared HTTP client is only activated if telemetry is actually
-    // enabled for this invocation.
-    let telemetry_handle = {
-        let _span = tracing::info_span!("telemetry_init").entered();
-        initialize_deferred_telemetry_client(http_client.clone(), color_config, version)
-    };
-
     let mut command = get_command(&mut cli_args)?;
 
     // Skip the standalone version banner when the command reports the version
@@ -457,33 +505,28 @@ async fn run_main(
             }
         );
     if turborepo_run::should_print_version() && !reports_own_version {
-        eprintln!("{}", GREY.apply_to(format!("• turbo {}", get_version())));
+        turborepo_stdio::stderrln!("{}", GREY.apply_to(format!("• turbo {}", get_version())));
     }
 
     // Apply repository mode and package inference to command execution flags.
     set_run_flags(&mut command, &repo_state, &mut cli_args)?;
 
-    let cwd = repo_state
-        .as_ref()
-        .map(|state| state.root.as_path())
-        .or(cli_args.cwd.as_deref());
-
-    let repo_root = if let Some(cwd) = cwd {
-        AbsoluteSystemPathBuf::from_cwd(cwd)?
-    } else {
-        AbsoluteSystemPathBuf::cwd()?
-    };
-
-    // Windows has this annoying habit of abbreviating paths
-    // like `C:\Users\Admini~1` instead of `C:\Users\Administrator`
-    // We canonicalize to get the proper, full length path
-    let repo_root = if cfg!(windows) {
-        repo_root.to_realpath()?
-    } else {
-        repo_root
-    };
+    let repo_root = repo_root(repo_state.as_ref(), &cli_args)?;
 
     cli_args.command = Some(command);
+    // Also guard direct/wrapper --skip-infer paths before telemetry activation
+    // or agent-file maintenance; shim handoff validation is not sufficient.
+    if matches!(
+        cli_args.command,
+        Some(Command::Run { .. } | Command::Watch { .. })
+    ) {
+        let base = CommandBase::new(cli_args.clone(), repo_root.clone(), version, color_config)?;
+        managed::validate(&base)?;
+    }
+    let telemetry_handle = {
+        let _span = tracing::info_span!("telemetry_init").entered();
+        initialize_deferred_telemetry_client(http_client.clone(), color_config, version)
+    };
 
     maintain_agent_guidance(&repo_root, &cli_args, repo_state.is_some());
 
@@ -507,7 +550,10 @@ async fn run_main(
     };
 
     let cli_result = match command {
-        Command::Setup { .. } => unreachable!("setup is dispatched before runtime startup"),
+        Command::Setup { .. } | Command::Hook { .. } => {
+            unreachable!("setup and the shell hook are dispatched before runtime startup")
+        }
+        Command::Exec { .. } => unreachable!("exec is dispatched before runtime startup"),
         Command::Bin => {
             CommandEventBuilder::new("bin")
                 .with_parent(&root_telemetry)
@@ -534,6 +580,15 @@ async fn run_main(
             let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config)?;
 
             Ok(boundaries::run(base, event, ignore, reason).await?)
+        }
+        Command::Trace { command } => {
+            let event = CommandEventBuilder::new("trace").with_parent(&root_telemetry);
+            let command = command.clone();
+
+            event.track_call();
+            let base = CommandBase::new(cli_args.clone(), repo_root, version, color_config)?;
+
+            Ok(trace::run(base, &cli_args, event, command).await?)
         }
         #[allow(unused_variables)]
         Command::Daemon {
@@ -593,8 +648,8 @@ async fn run_main(
                 args: args.clone(),
             };
             let child_event = event.child();
-            generate::run(&repo_root, &tag, command, &args, child_event)?;
-            Ok(0)
+            let exit_code = generate::run(&repo_root, &tag, command, &args, child_event)?;
+            Ok(exit_code)
         }
         Command::Info => {
             let event = CommandEventBuilder::new("info").with_parent(&root_telemetry);
@@ -634,7 +689,7 @@ async fn run_main(
             let Some(ref query_server) = query_server else {
                 return Err(error::Error::QueryNotAvailable);
             };
-            let event = CommandEventBuilder::new("info").with_parent(&root_telemetry);
+            let event = CommandEventBuilder::new("ls").with_parent(&root_telemetry);
 
             event.track_call();
             let output = *output;
@@ -658,7 +713,7 @@ async fn run_main(
             }
 
             if cli_args.test_run {
-                println!("Link test run successful");
+                turborepo_stdio::stdoutln!("Link test run successful");
                 return Ok(0);
             }
 
@@ -693,7 +748,7 @@ async fn run_main(
             let event = CommandEventBuilder::new("login").with_parent(&root_telemetry);
             event.track_call();
             if cli_args.test_run {
-                println!("Login test run successful");
+                turborepo_stdio::stdoutln!("Login test run successful");
                 return Ok(0);
             }
 
@@ -713,7 +768,7 @@ async fn run_main(
             let event = CommandEventBuilder::new("unlink").with_parent(&root_telemetry);
             event.track_call();
             if cli_args.test_run {
-                println!("Unlink test run successful");
+                turborepo_stdio::stdoutln!("Unlink test run successful");
                 return Ok(0);
             }
 
@@ -731,16 +786,61 @@ async fn run_main(
             let event = CommandEventBuilder::new("run").with_parent(&root_telemetry);
             event.track_call();
 
-            let base = {
+            let mut base = {
                 let _span = tracing::info_span!("command_base_new").entered();
                 CommandBase::new(cli_args.clone(), repo_root, version, color_config)?
             };
             event.track_ui_mode(base.opts.run_opts.ui_mode);
 
             if execution_args.tasks.is_empty() {
-                print_potential_tasks(base, event).await?;
-                finalize_chrome_profile(logger, version);
-                return Ok(1);
+                if !picker::interactive() {
+                    let tasks = error::potential_tasks(&base, event.clone()).await?;
+                    print_potential_tasks(tasks, color_config);
+                    finalize_chrome_profile(logger, version);
+                    return Ok(1);
+                }
+                let signal = get_signal()?;
+                let handler = SignalHandler::new(signal);
+                let discovered = error::discover_picker_tasks(&base, event.clone(), &handler).await;
+                let discovered = match discovered {
+                    Ok(discovered) => discovered,
+                    Err(err) => {
+                        handler.close().await;
+                        return Err(err);
+                    }
+                };
+                if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
+                    handler.done().await;
+                    finalize_chrome_profile(logger, version);
+                    return Ok(0);
+                }
+                if discovered.tasks.is_empty() {
+                    handler.close().await;
+                    print_potential_tasks(discovered.potential_tasks, color_config);
+                    finalize_chrome_profile(logger, version);
+                    return Ok(1);
+                }
+                let mut picker_opts = base.opts.clone();
+                picker_opts.run_opts.single_package = discovered.single_package;
+                let picked = picker::pick(
+                    discovered.tasks,
+                    discovered.root_tasks,
+                    picker_opts,
+                    color_config,
+                    &handler,
+                )
+                .await
+                .map_err(error::Error::Picker);
+                handler.close().await;
+                if handler.shutdown_reason() == Some(ShutdownReason::Signal) {
+                    finalize_chrome_profile(logger, version);
+                    return Ok(0);
+                }
+                let Some(selected) = picked? else {
+                    finalize_chrome_profile(logger, version);
+                    return Ok(0);
+                };
+                base.opts.run_opts.tasks = selected;
             }
 
             run_args.track(&event);
@@ -808,13 +908,21 @@ async fn run_main(
             event.track_ui_mode(base.opts.run_opts.ui_mode);
 
             if execution_args.tasks.is_empty() {
-                print_potential_tasks(base, event).await?;
+                print_potential_tasks(error::potential_tasks(&base, event).await?, color_config);
                 return Ok(1);
             }
 
+            // Like `turbo run`: activate managed tools before any discovery,
+            // and reselect them for every rerun so drift fails with guidance.
+            let input = base.managed_builder_input()?;
+            let select_managed: turborepo_watch::ManagedSelector = {
+                let base = base.clone();
+                Box::new(move || managed::select(&base))
+            };
             let verbosity: u8 = cli_args.verbosity.into();
             let mut client = WatchClient::new(
-                base.run_builder_input()?,
+                input,
+                select_managed,
                 *experimental_write_cache,
                 event,
                 query_server.clone(),
@@ -835,7 +943,7 @@ async fn run_main(
             client.shutdown().await;
             if let Some(path) = logger.stderr_redirect_path() {
                 logger.restore_stderr();
-                println!("Verbose logs written to {path}");
+                turborepo_stdio::stdoutln!("Verbose logs written to {path}");
             }
             return Ok(0);
         }
@@ -877,7 +985,7 @@ async fn run_main(
             CommandEventBuilder::new("completion")
                 .with_parent(&root_telemetry)
                 .track_call();
-            print!("{}", Args::completion_script((*shell).into()));
+            turborepo_stdio::stdout!("{}", Args::completion_script((*shell).into()));
             Ok(0)
         }
     };

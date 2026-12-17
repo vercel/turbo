@@ -20,6 +20,7 @@ mod error;
 mod npm;
 mod pnpm;
 mod uv;
+mod vlt;
 mod yarn1;
 
 use std::{
@@ -32,20 +33,22 @@ use std::{
 pub use berry::{Error as BerryError, *};
 pub use bun::{BunLockfile, bun_global_change};
 pub use cargo::{
-    Error as CargoLockError, PrunedCargoLock, cargo_external_closures, cargo_prune_lock,
+    CargoExternalClosures, Error as CargoLockError, PrunedCargoLock,
+    cargo_external_closure_indices, cargo_external_closures, cargo_prune_lock,
 };
 use dashmap::DashMap;
 pub use error::Error;
 pub use npm::*;
 pub use pnpm::{PnpmLockfile, pnpm_global_change, pnpm_subgraph};
 use rayon::prelude::*;
-use rustc_hash::{FxBuildHasher, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde::Serialize;
 use turbopath::RelativeUnixPathBuf;
 pub use uv::{
     Error as UvLockError, PrunedUvLock, UvPackageKey, changed_package_names as uv_changed_packages,
     uv_package_keys, uv_prune_lock,
 };
+pub use vlt::VltLockfile;
 pub use yarn1::{Yarn1Lockfile, yarn_subgraph};
 
 // The closure walk visits every edge of every workspace's dependency closure,
@@ -91,6 +94,30 @@ impl PackageInterner {
 pub struct Package {
     pub key: String,
     pub version: String,
+}
+
+/// A dependency override rule that differs between two lockfiles, e.g. an
+/// entry added to, removed from, or changed in pnpm's `overrides`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChangedOverride {
+    /// The package whose dependency the rule rewires, for a scoped rule such
+    /// as `parent>target`. `None` means it applies to every dependent.
+    pub parent: Option<String>,
+    /// The package the rule rewires.
+    pub target: String,
+}
+
+/// A workspace linked by the lockfile as a dependency of a single consumer
+/// workspace (for example, when a registry package's dependency resolves to
+/// a local workspace).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LinkedWorkspace {
+    /// Relative unix path of the linked workspace (e.g.
+    /// `"packages/is-number"`).
+    pub path: String,
+    /// `true` when every lockfile path from the consumer to this workspace
+    /// crosses a `dev` dependency edge.
+    pub dev_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,11 +206,41 @@ pub trait Lockfile: Send + Sync + Any + std::fmt::Debug {
     /// Encode the lockfile to a string of bytes that can be written to disk
     fn encode(&self) -> Result<Vec<u8>, Error>;
 
+    /// Workspaces, as unix paths relative to the root, that an install of
+    /// `workspace_packages` links to without any of their manifests
+    /// necessarily naming them, e.g. a registry package whose dependency the
+    /// package manager satisfied with a workspace.
+    ///
+    /// `subgraph` needs them among its `workspace_packages`. Most formats
+    /// only link the workspaces that manifests declare, hence the default.
+    fn linked_workspaces(&self, _workspace_packages: &[String]) -> Result<Vec<String>, Error> {
+        Ok(Vec::new())
+    }
+
+    /// Workspaces the lockfile links as dependencies of a single consumer
+    /// workspace `workspace_path` (or `""` for the repository root), including
+    /// links reached through external packages.
+    ///
+    /// Unlike [`Lockfile::linked_workspaces`], this is scoped strictly to
+    /// `workspace_path` and does not implicitly include the root importer.
+    fn workspace_linked_workspaces(
+        &self,
+        _workspace_path: &str,
+    ) -> Result<Vec<LinkedWorkspace>, Error> {
+        Ok(Vec::new())
+    }
+
     /// All patch files referenced in the lockfile
     ///
     /// Useful for identifying any patch files that are referenced by the
     /// lockfile
     fn patches(&self) -> Result<Vec<RelativeUnixPathBuf>, Error> {
+        Ok(Vec::new())
+    }
+
+    /// Files contributing to a resolved package, relative to the lockfile root.
+    /// This only looks up declarations; callers own reading and hashing files.
+    fn external_file_inputs(&self, _package: &Package) -> Result<Vec<RelativeUnixPathBuf>, Error> {
         Ok(Vec::new())
     }
 
@@ -203,6 +260,21 @@ pub trait Lockfile: Send + Sync + Any + std::fmt::Debug {
     /// than try to understand the change.
     fn global_change(&self, other: &dyn Lockfile) -> bool;
 
+    /// Override rules that differ between `previous` and this lockfile.
+    ///
+    /// An override can rewire a dependency to a version the lockfile already
+    /// installs elsewhere, so no workspace's set of resolved packages changes
+    /// even though which copy a package gets did. Callers use these rules to
+    /// find the workspaces that may be affected anyway.
+    fn changed_overrides(&self, _previous: &dyn Lockfile) -> Vec<ChangedOverride> {
+        Vec::new()
+    }
+
+    /// The package name a lockfile key refers to, when the format encodes one.
+    fn package_name<'a>(&self, _key: &'a str) -> Option<&'a str> {
+        None
+    }
+
     /// Return any turbo version found in the lockfile
     ///
     /// Used for identifying which version of `turbo` the lockfile references if
@@ -221,6 +293,16 @@ pub trait Lockfile: Send + Sync + Any + std::fmt::Debug {
     /// The source used to resolve a package.
     fn package_source(&self, package: &Package) -> PackageSource {
         package_source_from_identifier(&package.key)
+    }
+
+    /// The artifact a lockfile entry installs, when the format records one.
+    ///
+    /// A key and version do not pin the bytes: an npm entry can point its
+    /// `resolved` tarball and `integrity` at different content while keeping
+    /// both. Resolution identities carry this so a substituted artifact
+    /// invalidates the workspaces that consume it.
+    fn artifact_identity(&self, _package: &Package) -> Option<String> {
+        None
     }
 
     /// The package-manager-specific lockfile format version, when exposed by
@@ -250,9 +332,18 @@ pub enum TransitiveEdgeResolution {
     WorkspaceSensitive,
 }
 
-/// See [`Lockfile::transitive_edge_resolver`].
-pub trait TransitiveEdgeResolver {
+/// See [`Lockfile::transitive_edge_resolver`]. Edges are resolved from rayon
+/// workers, so resolvers must be shareable across threads.
+pub trait TransitiveEdgeResolver: Sync {
     fn resolve_edge(&self, name: &str, version: &str) -> Result<TransitiveEdgeResolution, Error>;
+
+    /// Whether resolution (`resolve_package`, `all_dependencies`, and
+    /// `resolve_edge`) is costly enough per call that the shared DP should
+    /// run it on rayon workers. Cheap formats lose more to pool round-trips
+    /// than they gain.
+    fn parallel(&self) -> bool {
+        false
+    }
 }
 
 /// Takes a lockfile, and a map of workspace directory paths -> (package name,
@@ -286,22 +377,128 @@ pub fn all_transitive_closures_sorted<L: Lockfile + ?Sized>(
     workspaces: HashMap<String, BTreeMap<String, String>>,
     ignore_missing_packages: bool,
 ) -> Result<SortedClosures, Error> {
-    // Shared DP fast path: computes each closure once over the global
-    // package graph instead of once per workspace. Only sound when the
-    // lockfile proves every transitive edge resolves identically across
-    // workspaces; any sensitive edge falls through to the walk below.
-    if workspaces.len() > 1
-        && let Some(resolver) = lockfile.transitive_edge_resolver()
-        && let Some(closures) = closure_dp::all_transitive_closures_dp(
-            lockfile,
-            resolver.as_ref(),
-            &workspaces,
-            ignore_missing_packages,
-        )?
-    {
-        return Ok(closures);
+    if let Some(closures) = shared_dp_closures(lockfile, &workspaces, ignore_missing_packages)? {
+        return Ok(closures.into_sorted());
+    }
+    legacy_sorted_closures(lockfile, workspaces, ignore_missing_packages)
+}
+
+/// Per-workspace transitive closures in index form: one package table sorted
+/// by `Package`'s `(key, version)` ordering, and each workspace's closure as
+/// ascending indices into it (so also in that order, duplicate-free).
+#[derive(Debug, Default)]
+pub struct IndexedClosures {
+    /// Every package in any closure, sorted and duplicate-free.
+    pub packages: Vec<Arc<Package>>,
+    /// Workspace directory -> ascending indices into `packages`.
+    pub closures: HashMap<String, Vec<u32>>,
+}
+
+impl IndexedClosures {
+    /// Materialize each closure as shared `Arc<Package>` members.
+    pub fn into_sorted(self) -> SortedClosures {
+        let Self { packages, closures } = self;
+        closures
+            .into_iter()
+            .map(|(ws, ids)| {
+                let members = ids
+                    .into_iter()
+                    .map(|id| Arc::clone(&packages[id as usize]))
+                    .collect();
+                (ws, members)
+            })
+            .collect()
     }
 
+    /// Convert the legacy walk's per-workspace closures. They allocate their
+    /// members per workspace, so dedupe by value with one hash lookup per
+    /// member and sort only the distinct table; ranks are monotone in value,
+    /// so each (sorted) closure maps to ascending indices.
+    fn from_sorted(closures: SortedClosures) -> Self {
+        let mut slot_of: FxHashMap<&Package, u32> = FxHashMap::default();
+        let mut unique: Vec<&Arc<Package>> = Vec::new();
+        let slots: Vec<(&String, Vec<u32>)> = closures
+            .iter()
+            .map(|(ws, members)| {
+                let ids = members
+                    .iter()
+                    .map(|member| {
+                        *slot_of.entry(member.as_ref()).or_insert_with(|| {
+                            unique.push(member);
+                            (unique.len() - 1) as u32
+                        })
+                    })
+                    .collect();
+                (ws, ids)
+            })
+            .collect();
+        let mut order: Vec<u32> = (0..unique.len() as u32).collect();
+        order.sort_unstable_by(|&a, &b| unique[a as usize].cmp(unique[b as usize]));
+        let mut rank = vec![0u32; unique.len()];
+        for (position, &slot) in order.iter().enumerate() {
+            rank[slot as usize] = position as u32;
+        }
+        let packages = order
+            .iter()
+            .map(|&slot| Arc::clone(unique[slot as usize]))
+            .collect();
+        let closures = slots
+            .into_iter()
+            .map(|(ws, ids)| {
+                let ids = ids.into_iter().map(|slot| rank[slot as usize]).collect();
+                (ws.clone(), ids)
+            })
+            .collect();
+        Self { packages, closures }
+    }
+}
+
+/// Like [`all_transitive_closures_sorted`], in index form. Consumers that only
+/// need membership (grouping identical closures, building per-closure lists
+/// from a per-package table) avoid an `Arc` clone and drop per closure member.
+pub fn all_transitive_closures_indexed<L: Lockfile + ?Sized>(
+    lockfile: &L,
+    workspaces: HashMap<String, BTreeMap<String, String>>,
+    ignore_missing_packages: bool,
+) -> Result<IndexedClosures, Error> {
+    if let Some(closures) = shared_dp_closures(lockfile, &workspaces, ignore_missing_packages)? {
+        return Ok(closures);
+    }
+    Ok(IndexedClosures::from_sorted(legacy_sorted_closures(
+        lockfile,
+        workspaces,
+        ignore_missing_packages,
+    )?))
+}
+
+/// Shared DP fast path: computes each closure once over the global package
+/// graph instead of once per workspace. Only sound when the lockfile proves
+/// every transitive edge resolves identically across workspaces; any
+/// sensitive edge returns `None` so callers fall through to the legacy walk.
+fn shared_dp_closures<L: Lockfile + ?Sized>(
+    lockfile: &L,
+    workspaces: &HashMap<String, BTreeMap<String, String>>,
+    ignore_missing_packages: bool,
+) -> Result<Option<IndexedClosures>, Error> {
+    if workspaces.len() <= 1 {
+        return Ok(None);
+    }
+    let Some(resolver) = lockfile.transitive_edge_resolver() else {
+        return Ok(None);
+    };
+    closure_dp::all_transitive_closures_dp_indexed(
+        lockfile,
+        resolver.as_ref(),
+        workspaces,
+        ignore_missing_packages,
+    )
+}
+
+fn legacy_sorted_closures<L: Lockfile + ?Sized>(
+    lockfile: &L,
+    workspaces: HashMap<String, BTreeMap<String, String>>,
+    ignore_missing_packages: bool,
+) -> Result<SortedClosures, Error> {
     let resolve_cache: ResolveCache = DashMap::default();
     let deps_cache: DepsCache = DashMap::default();
     let interner = PackageInterner::default();

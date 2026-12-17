@@ -9,7 +9,7 @@ use biome_deserialize_macros::Deserializable;
 use schemars::JsonSchema;
 use serde::Serialize;
 use ts_rs::TS;
-use turbopath::AbsoluteSystemPath;
+use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES};
 use turborepo_boundaries::BoundariesConfig;
 use turborepo_errors::Spanned;
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
@@ -17,7 +17,11 @@ use turborepo_task_id::TaskName;
 use turborepo_types::{EnvMode, ExperimentalCIConfig, OutputLogsMode, UIMode};
 use turborepo_unescape::UnescapedString;
 
-use crate::{error::Error, future_flags::FutureFlags};
+use crate::{
+    error::Error,
+    future_flags::FutureFlags,
+    setup::{RawSetupPolicy, SetupPolicy},
+};
 
 /// An object representing the task dependency graph of your project.
 ///
@@ -414,6 +418,7 @@ pub struct RawRootTurboJson {
     pub experimental_observability: Option<RawExperimentalObservability>,
 
     pub global: Option<Spanned<RawGlobalConfig>>,
+    pub setup: Option<Spanned<RawSetupPolicy>>,
 
     #[deserializable(rename = "//")]
     pub _comment: Option<String>,
@@ -430,6 +435,8 @@ pub struct RawPackageTurboJson {
     pub pipeline: Option<Spanned<Pipeline>>,
     pub tags: Option<Spanned<Vec<Spanned<String>>>>,
     pub boundaries: Option<Spanned<BoundariesConfig>>,
+    // Parsed only to reject it with a root-only diagnostic.
+    pub setup: Option<Spanned<RawSetupPolicy>>,
     #[deserializable(rename = "//")]
     pub _comment: Option<String>,
 }
@@ -459,7 +466,7 @@ pub struct RawTurboJson {
 
     /// Controls whether turbo maintains a root `AGENTS.md` block for AI agents.
     ///
-    /// Defaults to `true`. Set to `false` to opt out of future automatic
+    /// Defaults to `false`. Set to `true` to opt in to future automatic
     /// updates.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -646,6 +653,12 @@ pub struct RawTurboJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub global: Option<Spanned<RawGlobalConfig>>,
+
+    /// Repository policy for `turbo setup`. Only allowed in the root
+    /// turbo.json and requires `futureFlags.experimentalSetup`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "SetupPolicy")]
+    pub setup: Option<Spanned<RawSetupPolicy>>,
 
     // Internal field - excluded from schema
     #[deserializable(rename = "//")]
@@ -925,11 +938,13 @@ impl TryFrom<RawRootTurboJson> for RawTurboJson {
     type Error = Error;
 
     fn try_from(root: RawRootTurboJson) -> Result<Self, Error> {
-        let global_config_enabled = root
+        let future_flags = root
             .future_flags
             .as_ref()
-            .map(|ff| ff.value.global_configuration)
-            .unwrap_or(false);
+            .map(|ff| *ff.as_inner())
+            .unwrap_or_default();
+        SetupPolicy::from_raw(root.setup.as_ref(), &future_flags)?;
+        let global_config_enabled = future_flags.global_configuration;
 
         if global_config_enabled {
             validate_no_top_level_global_keys(&root)?;
@@ -944,6 +959,7 @@ impl TryFrom<RawRootTurboJson> for RawTurboJson {
                 boundaries: root.boundaries,
                 future_flags: root.future_flags,
                 global: root.global,
+                setup: root.setup,
                 _comment: root._comment,
                 extends: None,
                 // All global fields are None — they live in `global`
@@ -991,6 +1007,7 @@ impl TryFrom<RawRootTurboJson> for RawTurboJson {
                 concurrency: root.concurrency,
                 future_flags: root.future_flags,
                 experimental_observability: root.experimental_observability,
+                setup: root.setup,
                 _comment: root._comment,
                 extends: None,
                 global: None,
@@ -1076,6 +1093,7 @@ impl From<RawPackageTurboJson> for RawTurboJson {
             pipeline: pkg.pipeline,
             boundaries: pkg.boundaries,
             tags: pkg.tags,
+            setup: pkg.setup,
             _comment: pkg._comment,
             ..Default::default()
         }
@@ -1129,7 +1147,7 @@ impl RawTurboJson {
         path: &AbsoluteSystemPath,
         is_root: impl FnOnce() -> bool,
     ) -> Result<Option<RawTurboJson>, Error> {
-        let Some(contents) = path.read_existing_to_string()? else {
+        let Some(contents) = path.read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES)? else {
             return Ok(None);
         };
 
@@ -1203,4 +1221,43 @@ impl RawTurboJson {
     //         ..RawTurboJson::default()
     //     })
     // }
+}
+
+#[cfg(test)]
+mod test {
+    use tempfile::TempDir;
+    use turbopath::AbsoluteSystemPath;
+
+    use super::RawTurboJson;
+
+    // A checkout can commit `turbo.json` as a link to a host stream. Reading it
+    // is refused instead of read until memory runs out, and a command that found
+    // no configuration before the fix now reports the file it cannot read.
+    #[cfg(unix)]
+    #[test]
+    fn read_refuses_a_config_linked_to_a_device() -> Result<(), Box<dyn std::error::Error>> {
+        if !std::path::Path::new("/dev/zero").exists() {
+            return Ok(());
+        }
+        let dir = TempDir::with_prefix("turbo_raw_json")?;
+        let root = AbsoluteSystemPath::from_std_path(dir.path())?;
+        let path = root.join_component("turbo.json");
+        std::os::unix::fs::symlink("/dev/zero", path.as_std_path())?;
+
+        let error = RawTurboJson::read(root, &path, true).expect_err("a stream is refused");
+        assert!(
+            error.to_string().contains("is not a regular file"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn read_reports_a_missing_config_as_absent() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_raw_json")?;
+        let root = AbsoluteSystemPath::from_std_path(dir.path())?;
+
+        assert!(RawTurboJson::read(root, &root.join_component("turbo.json"), true)?.is_none());
+        Ok(())
+    }
 }

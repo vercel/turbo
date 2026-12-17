@@ -47,7 +47,9 @@ use std::{
 };
 
 use serde::Deserialize;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf, MAX_CONFIG_FILE_BYTES,
+};
 
 use crate::{
     change_knowledge::ChangeObservation,
@@ -151,16 +153,58 @@ pub enum Error {
     ResolutionPath(#[from] turbopath::PathError),
 }
 
-fn package_resolution(
-    package: impl Into<String>,
-    identities: &HashSet<turborepo_lockfiles::Package>,
-) -> PackageResolution {
-    PackageResolution::new(
-        package,
-        identities.iter().map(|identity| {
-            ExternalPackageIdentity::new(identity.key.clone(), identity.version.clone())
-        }),
-    )
+/// Builds package resolutions from indexed lockfile closures. Members'
+/// closures overlap heavily, so each external identity is materialized and
+/// ordered once and shared by every resolution that contains it.
+struct ResolutionIdentities {
+    /// Every closure identity, in [`ExternalPackageIdentity`] order.
+    sorted: Vec<ExternalPackageIdentity>,
+    /// Position in `sorted` of each closure package index.
+    rank: Vec<usize>,
+    compiler: Option<ExternalPackageIdentity>,
+}
+
+impl ResolutionIdentities {
+    fn new(
+        packages: &[turborepo_lockfiles::Package],
+        compiler: Option<&turborepo_lockfiles::Package>,
+    ) -> Self {
+        let identity = |package: &turborepo_lockfiles::Package| {
+            ExternalPackageIdentity::new(package.key.as_str(), package.version.as_str())
+        };
+        let identities: Vec<_> = packages.iter().map(identity).collect();
+        let mut order: Vec<usize> = (0..identities.len()).collect();
+        order.sort_by(|&a, &b| identities[a].cmp(&identities[b]));
+        let mut rank = vec![0; identities.len()];
+        for (position, &idx) in order.iter().enumerate() {
+            rank[idx] = position;
+        }
+        Self {
+            sorted: order
+                .into_iter()
+                .map(|idx| identities[idx].clone())
+                .collect(),
+            rank,
+            compiler: compiler.map(identity),
+        }
+    }
+
+    /// The resolution of `package`: its closure plus the compiler identity.
+    fn resolution(
+        &self,
+        package: impl Into<String>,
+        closure: impl IntoIterator<Item = usize>,
+    ) -> PackageResolution {
+        let mut ranks: Vec<usize> = closure.into_iter().map(|idx| self.rank[idx]).collect();
+        ranks.sort_unstable();
+        PackageResolution::new(
+            package,
+            ranks
+                .into_iter()
+                .map(|rank| self.sorted[rank].clone())
+                .chain(self.compiler.clone()),
+        )
+    }
 }
 
 fn parse_rustc_info(stdout: &[u8]) -> Result<(turborepo_lockfiles::Package, String), Error> {
@@ -248,8 +292,8 @@ fn read_lockfile(repo_root: &AbsoluteSystemPath) -> Result<String, Error> {
 fn external_closures_from_lockfile(
     contents: &str,
     members: &[String],
-) -> Result<HashMap<String, HashSet<turborepo_lockfiles::Package>>, Error> {
-    Ok(turborepo_lockfiles::cargo_external_closures(
+) -> Result<turborepo_lockfiles::CargoExternalClosures, Error> {
+    Ok(turborepo_lockfiles::cargo_external_closure_indices(
         contents, members,
     )?)
 }
@@ -792,14 +836,10 @@ pub fn hash_input_globs(prefix: &str) -> Vec<String> {
     .collect()
 }
 
-/// Input globs covering a Cargo crate's sources, with Turborepo's own task
-/// log directory excluded. Explicit input globs hash the filesystem (unlike
-/// default hashing, which is git-index based), so without the exclusion the
-/// `.turbo/turbo-<task>.log` written by each run would invalidate the next
-/// run's hash.
-fn crate_source_globs(prefix: &str, crate_path: &str) -> [String; 2] {
-    let base = join_prefix(prefix, crate_path);
-    [format!("{base}/**"), format!("!{base}/.turbo/**")]
+/// Input globs covering a Cargo crate's sources. See
+/// [`toolchain::directory_source_globs`] for the excluded directories.
+fn crate_source_globs(prefix: &str, crate_path: &str) -> [String; 4] {
+    toolchain::directory_source_globs(&join_prefix(prefix, crate_path))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -816,6 +856,9 @@ struct CargoWorkspaceDetails {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CargoTaskContract {
+    /// Only the aggregate runs `cargo test --workspace`. Package IDs are
+    /// opaque: join them to the unit graph, never parse them as URLs.
+    pub(crate) members: Option<Arc<HashMap<String, String>>>,
     repo_root: AbsoluteSystemPathBuf,
     package: CargoPackageDetails,
     workspace: Option<CargoWorkspaceDetails>,
@@ -828,6 +871,7 @@ impl CargoTaskContract {
         workspace: Option<CargoWorkspaceDetails>,
     ) -> Self {
         Self {
+            members: None,
             repo_root,
             package,
             workspace,
@@ -1429,6 +1473,25 @@ impl PruneDomain for CargoPruneKnowledge {
 pub(crate) struct CargoContributor {
     repo_root: AbsoluteSystemPathBuf,
     resolve_external_dependencies: bool,
+    /// The locked `cargo metadata` attempt started by
+    /// [`RepositoryContributor::prefetch_packages`], consumed by the next
+    /// [`RepositoryContributor::discover_packages`].
+    prefetched: std::sync::Mutex<Option<std::thread::JoinHandle<LockedProbe>>>,
+}
+
+/// The locked `cargo metadata` attempt of [`discover_contributor_workspace`],
+/// separated so it can run ahead of
+/// [`RepositoryContributor::discover_packages`]. Holds only the lockfile read
+/// that gates the subprocess and the subprocess result; every error, warning,
+/// and derived fact is still produced by `discover_packages` in its original
+/// order.
+enum LockedProbe {
+    NoManifest,
+    LockfileUnavailable(Error),
+    Ran {
+        lockfile: String,
+        metadata: Result<Metadata, Error>,
+    },
 }
 
 impl CargoContributor {
@@ -1447,7 +1510,15 @@ impl CargoContributor {
         Arc::new(Self {
             repo_root,
             resolve_external_dependencies,
+            prefetched: std::sync::Mutex::new(None),
         })
+    }
+
+    fn take_prefetched(&self) -> Option<std::thread::JoinHandle<LockedProbe>> {
+        self.prefetched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     fn workspace_roots(&self) -> Vec<WorkspaceRoot> {
@@ -1524,33 +1595,43 @@ impl ContributorMetadata {
     }
 }
 
+fn probe_locked_metadata(repo_root: &AbsoluteSystemPath) -> LockedProbe {
+    if !repo_root.join_component(CARGO_TOML).exists() {
+        return LockedProbe::NoManifest;
+    }
+    match read_lockfile(repo_root) {
+        Ok(lockfile) => LockedProbe::Ran {
+            lockfile,
+            metadata: locked_metadata(repo_root),
+        },
+        Err(error) => LockedProbe::LockfileUnavailable(error),
+    }
+}
+
 fn discover_contributor_workspace(
     repo_root: &AbsoluteSystemPath,
+    probe: LockedProbe,
 ) -> Result<(DiscoveredWorkspace, ContributorMetadata), Error> {
-    let root_manifest_path = repo_root.join_component(CARGO_TOML);
-    if !root_manifest_path.exists() {
-        return Ok((discover_crates(repo_root)?, ContributorMetadata::Absent));
-    }
-
-    let lockfile = match read_lockfile(repo_root) {
-        Ok(lockfile) => lockfile,
-        Err(error) => {
-            return Ok((
-                discover_crates(repo_root)?,
-                ContributorMetadata::Unresolved(error),
-            ));
-        }
-    };
-
-    match locked_metadata(repo_root) {
-        Ok(metadata) => {
+    match probe {
+        LockedProbe::NoManifest => Ok((discover_crates(repo_root)?, ContributorMetadata::Absent)),
+        LockedProbe::LockfileUnavailable(error) => Ok((
+            discover_crates(repo_root)?,
+            ContributorMetadata::Unresolved(error),
+        )),
+        LockedProbe::Ran {
+            lockfile,
+            metadata: Ok(metadata),
+        } => {
             let workspace = workspace_from_metadata(repo_root, &metadata)?;
             Ok((
                 workspace,
                 ContributorMetadata::Resolved { metadata, lockfile },
             ))
         }
-        Err(error) => Ok((
+        LockedProbe::Ran {
+            metadata: Err(error),
+            ..
+        } => Ok((
             discover_crates(repo_root)?,
             ContributorMetadata::Unresolved(error),
         )),
@@ -1716,6 +1797,33 @@ impl RepositoryContributor for CargoContributor {
         ToolchainId::RUST
     }
 
+    /// Starts only the locked `cargo metadata` attempt. Core calls this only
+    /// after [`Self::discover_package_scopes`] found named workspace crates,
+    /// so Cargo eligibility is established statically before any subprocess
+    /// starts. The `rustc` probes stay in `discover_packages`, after the
+    /// checks that consume this metadata, exactly as without a prefetch.
+    fn prefetch_packages(&self) {
+        if !self.resolve_external_dependencies {
+            return;
+        }
+        let mut slot = self
+            .prefetched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_some() {
+            return;
+        }
+        let repo_root = self.repo_root.clone();
+        // Failing to spawn leaves the slot empty; discovery then runs inline.
+        *slot = std::thread::Builder::new()
+            .name("cargo-metadata-prefetch".to_string())
+            .spawn(move || {
+                let _span = tracing::info_span!("cargo_metadata_prefetch").entered();
+                probe_locked_metadata(&repo_root)
+            })
+            .ok();
+    }
+
     #[expect(clippy::expect_used, reason = "CARGO_TOML is a validated static path")]
     fn discover_packages(&self) -> DiscoverPackagesFuture<'_> {
         Box::pin(async move {
@@ -1723,7 +1831,13 @@ impl RepositoryContributor for CargoContributor {
             // the async runtime like the JavaScript manifest-parsing path.
             let (workspace, metadata) = turborepo_rayon_compat::block_in_place(|| {
                 if self.resolve_external_dependencies {
-                    discover_contributor_workspace(&self.repo_root)
+                    let probe = match self.take_prefetched() {
+                        Some(prefetched) => prefetched
+                            .join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                        None => probe_locked_metadata(&self.repo_root),
+                    };
+                    discover_contributor_workspace(&self.repo_root, probe)
                 } else {
                     discover_crates(&self.repo_root)
                         .map(|workspace| (workspace, ContributorMetadata::Absent))
@@ -1776,7 +1890,7 @@ impl RepositoryContributor for CargoContributor {
                 let closures = external_closures_from_lockfile(&lockfile, &all_names)?;
                 Ok::<_, Error>((lockfile, closures))
             });
-            let (lockfile, mut closures, resolution_incomplete) = match resolution_result {
+            let (lockfile, closures, resolution_incomplete) = match resolution_result {
                 Ok((lockfile, closures)) => (Ok(lockfile), closures, None),
                 Err(error) => {
                     if !error.supports_lockfile_fallback() {
@@ -1789,7 +1903,7 @@ impl RepositoryContributor for CargoContributor {
                     );
                     (
                         Err(message.clone()),
-                        HashMap::new(),
+                        turborepo_lockfiles::CargoExternalClosures::default(),
                         Some(crate::external_resolution::ResolutionIncompleteReason::new(
                             "cargo-lockfile-unavailable",
                             message,
@@ -1837,12 +1951,18 @@ impl RepositoryContributor for CargoContributor {
                     manifest_alters_profile_dirs: manifest_alters_profile_dirs(&self.repo_root),
                 }
             });
-            let workspace_externals: HashSet<turborepo_lockfiles::Package> = closures
-                .values()
-                .flatten()
-                .cloned()
-                .chain(rustc.cloned())
+            let resolution_identities = ResolutionIdentities::new(&closures.packages, rustc);
+            // The workspace aggregate's closure is the union of its crates'.
+            let mut in_workspace_closure = vec![false; closures.packages.len()];
+            for &idx in closures.closures.values().flatten() {
+                in_workspace_closure[idx] = true;
+            }
+            let workspace_closure: Vec<usize> = in_workspace_closure
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &included)| included.then_some(idx))
                 .collect();
+            let mut closures = closures.closures;
 
             let fallback_inputs = std::iter::once(
                 AnchoredSystemPathBuf::from_raw(CARGO_TOML).expect("static path is valid"),
@@ -1872,15 +1992,9 @@ impl RepositoryContributor for CargoContributor {
                     details.clone(),
                     workspace_contract_details.clone(),
                 );
-                let external_dependencies: HashSet<turborepo_lockfiles::Package> = closures
-                    .remove(&cargo_crate.name)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .chain(rustc.cloned())
-                    .collect();
-                resolutions.push(package_resolution(
+                resolutions.push(resolution_identities.resolution(
                     cargo_crate.name.clone(),
-                    &external_dependencies,
+                    closures.remove(&cargo_crate.name).unwrap_or_default(),
                 ));
                 crate_names.push(cargo_crate.name.clone());
                 packages.push(
@@ -1909,20 +2023,20 @@ impl RepositoryContributor for CargoContributor {
                 };
                 let workspace_native_tasks =
                     native_tasks_for_package(&workspace_package_details, &workspace_name);
-                let task_contract = CargoTaskContract::new(
+                let mut task_contract = CargoTaskContract::new(
                     self.repo_root.clone(),
                     workspace_package_details.clone(),
                     workspace_contract_details.clone(),
                 );
+                task_contract.members = Some(Arc::new(workspace.member_ids));
                 crate_names.sort();
                 let relationships = crate_names
                     .into_iter()
                     .map(|name| Relationship::internal(name, DependencyKind::Production))
                     .collect();
-                resolutions.push(package_resolution(
-                    workspace_name.clone(),
-                    &workspace_externals,
-                ));
+                resolutions.push(
+                    resolution_identities.resolution(workspace_name.clone(), workspace_closure),
+                );
                 packages.push(
                     DiscoveredPackage::aggregate(
                         workspace_name,
@@ -2062,6 +2176,7 @@ impl CargoCrate {
 /// user-declared workspace name.
 #[derive(Debug)]
 pub struct DiscoveredWorkspace {
+    member_ids: HashMap<String, String>,
     /// The workspace's name from `[workspace.metadata] name`, validated
     /// against the crate set when present. Not required at this layer —
     /// it only becomes mandatory when the workspace package is actually
@@ -2265,7 +2380,7 @@ fn static_manifest_document(
     manifest_path: &AbsoluteSystemPath,
 ) -> Result<toml_edit::DocumentMut, Error> {
     let contents = manifest_path
-        .read_to_string()
+        .read_to_string_bounded(MAX_CONFIG_FILE_BYTES)
         .map_err(Error::WorkspaceFileRead)?;
     contents
         .parse()
@@ -2507,6 +2622,7 @@ fn discover_crates_from_manifests(
     let root_manifest_path = repo_root.join_component(CARGO_TOML);
     if !root_manifest_path.exists() {
         return Ok(DiscoveredWorkspace {
+            member_ids: HashMap::new(),
             name: None,
             crates: Vec::new(),
             has_packages: false,
@@ -2603,6 +2719,7 @@ pub fn discover_crates(repo_root: &AbsoluteSystemPath) -> Result<DiscoveredWorks
     let root_manifest_path = repo_root.join_component(CARGO_TOML);
     if !root_manifest_path.exists() {
         return Ok(DiscoveredWorkspace {
+            member_ids: HashMap::new(),
             name: None,
             crates: Vec::new(),
             has_packages: false,
@@ -2639,11 +2756,15 @@ fn workspace_from_metadata(
     let has_packages = !metadata.workspace_members.is_empty();
     let name = workspace_name(metadata)?;
     let target_directory = metadata_path(&metadata.target_directory);
-    let packages = metadata
+    let packages: Vec<_> = metadata
         .packages
         .iter()
         .filter(|package| metadata.workspace_members.contains(&package.id))
         .cloned()
+        .collect();
+    let member_ids = packages
+        .iter()
+        .map(|p| (p.id.clone(), p.name.clone()))
         .collect();
     let crates = connect_crates(parse_members(repo_root, packages));
 
@@ -2661,6 +2782,7 @@ fn workspace_from_metadata(
     }
 
     Ok(DiscoveredWorkspace {
+        member_ids,
         name,
         crates,
         has_packages,
@@ -5287,6 +5409,16 @@ release: 1.96.0-nightly\n",
             "dependency crate task logs are excluded, got {:?}",
             io.input_globs
         );
+        for exclusion in [
+            "!../../crates/lib-a/.git/**",
+            "!../../crates/lib-a/**/node_modules/**",
+        ] {
+            assert!(
+                io.input_globs.contains(&exclusion.to_string()),
+                "tool-managed directories in dependency crates are excluded, got {:?}",
+                io.input_globs
+            );
+        }
         assert_eq!(io.package_default_inputs, Some(true));
         assert!(io.env.contains(&"RUSTC_WRAPPER".to_string()));
         assert!(!io.env.contains(&"RUSTUP_HOME".to_string()));

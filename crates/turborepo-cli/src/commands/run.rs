@@ -11,7 +11,7 @@ use turborepo_tracing::TurboSubscriber;
 use turborepo_types::DryRunMode;
 use turborepo_ui::{LogSinks, sender::UISender};
 
-use crate::commands::CommandBase;
+use crate::commands::{CommandBase, managed};
 
 #[derive(Debug, PartialEq, Eq)]
 enum RunOutcome<T> {
@@ -56,6 +56,7 @@ pub async fn run(
     subscriber: &TurboSubscriber,
     verbosity: u8,
 ) -> Result<i32, run::Error> {
+    let managed = managed::activate(&base)?;
     let signal = get_signal()?;
     let handler = SignalHandler::new(signal);
 
@@ -101,11 +102,17 @@ pub async fn run(
 
     let mut run_builder = {
         let _span = tracing::info_span!("run_builder_new").entered();
-        RunBuilder::new(base.run_builder_input()?, Some(http_client))?
+        let mut input = base.run_builder_input()?;
+        input.managed_environment = managed;
+        RunBuilder::new(input, Some(http_client))?
     };
     if let Some(qs) = query_server {
         run_builder = run_builder.with_query_server(qs);
     }
+    // The inferred test tasks run the tests the change can affect.
+    run_builder = run_builder.with_affected_tests(std::sync::Arc::new(
+        crate::commands::affected_tests::CargoAffectedTests,
+    ));
 
     let result = execute_run(run_builder, &handler, telemetry, sinks, subscriber).await;
 
@@ -216,8 +223,17 @@ async fn run_with_ui(
 
     if let Some(path) = subscriber.stderr_redirect_path() {
         subscriber.restore_stderr();
-        println!("Verbose logs written to {path}");
+        turborepo_stdio::stdoutln!("Verbose logs written to {path}");
     }
+
+    // `turbo run` ends the process right after this returns (see
+    // `process_exit::exit`, which already skips stack-local destructors).
+    // Dropping the run here would walk the package graph, lockfile, engine,
+    // and repo index only to free memory the OS reclaims at exit. Nothing in
+    // `Run` relies on `Drop` for cleanup: child processes, the cache,
+    // analytics, and the UI are shut down explicitly above or by the signal
+    // handler.
+    std::mem::forget(run);
 
     result
 }
@@ -235,8 +251,8 @@ fn create_structured_sink(
     if let Some(path) = file_path {
         builder = builder.file_path(path.as_std_path());
         // Warn that structured logs capture ALL output including potential secrets.
-        // This fires before the logger is initialized so we use eprintln.
-        eprintln!(
+        // This fires before the logger is initialized so we write to stderr directly.
+        turborepo_stdio::stderrln!(
             "turbo: structured logs will capture all output (including potential secrets) to {}",
             path
         );
@@ -250,8 +266,8 @@ fn create_structured_sink(
         Ok(sink) => Some(Arc::new(sink)),
         Err(e) => {
             // Structured logging is best-effort. This fires before the
-            // global logger is initialized, so use eprintln directly.
-            eprintln!("turbo: failed to set up structured logging: {e}");
+            // global logger is initialized, so write to stderr directly.
+            turborepo_stdio::stderrln!("turbo: failed to set up structured logging: {e}");
             None
         }
     }

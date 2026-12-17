@@ -32,6 +32,10 @@ pub enum CachingStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachingStatusResponse {
     pub status: CachingStatus,
+    /// Whether the token can read but not write artifacts. Absent on servers
+    /// that predate read-only tokens.
+    #[serde(default, rename = "readOnly")]
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +43,24 @@ pub struct ArtifactResponse {
     pub duration: u64,
     pub expected_tag: Option<String>,
     pub body: Vec<u8>,
+}
+
+/// The `x-artifact-*` header names of the remote cache artifact protocol.
+///
+/// The API client writes these and the cache reads them, so both take the names
+/// from here.
+pub struct ArtifactHeaders;
+
+impl ArtifactHeaders {
+    pub const DURATION_MS: &'static str = "x-artifact-duration";
+    pub const TAG: &'static str = "x-artifact-tag";
+    pub const SHA: &'static str = "x-artifact-sha";
+    pub const DIRTY_HASH: &'static str = "x-artifact-dirty-hash";
+    pub const CLIENT_CI: &'static str = "x-artifact-client-ci";
+
+    /// The metadata headers an upload sends and a download returns.
+    pub const METADATA: [&'static str; 4] =
+        [Self::DURATION_MS, Self::TAG, Self::SHA, Self::DIRTY_HASH];
 }
 
 /// Membership is the relationship between the logged-in user and a particular
@@ -153,7 +175,38 @@ mod tests {
     use test_case::test_case;
     use turborepo_types::SecretString;
 
-    use crate::{AnalyticsEvent, CacheEvent, CacheSource, VerificationResponse, VerifiedSsoUser};
+    use crate::{
+        AnalyticsEvent, ArtifactHeaders, CacheEvent, CacheSource, CachingStatus,
+        CachingStatusResponse, VerificationResponse, VerifiedSsoUser,
+    };
+
+    #[test]
+    fn artifact_header_names_are_the_wire_protocol() {
+        assert_eq!(ArtifactHeaders::DURATION_MS, "x-artifact-duration");
+        assert_eq!(ArtifactHeaders::TAG, "x-artifact-tag");
+        assert_eq!(ArtifactHeaders::SHA, "x-artifact-sha");
+        assert_eq!(ArtifactHeaders::DIRTY_HASH, "x-artifact-dirty-hash");
+        assert_eq!(ArtifactHeaders::CLIENT_CI, "x-artifact-client-ci");
+        assert_eq!(
+            ArtifactHeaders::METADATA,
+            [
+                ArtifactHeaders::DURATION_MS,
+                ArtifactHeaders::TAG,
+                ArtifactHeaders::SHA,
+                ArtifactHeaders::DIRTY_HASH
+            ]
+        );
+    }
+
+    #[test_case(r#"{"status":"enabled"}"#, false ; "older server without readOnly")]
+    #[test_case(r#"{"status":"enabled","readOnly":false}"#, false ; "writable")]
+    #[test_case(r#"{"status":"enabled","readOnly":true}"#, true ; "read only")]
+    #[test_case(r#"{"status":"enabled","readOnly":true,"futureField":1}"#, true ; "unknown fields")]
+    fn caching_status_response_read_only(json: &str, read_only: bool) {
+        let response: CachingStatusResponse = serde_json::from_str(json).unwrap();
+        assert!(matches!(response.status, CachingStatus::Enabled));
+        assert_eq!(response.read_only, read_only);
+    }
 
     #[test]
     fn verified_sso_user_debug_redacts_token() {

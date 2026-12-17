@@ -1,6 +1,4 @@
 //! Writer-only bookkeeping; readers must not acquire or initialize storage.
-//! Requires Git-proven ignore coverage. Missing coverage is reported before
-//! creating anything; the setup command owns any explicit ignore-file edits.
 
 #[cfg(windows)]
 use std::{fs, path::PathBuf};
@@ -8,7 +6,6 @@ use std::{
     fs::File,
     io::{self, Read, Write},
     path::Path,
-    process::Command,
 };
 
 const MAX_BYTES: usize = 1024 * 1024;
@@ -245,23 +242,6 @@ impl WriterStorage {
         let mut root_lock = AcquiredLock::acquire(&root.file)?;
         #[cfg(unix)]
         after_lock(&mut root_lock)?;
-        let paths = [".turbo/setup-lock/writer", ".turbo/setup-lock/staged"];
-        let output = Command::new("git")
-            .current_dir(&root_path)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .args(["check-ignore", "--"])
-            .args(paths)
-            .output()?;
-        if !output.status.success()
-            || output.stdout != format!("{}\n{}\n", paths[0], paths[1]).as_bytes()
-        {
-            return Err(io::Error::other(
-                "setup storage must be untracked and ignored by Git; explicitly add /.turbo/ to \
-                 .gitignore",
-            ));
-        }
         let cache = root.child(".turbo")?;
         let storage = cache.child("setup-lock")?;
         #[cfg(unix)]
@@ -350,7 +330,7 @@ impl WriterStorage {
             self.storage.promote(&self.root)
         })();
         if result.is_err() {
-            // Cleanup failure leaves only ignored owned state for next acquire.
+            // Cleanup failure leaves only owned state for next acquire.
             let _ = self.storage.remove_stage();
         }
         result

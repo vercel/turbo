@@ -4,8 +4,9 @@ use super::*;
 use crate::{
     bundled_npm,
     execution_identity::{ExecutionContext, ExecutionSnapshot, Libc, SelectedInstallation},
-    lock::{Document, Snapshot, WriteOutcome, reconcile},
+    lock::{Document, Ecosystems, Snapshot, WriteOutcome, reconcile},
     node_resolution::{ChecksumManifest, resolve},
+    test_store::{Outcome, TestStore},
 };
 
 const TARGET: Platform = Platform::LinuxX64Gnu;
@@ -19,7 +20,7 @@ fn capture(root: &Path, manifest: Value) -> Snapshot {
         serde_json::to_vec(&manifest).unwrap(),
     )
     .unwrap();
-    Snapshot::capture(root).unwrap()
+    Snapshot::capture_with(root, Ecosystems::default()).unwrap()
 }
 fn node(snapshot: &Snapshot, bytes: &[u8]) -> lock::Tool {
     let index = serde_json::to_vec(
@@ -79,14 +80,7 @@ async fn bundled_native_resolution_publication_execution_and_one_owner_generatio
         json!({"devEngines":{"packageManager":{"name":"npm","version":"11.6.1"}}}),
     ] {
         let repo = tempfile::tempdir().unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .args(["init", "--quiet"])
-                .arg(repo.path())
-                .status()
-                .unwrap()
-                .success()
-        );
+        crate::git::fake_repository(repo.path()).unwrap();
         fs::write(repo.path().join(".gitignore"), "/.turbo/\n").unwrap();
         let captured = capture(repo.path(), manifest);
         let bytes = archive(PACKAGE);
@@ -107,7 +101,7 @@ async fn bundled_native_resolution_publication_execution_and_one_owner_generatio
             matches!(&committed.tools()["npm"].installation, Installation::Bundled { owner } if owner == "node")
         );
         let before = fs::read(repo.path().join("turbo.lock")).unwrap();
-        let frozen = Snapshot::capture(repo.path()).unwrap();
+        let frozen = Snapshot::capture_with(repo.path(), Ecosystems::default()).unwrap();
         reconcile::reconcile(&frozen, reconcile::Mode::Frozen, true, |_| {
             panic!("no resolution")
         })
@@ -159,7 +153,7 @@ async fn bundled_native_resolution_publication_execution_and_one_owner_generatio
             .unwrap()
             .get_mut("distribution")
             .unwrap()
-            .sha256 = "a".repeat(64);
+            .sha256 = Some("a".repeat(64));
         assert_ne!(
             snapshot.fingerprint(),
             execution(&Lock::new(changed).unwrap(), &["node", "npm"])
@@ -170,9 +164,9 @@ async fn bundled_native_resolution_publication_execution_and_one_owner_generatio
         let plan = NodePlan::from_lock(&committed, TARGET).unwrap();
         let upstream = serve(bytes).await;
         let transport = NodeTransport::loopback_http_for_tests(&upstream.origin).unwrap();
-        let mut store = Store::open(repo.path()).unwrap();
+        let store = TestStore::open(repo.path());
         assert_eq!(
-            install(&mut store, &plan, &transport).await.unwrap(),
+            install(&store, &plan, &transport).await.unwrap(),
             Outcome::Replaced
         );
         assert_eq!(
@@ -181,7 +175,7 @@ async fn bundled_native_resolution_publication_execution_and_one_owner_generatio
         );
         recovery::assert_scoped_resource(&store);
         assert_eq!(
-            install(&mut store, &plan, &transport).await.unwrap(),
+            install(&store, &plan, &transport).await.unwrap(),
             Outcome::Unchanged
         );
         assert_eq!(upstream.requests.load(Ordering::SeqCst), 1);
@@ -266,7 +260,7 @@ fn inconsistent_owners_identity_platforms_and_collisions_are_rejected() {
         ("/tools/node/options", json!({"bundled-npm":["11.x"]})),
         (
             "/tools/node/installation",
-            json!({"kind":"verify-system","executables":["node","npm","npx"]}),
+            json!({"kind":"bundled","owner":"npm"}),
         ),
         (
             "/tools/node/installation/artifacts/linux-x64-gnu/distribution/executables",
@@ -287,9 +281,7 @@ fn inconsistent_owners_identity_platforms_and_collisions_are_rejected() {
     assert!(Lock::new(bad).is_err());
     let mut bad = good.document().clone();
     let mut sibling = bad.tools["npm"].clone();
-    sibling.installation = Installation::VerifySystem {
-        executables: vec!["NPM".into()],
-    };
+    sibling.installation = serde_json::from_value(serde_json::json!({"kind":"managed","artifacts":{"any":{"distribution":{"url":"https://example.test/tool.tgz","sha256":"a".repeat(64),"format":"tar-gz","executables":{"NPM":"bin/tool"}}}}})).unwrap();
     bad.tools.insert("fixture".into(), sibling);
     assert!(Lock::new(bad).is_err());
     let mut bad = good.document().clone();
@@ -311,10 +303,9 @@ async fn invalid_verified_packages_never_promote_and_legacy_inventory_cannot_ass
     let good_plan = NodePlan::from_lock(&good, TARGET).unwrap();
     let upstream = serve(good_bytes).await;
     let transport = NodeTransport::loopback_http_for_tests(&upstream.origin).unwrap();
-    let mut store = Store::open(repo.path()).unwrap();
-    install(&mut store, &good_plan, &transport).await.unwrap();
-    let manifest = repo.path().join(".turbo/tools/manifest.json");
-    let before = fs::read(&manifest).unwrap();
+    let store = TestStore::open(repo.path());
+    install(&store, &good_plan, &transport).await.unwrap();
+    let before = store.published();
     for package in [
         r#"{"name":"npm"}"#,
         r#"{"name":"npm","version":"11.6.2","bin":{"npm":"bin/npm-cli.js","npx":"bin/npx-cli.js"}}"#,
@@ -329,10 +320,10 @@ async fn invalid_verified_packages_never_promote_and_legacy_inventory_cannot_ass
         let upstream = serve(bytes).await;
         let transport = NodeTransport::loopback_http_for_tests(&upstream.origin).unwrap();
         assert!(matches!(
-            install(&mut store, &plan, &transport).await,
+            install(&store, &plan, &transport).await,
             Err(Error::InvalidBundledNpm)
         ));
-        assert_eq!(fs::read(&manifest).unwrap(), before);
+        assert_eq!(store.published(), before);
         // A legacy inventory can have this SAME Node artifact/mappings with no
         // semantic npm identity. Reuse must verify resources, not trust inventory.
         let mut legacy = lock.document().clone();
@@ -340,19 +331,14 @@ async fn invalid_verified_packages_never_promote_and_legacy_inventory_cannot_ass
         legacy.tools.get_mut("node").unwrap().options.clear();
         let legacy = NodePlan::from_lock(&Lock::new(legacy).unwrap(), TARGET).unwrap();
         let empty = tempfile::tempdir().unwrap();
-        let mut legacy_store = Store::open(empty.path()).unwrap();
-        install(&mut legacy_store, &legacy, &transport)
-            .await
-            .unwrap();
-        let installed = fs::read(empty.path().join(".turbo/tools/manifest.json")).unwrap();
+        let legacy_store = TestStore::open(empty.path());
+        install(&legacy_store, &legacy, &transport).await.unwrap();
+        let installed = legacy_store.published();
         assert!(matches!(
-            install(&mut legacy_store, &plan, &transport).await,
+            install(&legacy_store, &plan, &transport).await,
             Err(Error::InvalidBundledNpm)
         ));
-        assert_eq!(
-            fs::read(empty.path().join(".turbo/tools/manifest.json")).unwrap(),
-            installed
-        );
+        assert_eq!(legacy_store.published(), installed);
         assert_eq!(upstream.requests.load(Ordering::SeqCst), 2);
     }
     let mut collision = good_plan.inventory_tool().clone();
@@ -368,5 +354,5 @@ async fn invalid_verified_packages_never_promote_and_legacy_inventory_cannot_ass
             .is_err()
     );
     assert_eq!(upstream.requests.load(Ordering::SeqCst), 1);
-    assert_eq!(fs::read(manifest).unwrap(), before);
+    assert_eq!(store.published(), before);
 }

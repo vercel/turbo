@@ -32,7 +32,9 @@ use turborepo_telemetry::events::{TrackedErrors, task::PackageTaskEventBuilder};
 use turborepo_types::{
     OutputLogsMode, RunCacheOpts, TaskDefinition, TaskDefinitionExt, TaskOutputs, TaskOutputsExt,
 };
-use turborepo_ui::{ColorConfig, GREY, LogWriter, color, tui::event::CacheResult};
+use turborepo_ui::{
+    ColorConfig, ColorStripWriter, GREY, LogWriter, color, tui::event::CacheResult,
+};
 
 /// Errors that can occur during cache operations.
 #[derive(Debug, thiserror::Error)]
@@ -230,6 +232,26 @@ impl RunCache {
         })
     }
 
+    /// Starts downloading remote artifacts for the task hashes from `hashes`
+    /// (in the order tasks are expected to run), so their round trips overlap
+    /// earlier tasks. Each task still restores its own artifact when it runs.
+    /// `hashes` is only called when a prefetch can happen.
+    pub fn prefetch_remote(&self, hashes: impl FnOnce() -> Vec<String>, concurrency: usize) {
+        // Never fetch where `restore_outputs` wouldn't: with reads disabled,
+        // in dry runs, or with an output watcher, which can skip the fetch
+        // when outputs are unchanged.
+        if self.reads_disabled || self.is_dry_run || self.output_watcher.is_some() {
+            return;
+        }
+        self.cache.prefetch_remote(hashes, concurrency);
+    }
+
+    /// The cache underneath, for artifacts that are not task outputs (`turbo
+    /// trace` keeps its graph there).
+    pub fn async_cache(&self) -> &AsyncCache {
+        &self.cache
+    }
+
     pub async fn shutdown_cache(
         &self,
     ) -> Result<(Arc<Mutex<UploadMap>>, oneshot::Receiver<()>), CacheError> {
@@ -416,8 +438,9 @@ impl TaskCache {
         task_handle: &mut turborepo_log::grouping::TaskHandle,
     ) -> Result<(), Error> {
         if self.log_file_path.exists() {
-            let mut writer = task_handle.writer(turborepo_log::OutputChannel::Stdout);
-            turborepo_ui::replay_logs(&mut writer, &self.log_file_path)?;
+            let writer =
+                self.display_writer(task_handle.writer(turborepo_log::OutputChannel::Stdout));
+            turborepo_ui::replay_logs(writer, &self.log_file_path)?;
         }
 
         Ok(())
@@ -467,7 +490,16 @@ impl TaskCache {
         }
     }
 
-    pub fn output_writer<W: Write>(&self, writer: W) -> Result<LogWriter<W>, Error> {
+    /// Wrap a writer that displays task output, live or replayed, so both
+    /// honor a user's request for no color. The log file keeps the raw bytes.
+    fn display_writer<W: Write>(&self, writer: W) -> ColorStripWriter<W> {
+        ColorStripWriter::new(writer, self.ui.color_disabled_by_user())
+    }
+
+    pub fn output_writer<W: Write>(
+        &self,
+        writer: W,
+    ) -> Result<LogWriter<ColorStripWriter<W>>, Error> {
         let mut log_writer = LogWriter::default();
 
         let cache_enabled = !self.caching_disabled && !self.run_cache.writes_disabled;
@@ -483,7 +515,7 @@ impl TaskCache {
         match self.task_output_logs {
             OutputLogsMode::None | OutputLogsMode::HashOnly | OutputLogsMode::ErrorsOnly => {}
             OutputLogsMode::Full | OutputLogsMode::NewOnly => {
-                log_writer.with_writer(writer);
+                log_writer.with_writer(self.display_writer(writer));
             }
         }
 
@@ -883,6 +915,16 @@ impl TaskCache {
     }
 }
 
+/// Why the config hash that keys [`ConfigCache`] could not be computed. The
+/// hash is derived here, so its failures live here too.
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigHashError {
+    #[error("Unable to determine config cache base")]
+    InvalidBase,
+    #[error("Unable to hash config cache inputs")]
+    HashFailed,
+}
+
 /// Cache for configuration files (like task access tracing config).
 #[derive(Clone)]
 pub struct ConfigCache {
@@ -949,27 +991,22 @@ impl ConfigCache {
     pub fn calculate_config_hash(
         scm: &SCM,
         repo_root: &AbsoluteSystemPathBuf,
-    ) -> Result<String, CacheError> {
+    ) -> Result<String, ConfigHashError> {
         // empty path to get all files
-        let anchored_root = match AnchoredSystemPath::new("") {
-            Ok(anchored_root) => anchored_root,
-            Err(_) => return Err(CacheError::ConfigCacheInvalidBase),
-        };
+        let anchored_root =
+            AnchoredSystemPath::new("").map_err(|_| ConfigHashError::InvalidBase)?;
 
         // empty inputs to get all files
         let inputs: Vec<String> = vec![];
-        let hash_object =
-            match scm.get_package_file_hashes(repo_root, anchored_root, &inputs, false, None, None)
-            {
-                Ok(hash_object) => hash_object,
-                Err(_) => return Err(CacheError::ConfigCacheError),
-            };
+        let hash_object = scm
+            .get_package_file_hashes(repo_root, anchored_root, &inputs, false, None, None)
+            .map_err(|_| ConfigHashError::HashFailed)?;
 
         let mut file_hashes: Vec<_> = hash_object.into_iter().collect();
         file_hashes.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         FileHashes(file_hashes)
             .try_hash()
-            .map_err(|_| CacheError::ConfigCacheError)
+            .map_err(|_| ConfigHashError::HashFailed)
     }
 }
 
@@ -1872,6 +1909,47 @@ mod test {
         let output = sink.output_string();
         assert!(output.contains("cache miss, executing test-hash"));
         assert!(output.contains("error-output"));
+    }
+
+    #[tokio::test]
+    async fn user_disabled_color_strips_displayed_task_output() {
+        const COLORED: &[u8] = b"color=\x1b[31mred\x1b[39m\n";
+        let temp = tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(temp.path()).unwrap();
+
+        for (ui, expected) in [
+            (ColorConfig::disabled_by_user(), "color=red\n"),
+            (ColorConfig::new(true), "color=\x1b[31mred\x1b[39m\n"),
+        ] {
+            let mut task_cache = task_cache_for_outputs_with_mode(
+                &repo_root,
+                Vec::new(),
+                OutputLogsMode::Full,
+                false,
+            );
+            task_cache.ui = ui;
+
+            let mut live = Vec::new();
+            {
+                let mut writer = task_cache.output_writer(&mut live).unwrap();
+                // Split inside the escape code, as chunked child output can.
+                writer.write_all(&COLORED[..9]).unwrap();
+                writer.write_all(&COLORED[9..]).unwrap();
+                writer.flush().unwrap();
+            }
+            assert_eq!(String::from_utf8_lossy(&live), expected, "{ui:?} live");
+            assert_eq!(
+                task_cache.log_file_path.read().unwrap(),
+                COLORED,
+                "{ui:?} log file keeps raw output"
+            );
+
+            task_cache.task_output_logs = OutputLogsMode::ErrorsOnly;
+            task_cache.errors_only_show_hash = true;
+            let (sink, mut handle) = recording_task_handle();
+            task_cache.on_error(&mut handle, None).unwrap();
+            assert_eq!(sink.output_string(), expected, "{ui:?} replay");
+        }
     }
 
     #[tokio::test]

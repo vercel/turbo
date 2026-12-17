@@ -45,7 +45,9 @@ use std::{
 };
 
 use serde::Deserialize;
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf, MAX_CONFIG_FILE_BYTES,
+};
 
 use crate::{
     change_knowledge::ChangeObservation,
@@ -87,6 +89,12 @@ pub enum Error {
     ManifestEdit(#[from] Box<toml_edit::TomlError>),
     #[error(transparent)]
     WorkspaceGlob(#[from] crate::workspaces::Error),
+    #[error("invalid [tool.uv.workspace] exclude pattern {pattern:?}: {source}")]
+    InvalidExclude {
+        pattern: String,
+        #[source]
+        source: glob::PatternError,
+    },
     #[error("uv workspace member at {0} has no [project].name")]
     MissingMemberName(String),
     #[error("root pyproject.toml has no [tool.uv.workspace] table")]
@@ -280,7 +288,7 @@ pub(crate) fn is_workspace_root(dir: &AbsoluteSystemPath) -> Result<bool, Error>
 
 impl PyProjectManifest {
     fn load(path: &AbsoluteSystemPath) -> Result<Option<Self>, Error> {
-        let contents = match path.read_to_string() {
+        let contents = match path.read_to_string_bounded(MAX_CONFIG_FILE_BYTES) {
             Ok(contents) => contents,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(source) => {
@@ -819,6 +827,43 @@ pub struct DiscoveredWorkspace {
     pytest: Option<ToolExecution>,
 }
 
+/// `[tool.uv.workspace] exclude`, matched the way uv matches it. Each entry is
+/// normalized like a path and tested by the `glob` crate against one member's
+/// repository-relative directory. `*` crosses `/`, and an excluded directory
+/// does not hide members nested below it.
+struct UvExclusions(Vec<glob::Pattern>);
+
+impl UvExclusions {
+    fn new(patterns: &[String]) -> Result<Self, Error> {
+        patterns
+            .iter()
+            .map(|pattern| {
+                let mut components = Vec::new();
+                for component in std::path::Path::new(pattern).components() {
+                    match component {
+                        std::path::Component::Normal(part) => {
+                            components.push(part.to_string_lossy())
+                        }
+                        std::path::Component::ParentDir => {
+                            components.pop();
+                        }
+                        _ => {}
+                    }
+                }
+                glob::Pattern::new(&components.join("/")).map_err(|source| Error::InvalidExclude {
+                    pattern: pattern.clone(),
+                    source,
+                })
+            })
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+
+    fn excludes(&self, member_dir: &str) -> bool {
+        self.0.iter().any(|pattern| pattern.matches(member_dir))
+    }
+}
+
 /// Discover package membership and internal relationships without consulting
 /// uv.lock. Exact metadata remains authoritative when available, but this
 /// snapshot keeps graph construction usable when lockfile resolution fails.
@@ -841,13 +886,18 @@ fn discover_workspace_from_manifests(
     let Some(workspace) = root_manifest.workspace() else {
         return Ok(empty_workspace(name));
     };
-    let globs = crate::workspaces::WorkspaceGlobs::new(
-        workspace.members.clone(),
-        workspace.exclude.clone(),
-    )?;
+    let globs = crate::workspaces::WorkspaceGlobs::new(workspace.members.clone(), Vec::new())?;
+    let exclusions = UvExclusions::new(&workspace.exclude)?;
     let mut parsed = Vec::new();
     let mut seen = HashMap::<String, String>::new();
     for manifest_path in globs.get_manifests(repo_root, PYPROJECT_TOML)? {
+        let member_dir = manifest_path
+            .parent()
+            .ok_or_else(|| Error::InvalidMemberManifestPath(manifest_path.to_string()))?;
+        let member_dir = repo_root.anchor(member_dir)?.to_unix();
+        if exclusions.excludes(member_dir.as_str()) {
+            continue;
+        }
         let Some(manifest) = PyProjectManifest::load(&manifest_path)? else {
             continue;
         };
@@ -2173,8 +2223,8 @@ impl UvTaskContract {
                                     path_to_root,
                                     dependency.directory().to_unix().as_str(),
                                 );
-                                std::iter::once(format!("{directory}/**"))
-                                    .chain(std::iter::once(format!("!{directory}/.turbo/**")))
+                                toolchain::directory_source_globs(&directory)
+                                    .into_iter()
                                     .chain(
                                         PYTHON_CACHE_GLOBS
                                             .map(|cache| format!("!{directory}/{cache}")),
@@ -2223,8 +2273,8 @@ impl UvTaskContract {
                                     .map(|glob| join_prefix(path_to_root, &glob))
                                     .collect();
                                 let directory = join_prefix(path_to_root, directory);
-                                std::iter::once(format!("{directory}/**"))
-                                    .chain(std::iter::once(format!("!{directory}/.turbo/**")))
+                                toolchain::directory_source_globs(&directory)
+                                    .into_iter()
                                     .chain(
                                         PYTHON_CACHE_GLOBS
                                             .map(|cache| format!("!{directory}/{cache}")),
@@ -2297,21 +2347,13 @@ fn bundled_uv_build_matches(requirement: &str, uv_version: &node_semver::Version
     node_semver::Range::parse(range.join(" ")).is_ok_and(|range| range.satisfies(uv_version))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn host_compatibility_identity() -> Option<String> {
-    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").ok()?;
-    let os_release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
-    let runtime = ["/usr/bin/ldd", "/bin/ldd"].into_iter().find_map(|path| {
-        let path = std::path::Path::new(path);
-        path.exists().then(|| {
-            let output = Command::new(path).arg("--version").output().ok()?;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let value = format!("{stdout}{stderr}");
-            (!value.trim().is_empty()).then(|| value.trim().to_string())
-        })?
-    })?;
-    Some(format!("{kernel}\n{os_release}\n{runtime}"))
+    Some(format!(
+        "{}-{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ))
 }
 
 #[cfg(target_os = "macos")]
@@ -2319,15 +2361,6 @@ fn host_compatibility_identity() -> Option<String> {
     let mut command = Command::new("/usr/bin/sw_vers");
     command.arg("-productVersion");
     successful_stdout(command)
-}
-
-#[cfg(windows)]
-fn host_compatibility_identity() -> Option<String> {
-    Some(format!(
-        "{}-{}",
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    ))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -2366,14 +2399,34 @@ fn identity_stdout(mut command: Command, probe: &str) -> Result<String, String> 
         .ok_or_else(|| format!("{probe} returned no output"))
 }
 
+static MANAGED_BIN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// The managed bin directory that managed `turbo run` authorized from the
+/// trusted setup record. Its uv is the only in-repository uv whose identity is
+/// accepted; repository content can never select it. Set once per process.
+pub fn trust_managed_bin(bin: std::path::PathBuf) {
+    let _ = MANAGED_BIN.set(bin);
+}
+
+/// A uv inside the repository could be repository content, so its identity is
+/// never trusted, unless it is exactly the managed uv.
+fn trusted_uv(
+    uv: &std::path::Path,
+    repo_root: &AbsoluteSystemPath,
+    managed_bin: Option<&std::path::Path>,
+) -> Result<(), String> {
+    if uv.starts_with(repo_root.as_std_path()) && uv.parent() != managed_bin {
+        return Err("the uv executable is inside the repository".to_string());
+    }
+    Ok(())
+}
+
 /// Resolve the exact uv frontend and Python interpreter selected for this
 /// workspace. Discovery remains available without either binary, but native
 /// command tasks stay uncached until both identities can be proven.
 fn toolchain_identities(repo_root: &AbsoluteSystemPath) -> Result<UvToolchainIdentity, String> {
     let uv = which::which("uv").map_err(|error| format!("unable to find uv: {error}"))?;
-    if uv.starts_with(repo_root.as_std_path()) {
-        return Err("the uv executable is inside the repository".to_string());
-    }
+    trusted_uv(&uv, repo_root, MANAGED_BIN.get().map(|bin| bin.as_path()))?;
     let mut uv_version = Command::new(&uv);
     uv_version
         .arg("--version")
@@ -3524,6 +3577,29 @@ mod test {
     use crate::package_graph::{PackageName, PackageTaskContext, PackageTaskContextKind};
 
     #[test]
+    fn only_the_managed_uv_inside_the_repository_is_trusted() {
+        let root =
+            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
+        let bin = root.as_std_path().join(".turbo/tools/generation-1/bin");
+        let host = std::path::Path::new(if cfg!(windows) {
+            r"C:\bin\uv"
+        } else {
+            "/bin/uv"
+        });
+        assert!(trusted_uv(host, &root, None).is_ok());
+        assert!(trusted_uv(&bin.join("uv"), &root, Some(&bin)).is_ok());
+        // Repository content, including a lookalike generation, stays untrusted.
+        for uv in [
+            root.as_std_path().join("uv"),
+            root.as_std_path().join(".turbo/tools/generation-2/bin/uv"),
+            bin.join("nested/uv"),
+        ] {
+            assert!(trusted_uv(&uv, &root, Some(&bin)).is_err(), "{uv:?}");
+        }
+        assert!(trusted_uv(&bin.join("uv"), &root, None).is_err());
+    }
+
+    #[test]
     fn test_workspace_metadata_external_closures() {
         let metadata: UvWorkspaceMetadata = serde_json::from_value(serde_json::json!({
             "members": [{ "name": "app", "path": "/workspace/app", "id": "app" }],
@@ -3705,7 +3781,8 @@ mod test {
         );
 
         use crate::change_mapper::{
-            ChangeMapper, GlobalDepsPackageChangeMapper, LockfileContents, PackageChanges,
+            ChangeMapper, ChangedResolutionFile, GlobalDepsPackageChangeMapper, LockfileContents,
+            PackageChanges,
         };
         let lock_path = AnchoredSystemPathBuf::from_raw(UV_LOCK).unwrap();
         let changed = HashSet::from([lock_path.clone()]);
@@ -3719,10 +3796,10 @@ mod test {
             mapper
                 .changed_packages(
                     changed.clone(),
-                    LockfileContents::Changed {
+                    LockfileContents::Changed(vec![ChangedResolutionFile {
                         path: lock_path.clone(),
                         previous_contents: initial_lock.as_bytes().to_vec(),
-                    },
+                    }]),
                 )
                 .unwrap()
         };
@@ -4469,6 +4546,44 @@ version = "0.1.0"
         );
     }
 
+    #[test_case::test_case("services/group", &["api", "web"] ; "excluded parent keeps children")]
+    #[test_case::test_case("./services/group", &["api", "web"] ; "dot slash prefix")]
+    #[test_case::test_case("services/group/", &["api", "web"] ; "trailing slash")]
+    #[test_case::test_case("services/g*", &["web"] ; "star matches nested member")]
+    #[test_case::test_case("services/*", &[] ; "star crosses separators")]
+    fn test_manifest_discovery_matches_uv_exclusions(exclude: &str, expected: &[&str]) {
+        let tempdir = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        root.join_component(PYPROJECT_TOML)
+            .create_with_contents(format!(
+                "[tool.turbo]\nname = \"acme\"\n\n[tool.uv.workspace]\nmembers = [\"services/*\", \
+                 \"services/group/*\"]\nexclude = [\"{exclude}\"]\n"
+            ))
+            .unwrap();
+        for (dir, name) in [
+            (&["services", "web"][..], "web"),
+            (&["services", "group", "api"], "api"),
+        ] {
+            let package_dir = root.join_components(dir);
+            package_dir.create_dir_all().unwrap();
+            package_dir
+                .join_component(PYPROJECT_TOML)
+                .create_with_contents(format!(
+                    "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n"
+                ))
+                .unwrap();
+        }
+        let workspace = discover_workspace_from_manifests(&root, false).unwrap();
+        assert_eq!(
+            workspace
+                .packages
+                .iter()
+                .map(|package| package.name.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
     /// Writes a two-member workspace (`core`, `util`) with no uv.lock, where
     /// `core` depends on `helper` through the given member and root
     /// `[tool.uv.sources]` tables.
@@ -4872,6 +4987,19 @@ version = "0.1.0"
         assert_eq!(
             bundled.bundled_uv_build_requirement(),
             Some("uv_build>=0.12,<0.13")
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_host_compatibility_identity_contains_only_platform() {
+        assert_eq!(
+            host_compatibility_identity(),
+            Some(format!(
+                "{}-{}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ))
         );
     }
 
@@ -5604,6 +5732,10 @@ version = "0.1.0"
             io.input_globs
                 .contains(&"!../../packages/lib/**/.mypy_cache/**".to_string())
         );
+        assert!(
+            io.input_globs
+                .contains(&"!../../packages/lib/**/node_modules/**".to_string())
+        );
         assert!(io.input_globs.contains(&"!**/__pycache__/**".to_string()));
         assert!(io.input_globs.contains(&"!**/.pytest_cache/**".to_string()));
         assert!(io.input_globs.contains(&"!**/.ruff_cache/**".to_string()));
@@ -5887,6 +6019,11 @@ version = "0.1.0"
             workspace_lint
                 .input_globs
                 .contains(&"packages/lib/**".to_string())
+        );
+        assert!(
+            workspace_lint
+                .input_globs
+                .contains(&"!packages/lib/**/node_modules/**".to_string())
         );
     }
 

@@ -18,6 +18,7 @@
     "hook",
     "managed-toolchain-platforms",
     "boundaries",
+    "trace",
     "ls",
     "query",
     "devtools",

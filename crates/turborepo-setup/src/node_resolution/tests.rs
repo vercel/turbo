@@ -157,7 +157,7 @@ fn all_six_exact_artifacts_are_consumable_without_claiming_promotion_support() -
             let official = NodeArtifact::for_platform(&Version::new(24, 1, 0), target)?;
             let artifact = &artifacts[&platform]["distribution"];
             assert_eq!(artifact.url, official.url());
-            assert_eq!(artifact.sha256, "a".repeat(64));
+            assert_eq!(artifact.sha256, Some("a".repeat(64)));
             assert_eq!(
                 artifact.format,
                 if windows { Format::Zip } else { Format::TarGz }
@@ -185,7 +185,10 @@ fn all_six_exact_artifacts_are_consumable_without_claiming_promotion_support() -
                 );
             }
             let plan = NodePlan::from_lock(&locked, platform)?;
-            assert_eq!(plan.inventory_tool().executables, artifact.executables);
+            assert_eq!(
+                plan.inventory_tool().executables,
+                turborepo_tool_install::Export::files(&artifact.executables)
+            );
         }
         for unsupported in [
             Platform::Any,
@@ -287,9 +290,7 @@ fn caller_composition_preserves_managers_and_rejects_bundled_ownership_collision
                     request: Some(version.into()),
                 }],
                 options: BTreeMap::new(),
-                installation: Installation::VerifySystem {
-                    executables: vec![id.into()],
-                },
+                installation: serde_json::from_value(serde_json::json!({"kind":"managed","artifacts":{"any":{"distribution":{"url":"https://example.test/tool.tgz","sha256":"a".repeat(64),"format":"tar-gz","executables":{id:"bin/tool"}}}}})).unwrap(),
             },
         );
     }

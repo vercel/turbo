@@ -1,33 +1,14 @@
-use std::{borrow::Cow, collections::HashSet, io::ErrorKind};
+use std::{collections::HashSet, io::ErrorKind, path::PathBuf, sync::Mutex};
 
-use globwalk::{PackageInput, fix_glob_pattern, is_glob_pattern};
+use globwalk::{PackageInput, fix_glob_pattern};
 use ignore::WalkBuilder;
 use tracing::info;
 use turbopath::{
-    AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf, IntoUnix, RelativeUnixPath,
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf, IntoUnix,
 };
 use wax::{Glob, Program, any};
 
-use crate::{Error, GitHashes, OidHash};
-
-fn expand_dir_pattern<'a>(base: &AbsoluteSystemPath, pattern: &'a str) -> Cow<'a, str> {
-    if is_glob_pattern(pattern) {
-        return Cow::Borrowed(pattern);
-    }
-    let Ok(rel) = RelativeUnixPath::new(pattern) else {
-        return Cow::Borrowed(pattern);
-    };
-    let resolved = base.join_unix_path(rel);
-    if resolved.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        if pattern.ends_with('/') {
-            Cow::Owned(format!("{pattern}**"))
-        } else {
-            Cow::Owned(format!("{pattern}/**"))
-        }
-    } else {
-        Cow::Borrowed(pattern)
-    }
-}
+use crate::{Error, GitHashes, OidHash, package_deps::InputSelection};
 
 fn to_glob(input: &str) -> Result<Glob<'static>, Error> {
     let glob = fix_glob_pattern(input).into_unix();
@@ -98,7 +79,8 @@ fn hash_file_with_attrs(
     crate::crlf::manual_hash_file_maybe_normalized(path, text_attr)
 }
 
-fn hash_discovered_file(
+pub(crate) fn hash_discovered_file(
+    root: &AbsoluteSystemPath,
     path: &AbsoluteSystemPath,
     attr_path: &str,
     attrs: Option<&crate::crlf::GitAttrs>,
@@ -106,7 +88,7 @@ fn hash_discovered_file(
     let text_attr = attrs
         .map(|attrs| attrs.resolve_text_attr(attr_path))
         .unwrap_or(crate::crlf::TextAttr::Unspecified);
-    match crate::crlf::hash_file_as_git_blob(path, text_attr) {
+    match crate::crlf::hash_file_as_git_blob(root, path, text_attr) {
         Ok(Some(hash)) => Ok(Some(hash)),
         Ok(None) => {
             info!(%path, "skipping non-regular hash candidate");
@@ -134,13 +116,99 @@ pub(crate) fn hash_discovered_files(
         let anchored = file.as_ref();
         let path = root_path.resolve(anchored);
         let attr_path = effective_attrs_root.anchor(&path)?.to_unix();
-        if let Some(hash) = hash_discovered_file(&path, attr_path.as_str(), attrs)? {
+        if let Some(hash) = hash_discovered_file(root_path, &path, attr_path.as_str(), attrs)? {
             hashes.insert(anchored.to_unix(), hash);
         }
     }
     Ok(hashes)
 }
 
+/// Entry filter for the manual `ignore` walkers that bounds directory links
+/// the same way `globwalk::Settings::follow_links_within_base` does.
+///
+/// A directory link below the walk root is entered only when its logical path
+/// has no `node_modules` component (package managers own those links, and the
+/// lockfile and package graph already capture them), when it resolves inside
+/// the repository and outside Git metadata, and when the walk hasn't already
+/// entered the same target. Without this, pnpm's workspace links make the walk
+/// revisit each dependency once per path through the package graph.
+///
+/// `skipped_dir` is pruned along with its contents.
+fn bounded_entry_filter(
+    walk_root: &AbsoluteSystemPath,
+    repo_root: &AbsoluteSystemPath,
+    skipped_dir: Option<AbsoluteSystemPathBuf>,
+) -> impl Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static {
+    let walk_root = walk_root.as_std_path().to_owned();
+    let repo_root = std::fs::canonicalize(repo_root.as_std_path())
+        .unwrap_or_else(|_| repo_root.as_std_path().to_owned());
+    let entered = Mutex::new(HashSet::<PathBuf>::new());
+    move |entry| {
+        let path = entry.path();
+        if skipped_dir
+            .as_ref()
+            .is_some_and(|dir| path == dir.as_std_path())
+        {
+            return false;
+        }
+        let is_dir_link = entry.depth() > 0
+            && entry.path_is_symlink()
+            && entry
+                .file_type()
+                .is_some_and(|file_type| file_type.is_dir());
+        if !is_dir_link {
+            return true;
+        }
+        let in_node_modules = path.strip_prefix(&walk_root).is_ok_and(|relative| {
+            relative
+                .components()
+                .any(|component| component.as_os_str() == "node_modules")
+        });
+        if in_node_modules {
+            return false;
+        }
+        let Ok(target) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        let inside_repo = target.strip_prefix(&repo_root).is_ok_and(|relative| {
+            !relative.components().any(|component| {
+                component
+                    .as_os_str()
+                    .to_str()
+                    .is_some_and(turbopath::is_git_metadata_component)
+            })
+        });
+        inside_repo
+            && entered
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(target)
+    }
+}
+
+/// Whether a walk error is a directory link back to one of its ancestors.
+/// The bounded walk skips those links instead of failing.
+fn is_link_cycle(error: &ignore::Error) -> bool {
+    match error {
+        ignore::Error::Loop { .. } => true,
+        ignore::Error::WithPath { err, .. }
+        | ignore::Error::WithDepth { err, .. }
+        | ignore::Error::WithLineNumber { err, .. } => is_link_cycle(err),
+        _ => false,
+    }
+}
+
+/// Whether a walk error is an entry with nothing to hash. The walker follows
+/// links, so a dangling symlink is reported as a `NotFound` error instead of
+/// an entry, and a file deleted mid-walk surfaces the same way. Neither is a
+/// reason to fail the run.
+fn is_missing_entry(error: &ignore::Error) -> bool {
+    error
+        .io_error()
+        .is_some_and(|error| error.kind() == ErrorKind::NotFound)
+}
+
+#[cfg(test)]
 pub(crate) fn get_package_file_hashes_without_git<S: AsRef<str>>(
     turbo_root: &AbsoluteSystemPath,
     package_path: &AnchoredSystemPath,
@@ -149,22 +217,49 @@ pub(crate) fn get_package_file_hashes_without_git<S: AsRef<str>>(
     git_root: Option<&AbsoluteSystemPath>,
     cached_attrs: Option<&crate::crlf::GitAttrs>,
 ) -> Result<GitHashes, Error> {
+    get_input_file_hashes_without_git(
+        turbo_root,
+        package_path,
+        inputs,
+        InputSelection::Package {
+            include_default_files,
+        },
+        git_root,
+        cached_attrs,
+    )
+}
+
+pub(crate) fn get_input_file_hashes_without_git<S: AsRef<str>>(
+    turbo_root: &AbsoluteSystemPath,
+    package_path: &AnchoredSystemPath,
+    inputs: &[S],
+    selection: InputSelection,
+    git_root: Option<&AbsoluteSystemPath>,
+    cached_attrs: Option<&crate::crlf::GitAttrs>,
+) -> Result<GitHashes, Error> {
+    let include_configs = matches!(selection, InputSelection::Package { .. });
+    // An empty input list selects the package's default files, the same way an
+    // explicit `$TURBO_DEFAULT$` does. The git hasher treats the two alike.
+    let include_default_files = match selection {
+        InputSelection::Package {
+            include_default_files,
+        } => include_default_files || inputs.is_empty(),
+        InputSelection::Exact => false,
+    };
     let full_package_path = turbo_root.resolve(package_path);
     let package_unix_path = package_path.to_unix();
     let mut hashes = GitHashes::new();
+    let exact_exclusions = if include_configs {
+        Vec::new()
+    } else {
+        crate::package_deps::exact_input_exclusions(package_unix_path.as_str(), inputs)?
+    };
 
     let effective_attrs_root = git_root.unwrap_or(turbo_root);
     let git_metadata_path = effective_attrs_root.join_component(".git");
     let mut owned_attrs = None;
     let attrs = crate::crlf::resolve_or_load(cached_attrs, effective_attrs_root, &mut owned_attrs);
-    let mut default_file_hashes = GitHashes::new();
-    let mut excluded_file_paths = HashSet::new();
 
-    // Inputs that resolve outside the package directory can't be found by the
-    // WalkBuilder since it only walks within the package directory. Handle
-    // these separately using globwalk rooted at turbo_root, matching the git
-    // path's behavior. Inputs inside the package are matched against walked
-    // paths using their normalized package-relative form.
     let mut local_inclusions: Vec<String> = Vec::new();
     let mut local_exclusions: Vec<String> = Vec::new();
     let mut external_inclusions = Vec::new();
@@ -178,17 +273,44 @@ pub(crate) fn get_package_file_hashes_without_git<S: AsRef<str>>(
             (None, false) => external_inclusions.push(input.into_glob()),
         }
     }
-    let has_local_inputs = !local_inclusions.is_empty() || !local_exclusions.is_empty();
-    let has_local_inclusions = !local_inclusions.is_empty();
-
+    for inclusion in &local_inclusions {
+        external_inclusions
+            .push(PackageInput::resolve(package_unix_path.as_str(), inclusion)?.into_glob());
+    }
+    for exclusion in &local_exclusions {
+        external_exclusions.push(
+            PackageInput::resolve(package_unix_path.as_str(), &format!("!{exclusion}"))?
+                .into_glob(),
+        );
+    }
+    // Config files join an explicit input walk. They are the whole input set
+    // when the list is exclusion-only and no default files are selected.
+    let has_explicit_inclusions = !external_inclusions.is_empty();
+    if include_configs && (has_explicit_inclusions || !include_default_files) {
+        for name in globwalk::PACKAGE_CONFIG_INPUTS {
+            external_inclusions
+                .push(PackageInput::resolve(package_unix_path.as_str(), name)?.into_glob());
+        }
+    }
     if !external_inclusions.is_empty() {
-        let files = globwalk::globwalk(
+        let files = globwalk::globwalk_with_settings(
             turbo_root,
             &external_inclusions,
             &external_exclusions,
             globwalk::WalkType::Files,
+            globwalk::Settings::default().follow_links_within_base(),
         )?;
         for file_path in &files {
+            if !exact_exclusions.is_empty() {
+                let repo_relative =
+                    AnchoredSystemPathBuf::relative_path_between(turbo_root, file_path).to_unix();
+                if exact_exclusions
+                    .iter()
+                    .any(|glob| glob.is_match(repo_relative.as_str()))
+                {
+                    continue;
+                }
+            }
             let relative_path =
                 AnchoredSystemPathBuf::relative_path_between(&full_package_path, file_path)
                     .to_unix();
@@ -196,68 +318,64 @@ pub(crate) fn get_package_file_hashes_without_git<S: AsRef<str>>(
             let attr_path =
                 AnchoredSystemPathBuf::relative_path_between(effective_attrs_root, file_path)
                     .to_unix();
-            if let Some(hash) = hash_discovered_file(file_path, attr_path.as_str(), attrs)? {
+            if let Some(hash) =
+                hash_discovered_file(turbo_root, file_path, attr_path.as_str(), attrs)?
+            {
                 hashes.insert(relative_path, hash);
             }
         }
     }
 
-    let mut walker_builder = WalkBuilder::new(&full_package_path);
-    let mut includes = Vec::new();
+    if !include_default_files {
+        return Ok(hashes);
+    }
+
     let mut excludes = Vec::new();
     for exclusion in &local_exclusions {
-        excludes.push(to_glob(exclusion)?);
+        for pattern in globwalk::walk_exclusion_patterns(exclusion) {
+            excludes.push(to_glob(&pattern)?);
+        }
     }
-    for inclusion in &local_inclusions {
-        // If the pattern has no glob metacharacters and resolves to a
-        // directory, treat it as "dir/**" to match all files inside.
-        // This mirrors what globwalk::add_doublestar_to_dir does in the
-        // git code path.
-        let effective_pattern = expand_dir_pattern(&full_package_path, inclusion);
-        includes.push(to_glob(effective_pattern.as_ref())?);
-    }
-    let include_pattern = if includes.is_empty() && external_inclusions.is_empty() {
-        None
-    } else {
-        // Add in package.json and turbo.json to input patterns. Both file paths are
-        // relative to pkgPath
-        //
-        // - package.json is an input because if the `scripts` in the package.json
-        //   change (i.e. the tasks that turbo executes), we want a cache miss, since
-        //   any existing cache could be invalid.
-        // - turbo.json because it's the definition of the tasks themselves. The root
-        //   turbo.json is similarly included in the global hash. This file may not
-        //   exist in the workspace, but that is ok, because it will get ignored
-        //   downstream.
-        let turbo_g = to_glob("package.json")?;
-        let package_g = to_glob("turbo.json")?;
-        includes.push(turbo_g);
-        includes.push(package_g);
 
-        Some(any(includes)?)
-    };
     let exclude_pattern = if excludes.is_empty() {
         None
     } else {
         Some(any(excludes)?)
     };
 
-    if !has_local_inclusions {
-        let git_metadata_path = git_metadata_path.clone();
-        walker_builder.filter_entry(move |entry| entry.path() != git_metadata_path.as_std_path());
+    // Exclusions apply to the union of default files and explicit inputs, the
+    // way the git hasher filters that union in memory: the glob walk never
+    // drops a literal include that an exclusion matches.
+    if let Some(exclude_pattern) = exclude_pattern.as_ref() {
+        hashes.retain(|key, _| !exclude_pattern.is_match(key.as_str()));
     }
 
-    let walker = walker_builder
-        .follow_links(false)
-        // if inputs have been provided manually, we shouldn't skip ignored files to mimic the
-        // regular behavior
-        .git_ignore(!has_local_inputs && external_inclusions.is_empty())
+    // Default files are the package's files that `.gitignore` doesn't hide, so
+    // this walk honors ignore files even when the task has inputs of its own:
+    // an exclusion is still an input. Files an explicit inclusion pulled out
+    // of an ignored path are already in `hashes` from the glob walk above.
+    let walker = WalkBuilder::new(&full_package_path)
+        .filter_entry(bounded_entry_filter(
+            &full_package_path,
+            turbo_root,
+            Some(git_metadata_path),
+        ))
+        .follow_links(true)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .git_ignore(true)
         .require_git(false)
         .hidden(false) // this results in yielding hidden files (e.g. .gitignore)
         .build();
 
     for dirent in walker {
-        let dirent = dirent?;
+        let dirent = match dirent {
+            Err(error) if is_link_cycle(&error) => continue,
+            Err(error) if is_missing_entry(&error) => {
+                info!(error = %error, "skipping missing hash candidate");
+                continue;
+            }
+            dirent => dirent?,
+        };
         let metadata = match dirent.metadata() {
             Ok(metadata) => metadata,
             Err(error)
@@ -278,15 +396,18 @@ pub(crate) fn get_package_file_hashes_without_git<S: AsRef<str>>(
         }
 
         let path = AbsoluteSystemPath::from_std_path(dirent.path())?;
+        if !exact_exclusions.is_empty() {
+            let repo_relative =
+                AnchoredSystemPathBuf::relative_path_between(turbo_root, path).to_unix();
+            if exact_exclusions
+                .iter()
+                .any(|glob| glob.is_match(repo_relative.as_str()))
+            {
+                continue;
+            }
+        }
         let relative_path = full_package_path.anchor(path)?;
         let relative_path = relative_path.to_unix();
-
-        // if we have includes, and this path doesn't match any of them, skip it
-        if let Some(include_pattern) = include_pattern.as_ref()
-            && !include_pattern.is_match(relative_path.as_str())
-        {
-            continue;
-        }
 
         // if we have excludes, and this path matches one of them, skip it
         if let Some(exclude_pattern) = exclude_pattern.as_ref()
@@ -295,74 +416,15 @@ pub(crate) fn get_package_file_hashes_without_git<S: AsRef<str>>(
             continue;
         }
 
+        // Files the glob walk already hashed need no second read.
+        if hashes.contains_key(&relative_path) {
+            continue;
+        }
+
         let attr_path = effective_attrs_root.anchor(path)?.to_unix();
-        if let Some(hash) = hash_discovered_file(path, attr_path.as_str(), attrs)? {
+        if let Some(hash) = hash_discovered_file(turbo_root, path, attr_path.as_str(), attrs)? {
             hashes.insert(relative_path, hash);
         }
-    }
-
-    // If we're including default files, we need to walk again, but this time with
-    // git_ignore enabled
-    if include_default_files {
-        walker_builder.filter_entry(move |entry| entry.path() != git_metadata_path.as_std_path());
-        let walker = walker_builder
-            .follow_links(false)
-            .git_ignore(true)
-            .require_git(false)
-            .hidden(false) // this results in yielding hidden files (e.g. .gitignore)
-            .build();
-
-        for dirent in walker {
-            let dirent = dirent?;
-            let metadata = match dirent.metadata() {
-                Ok(metadata) => metadata,
-                Err(error)
-                    if error
-                        .io_error()
-                        .is_some_and(|error| error.kind() == ErrorKind::NotFound) =>
-                {
-                    info!(path = %dirent.path().display(), "discovered hash candidate disappeared");
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
-            // Skip anything that isn't a regular file. Must be here rather
-            // than as a walker filter because the root directory is always
-            // yielded.
-            if !metadata.is_file() {
-                continue;
-            }
-
-            let path = AbsoluteSystemPath::from_std_path(dirent.path())?;
-            let relative_path = full_package_path.anchor(path)?;
-            let relative_path = relative_path.to_unix();
-
-            if let Some(exclude_pattern) = exclude_pattern.as_ref()
-                && exclude_pattern.is_match(relative_path.as_str())
-            {
-                // Track excluded paths — no need to hash since we only use the
-                // path for filtering.
-                excluded_file_paths.insert(relative_path);
-                continue;
-            }
-
-            // Skip files already hashed in the first walk to avoid redundant I/O.
-            if hashes.contains_key(&relative_path) {
-                continue;
-            }
-
-            let attr_path = effective_attrs_root.anchor(path)?.to_unix();
-            if let Some(hash) = hash_discovered_file(path, attr_path.as_str(), attrs)? {
-                default_file_hashes.insert(relative_path, hash);
-            }
-        }
-    }
-
-    // merge default with all hashes
-    hashes.extend(default_file_hashes);
-    // remove excluded files
-    if !excluded_file_paths.is_empty() {
-        hashes.retain(|key, _| !excluded_file_paths.contains(key));
     }
 
     Ok(hashes)
@@ -590,6 +652,51 @@ mod tests {
 
         assert!(!hashes.contains_key(&RelativeUnixPathBuf::new("../../node_modules/dep").unwrap()));
         assert!(hashes.contains_key(&RelativeUnixPathBuf::new("package.json").unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_dangling_symlink_is_skipped_without_git() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let pkg_path = AnchoredSystemPathBuf::from_raw("packages/app").unwrap();
+        let pkg_dir = turbo_root.resolve(&pkg_path);
+        pkg_dir.create_dir_all().unwrap();
+        pkg_dir
+            .join_component("package.json")
+            .create_with_contents("{}")
+            .unwrap();
+        pkg_dir
+            .join_component("index.js")
+            .create_with_contents("1")
+            .unwrap();
+        pkg_dir
+            .join_component("node_modules")
+            .create_dir_all()
+            .unwrap();
+        pkg_dir
+            .join_component("node_modules")
+            .join_component(".bin")
+            .create_dir_all()
+            .unwrap();
+        pkg_dir
+            .join_components(&["node_modules", ".bin", "some-cli"])
+            .symlink_to_file("../some-cli/dist/bin.js")
+            .unwrap();
+
+        let hashes = get_package_file_hashes_without_git::<&str>(
+            &turbo_root,
+            &pkg_path,
+            &[],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(hashes.contains_key(&RelativeUnixPathBuf::new("index.js").unwrap()));
+        assert!(
+            !hashes.contains_key(&RelativeUnixPathBuf::new("node_modules/.bin/some-cli").unwrap())
+        );
     }
 
     #[test]
@@ -907,6 +1014,69 @@ mod tests {
         );
     }
 
+    /// Regression test for https://github.com/vercel/turborepo/issues/15059
+    ///
+    /// An exclusion is the only input in these task definitions, so the walk
+    /// has no inclusions to drive it. Without `.git` the manual walk is the
+    /// only hasher, and hashing the ignored files it used to visit makes a
+    /// task's own outputs inputs: the hash after a build differs from the one
+    /// before it.
+    #[test]
+    fn test_exclusion_only_inputs_respect_gitignore() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let pkg_path = AnchoredSystemPathBuf::from_raw("apps/web").unwrap();
+        let pkg_dir = turbo_root.resolve(&pkg_path);
+        pkg_dir.create_dir_all().unwrap();
+
+        for (path, contents) in [
+            ("package.json", "{}"),
+            ("src/index.ts", "export {}"),
+            ("src/index.test.ts", "test"),
+            ("dist/out.js", "output"),
+            ("node_modules/dep/index.js", "dependency"),
+        ] {
+            let file = pkg_dir.join_unix_path(RelativeUnixPathBuf::new(path).unwrap());
+            file.ensure_dir().unwrap();
+            file.create_with_contents(contents).unwrap();
+        }
+        turbo_root
+            .join_component(".gitignore")
+            .create_with_contents("node_modules\ndist\n")
+            .unwrap();
+
+        fn keys(hashes: &GitHashes) -> Vec<&str> {
+            let mut keys: Vec<_> = hashes.keys().map(|key| key.as_str()).collect();
+            keys.sort_unstable();
+            keys
+        }
+
+        // `$TURBO_DEFAULT$` with an exclusion: the default files minus the
+        // exclusion, which leaves the ignored outputs out.
+        let hashes = get_package_file_hashes_without_git(
+            &turbo_root,
+            &pkg_path,
+            &["!**/*.test.ts"],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(keys(&hashes), ["package.json", "src/index.ts"]);
+
+        // The same exclusion without `$TURBO_DEFAULT$` selects no package files
+        // beyond the config inputs, matching the git hasher.
+        let hashes = get_package_file_hashes_without_git(
+            &turbo_root,
+            &pkg_path,
+            &["!**/*.test.ts"],
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(keys(&hashes), ["package.json"]);
+    }
+
     /// Regression test for https://github.com/vercel/turborepo/issues/9574
     /// Directory names as inputs (e.g. "src") should match all files inside.
     #[test]
@@ -1106,6 +1276,159 @@ mod tests {
             hashes.contains_key(&RelativeUnixPathBuf::new("../../root-file").unwrap()),
             "input referencing a parent directory should be hashed, got keys: {:?}",
             hashes.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// Regression test for https://github.com/vercel/turborepo/issues/15025
+    ///
+    /// A package-manager link must not be followed. A workspace where every
+    /// package links to all of its dependencies is a DAG of links, so following
+    /// them revisits each dependency once per path through the graph, which is
+    /// exponential in the number of packages.
+    #[cfg(unix)]
+    #[test]
+    fn test_package_manager_links_are_not_walked() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package_count = 10;
+        for i in 0..package_count {
+            let package = turbo_root.join_components(&["packages", &format!("p{i}")]);
+            let index = package.join_components(&["src", "index.js"]);
+            index.ensure_dir().unwrap();
+            index
+                .create_with_contents(format!("export const x = {i};"))
+                .unwrap();
+            package
+                .join_component("package.json")
+                .create_with_contents("{}")
+                .unwrap();
+            package
+                .join_component("node_modules")
+                .create_dir_all()
+                .unwrap();
+        }
+        for i in 1..package_count {
+            for j in 0..i {
+                std::os::unix::fs::symlink(
+                    format!("../../p{j}"),
+                    turbo_root
+                        .join_components(&["packages", &format!("p{i}"), "node_modules"])
+                        .join_component(&format!("p{j}")),
+                )
+                .unwrap();
+            }
+        }
+        turbo_root
+            .join_component(".gitignore")
+            .create_with_contents("node_modules\n")
+            .unwrap();
+
+        let last =
+            AnchoredSystemPathBuf::from_raw(format!("packages/p{}", package_count - 1)).unwrap();
+        let hashes = get_package_file_hashes_without_git(
+            &turbo_root,
+            &last,
+            &["!**/*.md"],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut keys = hashes.keys().collect::<Vec<_>>();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                &RelativeUnixPathBuf::new("package.json").unwrap(),
+                &RelativeUnixPathBuf::new("src/index.js").unwrap(),
+            ],
+            "only the package's own files are inputs"
+        );
+    }
+
+    /// Directory links inside the repository are still followed (the behavior
+    /// #14825 introduced), but each target is entered at most once per walk,
+    /// and links that leave the repository are pruned.
+    #[cfg(unix)]
+    #[test]
+    fn test_in_repo_directory_links_are_followed_once() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let (_outside, outside_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        for (file, contents) in [
+            (package.join_component("package.json"), "{}"),
+            (
+                turbo_root.join_components(&["shared", "file.txt"]),
+                "shared",
+            ),
+            (
+                outside_root.join_components(&["outside", "file.txt"]),
+                "outside",
+            ),
+        ] {
+            file.ensure_dir().unwrap();
+            file.create_with_contents(contents).unwrap();
+        }
+        let src = package.join_component("src");
+        src.create_dir_all().unwrap();
+        std::os::unix::fs::symlink("../../../shared", src.join_component("first")).unwrap();
+        std::os::unix::fs::symlink("../../../shared", src.join_component("second")).unwrap();
+        std::os::unix::fs::symlink(outside_root.as_std_path(), src.join_component("outside"))
+            .unwrap();
+
+        let hashes = get_package_file_hashes_without_git(
+            &turbo_root,
+            &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+            &["!**/*.md"],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let followed: Vec<_> = ["src/first/file.txt", "src/second/file.txt"]
+            .into_iter()
+            .filter(|key| hashes.keys().any(|hashed| hashed.as_str() == *key))
+            .collect();
+        assert_eq!(
+            followed.len(),
+            1,
+            "a link target is entered once per walk, got keys: {:?}",
+            hashes.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            hashes
+                .keys()
+                .all(|key| !key.as_str().starts_with("src/outside")),
+            "links that leave the repository are pruned, got keys: {:?}",
+            hashes.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// A directory link back to an ancestor is skipped instead of failing the
+    /// walk.
+    #[cfg(unix)]
+    #[test]
+    fn test_directory_link_cycles_are_skipped() {
+        let (_tmp, turbo_root) = tmp_dir();
+        let package = turbo_root.join_components(&["packages", "a"]);
+        let index = package.join_components(&["src", "index.js"]);
+        index.ensure_dir().unwrap();
+        index.create_with_contents("export {};").unwrap();
+        std::os::unix::fs::symlink("..", package.join_components(&["src", "parent"])).unwrap();
+
+        let hashes = get_package_file_hashes_without_git(
+            &turbo_root,
+            &AnchoredSystemPathBuf::from_raw("packages/a").unwrap(),
+            &["!**/*.md"],
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hashes.keys().collect::<Vec<_>>(),
+            vec![&RelativeUnixPathBuf::new("src/index.js").unwrap()],
         );
     }
 

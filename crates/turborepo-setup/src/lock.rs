@@ -11,9 +11,14 @@ use url::Url;
 
 use crate::node_discovery::UniqueJson;
 
+pub mod additional;
 mod io;
 pub mod reconcile;
-pub use io::{DeclarationMap, Snapshot, StorageError, WriteOutcome, probe_native, write};
+pub(crate) use io::probe_native_with;
+pub use io::{
+    DeclarationMap, Ecosystems, Snapshot, StorageError, WriteOutcome, probe_native,
+    probe_native_in, write,
+};
 
 pub const SCHEMA_VERSION: u32 = 0;
 pub const MAX_LOCK_BYTES: usize = 1024 * 1024;
@@ -33,6 +38,13 @@ pub enum Error {
          lock"
     )]
     Schema(u32),
+    #[error(
+        "turbo.lock uses removed verify-system installations. Change setup.tools to managed or \
+         skip, including toolchain overrides. Back up and remove turbo.lock, then run turbo setup \
+         locally on a supported host and commit the replacement. --update-lock cannot read this \
+         legacy lock."
+    )]
+    RemovedInstallation,
     #[error("invalid turbo.lock: {0}")]
     Invalid(&'static str),
 }
@@ -84,8 +96,6 @@ pub enum Installation {
     /// Native npm identity/provenance whose resources AND executable ownership
     /// belong to the selected managed Node. No duplicate artifact or inventory.
     Bundled { owner: String },
-    /// Explicit external-tool requirement. No fabricated artifact digest.
-    VerifySystem { executables: Vec<String> },
 }
 
 /// This is artifact selection, not runtime libc detection or cache
@@ -123,7 +133,7 @@ impl Platform {
         Self::WindowsX64,
         Self::WindowsArm64,
     ];
-    fn windows(self) -> bool {
+    pub fn windows(self) -> bool {
         matches!(self, Self::WindowsX64 | Self::WindowsArm64)
     }
 }
@@ -134,7 +144,16 @@ pub enum Format {
     Binary,
     Tar,
     TarGz,
+    TarXz,
     Zip,
+}
+
+/// Formats turbo never extracts but a delegated installer may download
+/// instead of the primary archive.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+pub enum AlternateFormat {
+    TarXz,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -142,8 +161,18 @@ pub enum Format {
 pub struct Artifact {
     /// Transport only, deliberately excluded from task-cache identity.
     pub url: String,
-    pub sha256: String,
+    /// Exactly one digest pins the bytes. Only native pnpm parts use the
+    /// registry's SHA-512, so resolving them reads metadata, not bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha512: Option<String>,
     pub format: Format,
+    /// The same payload in other archive formats that a delegated installer
+    /// may fetch instead (rustup prefers `.tar.xz`), pinned like the primary.
+    /// Excluded from task-cache identity, which the primary digest fixes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alternates: BTreeMap<AlternateFormat, Alternate>,
     /// None means archive root. Binary payloads have no prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_prefix: Option<String>,
@@ -156,6 +185,49 @@ pub struct Artifact {
     pub executables: BTreeMap<String, String>,
 }
 
+impl Artifact {
+    /// The SHA-256 pin, or `error` when the artifact has none.
+    pub fn sha256_or<E>(&self, error: E) -> Result<&str, E> {
+        self.sha256.as_deref().ok_or(error)
+    }
+
+    /// The single pinned digest, or `None` when there is not exactly one.
+    pub fn digest(&self) -> Option<ArtifactDigest<'_>> {
+        match (&self.sha256, &self.sha512) {
+            (Some(sha256), None) => Some(ArtifactDigest::Sha256(sha256)),
+            (None, Some(sha512)) => Some(ArtifactDigest::Sha512(sha512)),
+            _ => None,
+        }
+    }
+}
+
+/// Lowercase hex digest of an artifact's bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArtifactDigest<'a> {
+    Sha256(&'a str),
+    Sha512(&'a str),
+}
+impl<'a> ArtifactDigest<'a> {
+    pub fn algorithm(self) -> &'static str {
+        match self {
+            Self::Sha256(_) => "SHA-256",
+            Self::Sha512(_) => "SHA-512",
+        }
+    }
+    pub fn hex(self) -> &'a str {
+        match self {
+            Self::Sha256(hex) | Self::Sha512(hex) => hex,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Alternate {
+    pub url: String,
+    pub sha256: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lock(Document);
 impl Lock {
@@ -165,6 +237,19 @@ impl Lock {
         }
         // The recursive duplicate-key visitor keeps serde_json's depth limit.
         let UniqueJson(value) = serde_json::from_slice(bytes).map_err(|_| Error::Json)?;
+        if value
+            .get("tools")
+            .and_then(serde_json::Value::as_object)
+            .is_some_and(|tools| {
+                tools.values().any(|tool| {
+                    tool.pointer("/installation/kind")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("verify-system")
+                })
+            })
+        {
+            return Err(Error::RemovedInstallation);
+        }
         let document = serde_json::from_value(value).map_err(|_| Error::Json)?;
         Self::new(document)
     }
@@ -188,7 +273,10 @@ impl Lock {
             }
             // Current builtins share npm exact identity. Other adapters own their
             // normalization (Rust nightlies and Go prereleases are not npm ranges).
-            if matches!(tool.adapter.as_str(), "node" | "npm" | "pnpm") {
+            if matches!(
+                tool.adapter.as_str(),
+                "node" | "npm" | "pnpm" | "yarn" | "bun"
+            ) {
                 let version = crate::VersionRequest::parse(&tool.version)
                     .map_err(|_| Error::Invalid("expected canonical exact builtin version"))?;
                 if version
@@ -198,11 +286,35 @@ impl Lock {
                     return Err(Error::Invalid("expected canonical exact builtin version"));
                 }
             }
+            // uv and CPython releases share canonical `X.Y.Z` identities.
+            if matches!(tool.adapter.as_str(), "uv" | "python")
+                && crate::uv::exact_release(&tool.version).is_none()
+            {
+                return Err(Error::Invalid("expected canonical exact release"));
+            }
+            if tool.adapter == "go"
+                && crate::go_discovery::GoVersion::parse(&tool.version)
+                    .is_none_or(|v| !v.is_toolchain() || v.to_string() != tool.version)
+            {
+                return Err(Error::Invalid(
+                    "expected canonical exact Go toolchain version",
+                ));
+            }
             declarations(&tool.declarations)?;
             if tool.options.len() > 32 {
                 return Err(Error::Invalid("too many semantic options"));
             }
             for (key, values) in &tool.options {
+                if tool.adapter == additional::ADAPTER && key == additional::SOURCE {
+                    if !matches!(values.as_slice(), [source]
+                        if turborepo_turbo_json::registry_package(source).is_some())
+                    {
+                        return Err(Error::Invalid(
+                            "an additional tool's source must be one `<registry>:<package ID>`",
+                        ));
+                    }
+                    continue;
+                }
                 if !identifier(key)
                     || values.is_empty()
                     || values.len() > MAX_PARTS
@@ -213,15 +325,6 @@ impl Lock {
                         "semantic options must be bounded sorted unique tokens",
                     ));
                 }
-            }
-            if let Installation::VerifySystem { executables } = &tool.installation
-                && (executables.is_empty()
-                    || executables.len() > MAX_EXECUTABLES
-                    || executables
-                        .iter()
-                        .any(|name| !portable_path(name) || name.contains('/')))
-            {
-                return Err(Error::Invalid("invalid verified-system executable names"));
             }
             if let Installation::Managed { artifacts } = &tool.installation {
                 if artifacts.is_empty()
@@ -241,6 +344,11 @@ impl Lock {
                             return Err(Error::Invalid("invalid artifact part name"));
                         }
                         validate_artifact(artifact)?;
+                        // Every other part keeps the SHA-256 its adapter verifies.
+                        if artifact.sha512.is_some() && (tool.adapter != "pnpm" || part != "native")
+                        {
+                            return Err(Error::Invalid("only native pnpm parts may pin SHA-512"));
+                        }
                         executable_count += artifact.executables.len();
                     }
                     if executable_count == 0 || executable_count > MAX_EXECUTABLES {
@@ -257,7 +365,6 @@ impl Lock {
             for tool in document.tools.values() {
                 let executable_names: Vec<_> = match &tool.installation {
                     Installation::Bundled { .. } => Vec::new(),
-                    Installation::VerifySystem { executables } => executables.iter().collect(),
                     Installation::Managed { artifacts } => artifacts
                         .get(&platform)
                         .or_else(|| artifacts.get(&Platform::Any))
@@ -336,20 +443,19 @@ fn declarations(values: &[Declaration]) -> Result<(), Error> {
     }
     Ok(())
 }
-fn validate_artifact(value: &Artifact) -> Result<(), Error> {
+pub fn validate_source(source: &str) -> Result<(), Error> {
     // Never echo source metadata in diagnostics. Query parameters can carry
     // secrets.
-    let authority = value
-        .url
+    let authority = source
         .strip_prefix("https://")
         .and_then(|rest| rest.split('/').next())
         .unwrap_or_default();
-    if value.url.len() > 4096 || authority.is_empty() || authority.contains('@') {
+    if source.len() > 4096 || authority.is_empty() || authority.contains('@') {
         return Err(Error::Invalid("invalid or credential-bearing artifact URL"));
     }
-    let url = Url::parse(&value.url).map_err(|_| Error::Invalid("invalid artifact URL"))?;
-    if !value.url.starts_with("https://")
-        || value.url.chars().any(|c| c.is_control() || c == '\\')
+    let url = Url::parse(source).map_err(|_| Error::Invalid("invalid artifact URL"))?;
+    if !source.starts_with("https://")
+        || source.chars().any(|c| c.is_control() || c == '\\')
         || url.host_str().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
@@ -360,15 +466,44 @@ fn validate_artifact(value: &Artifact) -> Result<(), Error> {
             "artifact URL must be credential-free HTTPS without query or fragment",
         ));
     }
-    if value.sha256.len() != 64
-        || !value
-            .sha256
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    Ok(())
+}
+fn validate_sha256(digest: &str) -> Result<(), Error> {
+    if !lowercase_hex(digest, 64) {
         return Err(Error::Invalid(
             "artifact requires a lowercase SHA-256 digest",
         ));
+    }
+    Ok(())
+}
+fn lowercase_hex(digest: &str, length: usize) -> bool {
+    digest.len() == length
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+pub fn validate_artifact(value: &Artifact) -> Result<(), Error> {
+    validate_source(&value.url)?;
+    match value.digest() {
+        Some(ArtifactDigest::Sha256(digest)) => validate_sha256(digest)?,
+        Some(ArtifactDigest::Sha512(digest)) if lowercase_hex(digest, 128) => {}
+        Some(ArtifactDigest::Sha512(_)) => {
+            return Err(Error::Invalid(
+                "artifact requires a lowercase SHA-512 digest",
+            ));
+        }
+        None => {
+            return Err(Error::Invalid(
+                "artifact requires exactly one SHA-256 or SHA-512 digest",
+            ));
+        }
+    }
+    if value.format == Format::Binary && !value.alternates.is_empty() {
+        return Err(Error::Invalid("binary payloads have no alternate formats"));
+    }
+    for alternate in value.alternates.values() {
+        validate_source(&alternate.url)?;
+        validate_sha256(&alternate.sha256)?;
     }
     if value
         .root_prefix

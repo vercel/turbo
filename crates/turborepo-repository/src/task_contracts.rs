@@ -44,7 +44,7 @@ impl TaskEnvironmentRequirement {
 
 /// A public `command` map key supported by this scope's native command model.
 /// This is explicit behavior, separate from open-ended ecosystem provenance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommandMapTarget {
     JavaScript,
     Rust,
@@ -172,6 +172,15 @@ impl ScopeTaskContract {
             static_defaults: BTreeMap::new(),
             static_io: BTreeMap::new(),
             static_entrypoints: BTreeMap::new(),
+        }
+    }
+
+    /// Package IDs and names from `cargo metadata` for a Cargo workspace
+    /// aggregate.
+    pub fn cargo_workspace_members(&self) -> Option<&std::collections::HashMap<String, String>> {
+        match self.dynamic.as_ref()? {
+            DynamicTaskContract::Cargo(contract) => contract.members.as_deref(),
+            _ => None,
         }
     }
 
@@ -303,6 +312,11 @@ impl ScopeTaskContract {
     pub fn with_command_map_target(mut self, target: CommandMapTarget) -> Self {
         self.command_map_target = Some(target);
         self
+    }
+
+    /// The `command` map key this scope's toolchain resolves, if any.
+    pub fn command_map_target(&self) -> Option<CommandMapTarget> {
+        self.command_map_target
     }
 
     pub fn command_map_argv(&self, entries: &[(String, Vec<String>)]) -> Option<Vec<String>> {

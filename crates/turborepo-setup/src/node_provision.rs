@@ -8,25 +8,23 @@ use semver::Version;
 use turborepo_archive::{ExtractedArtifact, Layout};
 use turborepo_download::{ApprovedOrigin, DownloadClient, ExpectedSha256};
 use turborepo_platform::OperatingSystem::Windows;
-use turborepo_tool_install::{Store, Tool};
+use turborepo_tool_install::{Export, SetupSession, Staging, Tool};
 
 use crate::{
     NodeArtifact,
     lock::{self, Format, Installation, Lock, Platform},
+    mirror::Mirror,
 };
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("invalid locked Node artifact or mappings; regenerate turbo.lock")]
     InvalidLock,
-    #[error(
-        "no locked Node artifact for this target; update turbo.lock on a supported target or \
-         configure verify-system"
-    )]
+    #[error("no locked Node artifact for this target; update turbo.lock on a supported target")]
     MissingTarget,
     #[error(
-        "managed Node promotion is not qualified for Windows or musl; use a supported GNU \
-         Linux/macOS target or configure verify-system"
+        "managed Node promotion is not qualified for this host, Windows arm64 or musl; use a \
+         supported macOS, GNU Linux or Windows x64 target"
     )]
     UnsupportedTarget,
     #[error("the complete desired inventory must include this Node plan unchanged")]
@@ -45,16 +43,32 @@ pub enum Error {
     Io(#[from] io::Error),
 }
 
+const ARCHIVE_LIMIT: usize = 128 * 1024 * 1024;
+/// Bump when this adapter stages different bytes for the same staging inputs.
+const STAGING_REVISION: u32 = 1;
+
 pub struct NodeTransport {
     client: DownloadClient,
-    // Test transport changes only the origin; lock provenance remains official.
-    origin: String,
+    // Mirrors and fixtures change only this `/dist` base; lock provenance
+    // remains official.
+    dist: String,
 }
 impl NodeTransport {
-    pub fn official(_policy: &crate::source_policy::OfficialSourcePolicy) -> Result<Self, Error> {
+    pub fn official(_policy: &crate::source_policy::ToolDownloadPolicy) -> Result<Self, Error> {
         Ok(Self {
             client: DownloadClient::new([ApprovedOrigin::https("https://nodejs.org")?])?,
-            origin: "https://nodejs.org".into(),
+            dist: "https://nodejs.org/dist".into(),
+        })
+    }
+
+    /// Send the same official requests to a validated `/dist` mirror.
+    pub fn mirrored(
+        _policy: &crate::source_policy::ToolDownloadPolicy,
+        mirror: &Mirror,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            client: mirror.client()?,
+            dist: mirror.base().into(),
         })
     }
 
@@ -72,22 +86,18 @@ impl NodeTransport {
         let read = async |path: &str, limit| {
             self.client
                 .read_metadata(
-                    &format!("{}{path}", self.origin),
+                    &format!("{}{path}", self.dist),
                     turborepo_download::Limits::new(limit, Duration::from_secs(30))?,
                 )
                 .await
         };
-        let index = read("/dist/index.json", MAX_INDEX_BYTES).await?;
+        let index = read("/index.json", MAX_INDEX_BYTES).await?;
         let releases = ReleaseIndex::parse(&index).map_err(node_resolution::Error::from)?;
         let selected = requirements
             .resolve(&releases.releases())
             .map_err(node_resolution::Error::from)?;
         let version = selected.version.to_string();
-        let checksums = read(
-            &format!("/dist/v{version}/SHASUMS256.txt"),
-            MAX_CHECKSUM_BYTES,
-        )
-        .await?;
+        let checksums = read(&format!("/v{version}/SHASUMS256.txt"), MAX_CHECKSUM_BYTES).await?;
         Ok(node_resolution::resolve(
             requirements,
             &index,
@@ -105,7 +115,7 @@ impl NodeTransport {
     pub fn loopback_http_for_tests(origin: &str) -> Result<Self, Error> {
         Ok(Self {
             client: DownloadClient::loopback_http_for_tests(origin)?,
-            origin: origin.trim_end_matches('/').into(),
+            dist: format!("{}/dist", origin.trim_end_matches('/')),
         })
     }
 }
@@ -159,6 +169,7 @@ impl NodePlan {
             || artifact.format != if windows { Format::Zip } else { Format::TarGz }
             || artifact.root_prefix.as_deref() != Some(root)
             || artifact.destination.is_some()
+            || !artifact.alternates.is_empty()
             || artifact.executables.get("node").map(String::as_str) != Some(node_path)
             || artifact.executables.iter().any(|(name, path)| {
                 let expected = match (name.as_str(), windows) {
@@ -179,8 +190,17 @@ impl NodePlan {
                 id: "node".into(),
                 version: node.version.clone(),
                 platform: spelling.into(),
-                artifact_sha256: artifact.sha256.clone(),
-                executables: artifact.executables.clone(),
+                artifact_sha256: artifact.sha256_or(Error::InvalidLock)?.to_owned(),
+                executables: Export::files(&artifact.executables),
+                vars: Default::default(),
+                staging: Staging::new(
+                    "node",
+                    STAGING_REVISION,
+                    &crate::staging::Archive {
+                        format: artifact.format,
+                        root,
+                    },
+                )?,
             },
             artifact,
             windows,
@@ -195,16 +215,15 @@ impl NodePlan {
         &self.tool
     }
 
-    /// The caller supplies ALL desired tools and reconciles that same set,
-    /// holding this Store lock throughout preparation and reconciliation.
-    /// Reuse requires a healthy entire selected
-    /// generation with an identical Node tool, not complete desired-set
-    /// equality. Unrelated tool changes need no Node download. Windows
-    /// trees may be inspected via download, but promotion remains
-    /// explicitly unqualified.
+    /// The caller supplies ALL desired tools and ensures that same set in the
+    /// same setup session. Reuse requires a sealed tree for this exact Node
+    /// tool, not complete desired-set equality. Unrelated tool changes need
+    /// no Node download. Only a
+    /// native Windows x64 host promotes Windows trees; arm64 stays
+    /// unqualified and never borrows the x64 artifact.
     pub async fn prepare_if_needed(
         &self,
-        store: &Store,
+        store: &SetupSession<'_>,
         desired: &[Tool],
         transport: &NodeTransport,
     ) -> Result<Option<PreparedNode>, Error> {
@@ -217,12 +236,12 @@ impl NodePlan {
     /// publication.
     pub async fn prepare(
         &self,
-        store: &Store,
+        store: &SetupSession<'_>,
         desired: &[Tool],
         transport: &NodeTransport,
         preparation: crate::Preparation,
     ) -> Result<Option<PreparedNode>, Error> {
-        if self.windows || !cfg!(unix) {
+        if !promotable(&self.tool) {
             return Err(Error::UnsupportedTarget);
         }
         if !desired.iter().any(|tool| tool == &self.tool) {
@@ -243,24 +262,24 @@ impl NodePlan {
     pub async fn download(&self, transport: &NodeTransport) -> Result<PreparedNode, Error> {
         let url = format!(
             "{}{}",
-            transport.origin,
+            transport.dist,
             self.artifact
                 .url
-                .strip_prefix("https://nodejs.org")
+                .strip_prefix("https://nodejs.org/dist")
                 .ok_or(Error::InvalidLock)?
         );
         let bytes = transport
             .client
             .download_verified(
                 &url,
-                ExpectedSha256::from_hex(&self.artifact.sha256)?,
-                turborepo_download::Limits::new(128 * 1024 * 1024, Duration::from_secs(120))?,
+                ExpectedSha256::from_hex(self.artifact.sha256_or(Error::InvalidLock)?)?,
+                turborepo_download::Limits::new(ARCHIVE_LIMIT, Duration::from_secs(120))?,
             )
             .await?;
-        let mut required = vec![self.tool.executables["node"].clone()];
+        let mut required = vec![self.artifact.executables["node"].clone()];
         let base = if self.windows { "" } else { "lib/" };
         for name in ["npm", "npx"] {
-            if let Some(path) = self.tool.executables.get(name) {
+            if let Some(path) = self.artifact.executables.get(name) {
                 if self.windows {
                     required.push(path.clone());
                 }
@@ -288,7 +307,7 @@ impl NodePlan {
         )?;
         if !self.windows {
             for (name, cli) in [("npm", "npm-cli.js"), ("npx", "npx-cli.js")] {
-                if self.tool.executables.contains_key(name)
+                if self.artifact.executables.contains_key(name)
                     && fs::read_link(tree.root_path().join("bin").join(name))?
                         != Path::new(&format!("../lib/node_modules/npm/bin/{cli}"))
                 {
@@ -300,6 +319,7 @@ impl NodePlan {
         Ok(PreparedNode {
             tree,
             tool: self.tool.clone(),
+            downloaded_bytes: bytes.as_bytes().len() as u64,
         })
     }
 
@@ -352,16 +372,23 @@ impl NodePlan {
 pub struct PreparedNode {
     tree: ExtractedArtifact,
     tool: Tool,
+    downloaded_bytes: u64,
 }
 impl PreparedNode {
-    /// Callback for Store::reconcile. Copy the FULL verified resource tree,
-    /// preserving executable modes and safe relative links; never run hooks.
+    /// Verified artifact bytes transferred for this preparation.
+    pub fn downloaded_bytes(&self) -> u64 {
+        self.downloaded_bytes
+    }
+
+    /// Staging callback for `SetupSession::ensure`. Move the FULL verified
+    /// resource tree, preserving executable modes and safe relative links;
+    /// never run hooks.
     pub fn stage(
         &self,
         tool: &Tool,
         destination: &Path,
     ) -> Result<(), turborepo_tool_install::Error> {
-        if tool.platform.starts_with("windows-") {
+        if !promotable(tool) {
             return Err(turborepo_tool_install::Error::UnsupportedPlatform);
         }
         if tool != &self.tool
@@ -370,11 +397,36 @@ impl PreparedNode {
         {
             return Err(turborepo_tool_install::Error::InvalidInventory);
         }
-        copy_tree(&self.tree.root_path(), destination)?;
+        move_tree(&self.tree.root_path(), destination)?;
         Ok(())
     }
 }
-pub(crate) fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
+/// Hosts promote only their own artifact family: Unix trees on Unix and
+/// Windows x64 trees on native Windows.
+pub(crate) fn promotable(tool: &Tool) -> bool {
+    match tool.platform.strip_prefix("windows-") {
+        Some(arch) => cfg!(windows) && arch == "x64",
+        None => cfg!(unix),
+    }
+}
+
+pub(crate) fn move_tree(source: &Path, destination: &Path) -> io::Result<()> {
+    // Renamed files keep the temp directory's ACL, while copies inherit the
+    // store's protected DACL that its ownership checks rely on.
+    if cfg!(windows) {
+        return copy_tree(source, destination);
+    }
+    // Renaming the whole root over the empty destination leaves nothing to
+    // stage twice, so a second stage fails instead of publishing an empty tree.
+    match fs::rename(source, destination) {
+        // The system temp directory and the store can be on different
+        // filesystems.
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => copy_tree(source, destination),
+        result => result,
+    }
+}
+
+fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let path = entry.path();

@@ -20,8 +20,12 @@ fn assert_locked_traffic(f: &Fixture, u: &Upstream, rounds: usize) {
 }
 
 #[test]
-fn healthy_force_replaces_one_complete_generation_then_normal_reuses() {
-    for flags in [FORCE, &["--force", "--tools-only", "--frozen"][..]] {
+fn force_reverifies_healthy_trees_without_traffic_and_restages_only_damage() {
+    for flags in [
+        FORCE,
+        &["--force", "--tools-only", "--frozen"][..],
+        &["--force", "--no-frozen"][..],
+    ] {
         let mut f = Fixture::new();
         fs::write(f.owned.root().join(".nvmrc"), "24.x\n").unwrap();
         f.declare(json!({"packageManager":"pnpm@10.0.0"}));
@@ -33,79 +37,50 @@ fn healthy_force_replaces_one_complete_generation_then_normal_reuses() {
         ] {
             fs::write(f.owned.root().join(name), format!("{name} sentinel\n")).unwrap();
         }
-        let git = |args: &[&str]| {
-            let output = std::process::Command::new("git")
-                .current_dir(f.owned.root())
-                .env_remove("GIT_DIR")
-                .env_remove("GIT_WORK_TREE")
-                .env_remove("GIT_INDEX_FILE")
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            output.stdout
+        if !flags.contains(&"--tools-only") {
+            fs::write(f.owned.root().join("turbo.json"), SKIP_DEPENDENCIES).unwrap();
+        }
+        // Everything outside the ignored storage: what `git status` would see.
+        let worktree = || {
+            let storage = f.owned.root().join(".turbo");
+            let mut state = super::publication_guards::state(f.owned.root());
+            state.retain(|(path, _)| !path.starts_with(&storage));
+            state
         };
-        git(&["add", "."]);
-        git(&[
-            "-c",
-            "user.name=Fixture",
-            "-c",
-            "user.email=fixture@example.invalid",
-            "commit",
-            "-qm",
-            "Fixture",
-        ]);
-        let tracked = git(&["status", "--porcelain"]);
-        assert!(tracked.is_empty());
+        let tracked = worktree();
         let u = Upstream::new(&f, false, None);
         f.run(&u, FROZEN).unwrap();
         let before = f.manifest().unwrap();
-        let current = turborepo_tool_install::Store::inspect(f.owned.root())
-            .unwrap()
-            .unwrap();
-        let generations = || {
-            fs::read_dir(f.owned.root().join(".turbo/tools"))
-                .unwrap()
-                .filter(|e| {
-                    e.as_ref()
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with("generation-")
-                })
-                .count()
-        };
-        assert_eq!(generations(), 1);
+        let current = Installed::open(&f.owned).current().unwrap().unwrap();
+        // A healthy tree is byte-equal to a fresh install: nothing to fetch.
         f.run(&u, flags).unwrap();
-        assert_locked_traffic(&f, &u, 2);
-        let after = f.manifest().unwrap();
-        assert_ne!(after, before);
-        assert_eq!(generations(), 2);
-        let replacement = turborepo_tool_install::Store::inspect(f.owned.root())
-            .unwrap()
-            .unwrap();
-        assert_eq!(replacement.tools, current.tools); // No fabricated identity.
-        assert_ne!(replacement.bin, current.bin);
+        assert_locked_traffic(&f, &u, 1);
+        assert_eq!(f.manifest().unwrap(), before);
+        // A damaged tree is restaged from its locked artifact, alone.
+        turborepo_setup::test_support::damage(&current.tree("node").join("resource"), "damaged");
+        f.run(&u, flags).unwrap();
+        assert_eq!(u.requests().len(), 4);
+        assert_eq!(u.requests()[3], f.node_path);
+        let repaired = Installed::open(&f.owned).current().unwrap().unwrap();
+        assert_eq!(repaired.tools, current.tools); // No fabricated identity.
+        assert_eq!(repaired.bin, current.bin);
         for (id, resource, bytes) in [
             ("node", "resource", b"node resource".as_slice()),
             ("pnpm", "dist/resource", b"pnpm resource".as_slice()),
         ] {
-            assert_eq!(
-                fs::read(replacement.bin.join(format!("../tools/{id}/{resource}"))).unwrap(),
-                bytes
-            );
+            assert_eq!(fs::read(repaired.tree(id).join(resource)).unwrap(), bytes);
         }
         f.run(&u, FROZEN).unwrap();
-        assert_locked_traffic(&f, &u, 2);
-        assert_eq!(f.manifest().unwrap(), after);
-        assert_eq!(git(&["status", "--porcelain"]), tracked);
+        assert_eq!(u.requests().len(), 4);
+        assert_eq!(f.manifest().unwrap(), before);
+        assert_eq!(worktree(), tracked);
         f.no_execution();
     }
 }
 
 #[test]
 fn force_missing_stale_no_host_and_unsupported_locks_fail_before_mutation() {
-    for case in 0..9 {
+    for case in 0..8 {
         let mut f = Fixture::new();
         let u = Upstream::new(&f, false, None);
         match case {
@@ -131,11 +106,6 @@ fn force_missing_stale_no_host_and_unsupported_locks_fail_before_mutation() {
             .unwrap(),
             5 => fs::write(f.owned.root().join(".node-version"), "26.0.0").unwrap(),
             6 => fs::write(f.owned.root().join("turbo.json"), "{}").unwrap(),
-            7 => fs::write(
-                f.owned.root().join(".npmrc"),
-                "registry=https://private.invalid",
-            )
-            .unwrap(),
             _ => {
                 let pin = format!("pnpm@10.0.0+sha256.{}", "0".repeat(64));
                 f.declare(json!({"packageManager":pin}));
@@ -151,23 +121,22 @@ fn force_missing_stale_no_host_and_unsupported_locks_fail_before_mutation() {
 }
 
 #[test]
-fn force_late_failures_keep_the_healthy_complete_inventory() {
-    for case in 0..8 {
+fn force_late_failures_keep_the_previous_record() {
+    for case in 0..6 {
         let f = Fixture::new();
         let first = Upstream::new(&f, false, None);
         f.run(&first, FROZEN).unwrap();
         let before = f.manifest().unwrap();
-        let old = turborepo_tool_install::Store::inspect(f.owned.root())
-            .unwrap()
-            .unwrap();
+        let old = Installed::open(&f.owned).current().unwrap().unwrap();
+        // Both trees must be restaged, so force downloads both again.
+        turborepo_setup::test_support::damage(&old.tree("node").join("resource"), "damaged");
+        turborepo_setup::test_support::damage(&old.tree("pnpm").join("dist/resource"), "damaged");
         let lock = fs::read(f.owned.root().join("turbo.lock")).unwrap();
         let drift = match case {
             2 => Some((f.owned.root().join(".nvmrc"), "26.0.0".into())),
             3 => Some((f.owned.root().join("turbo.lock"), format!("{} ", f.lock))),
             4 => Some((f.owned.root().join("apps/web/turbo.json"), ENABLED.into())),
-            5 => Some((f.owned.home().join(".npmrc"), "".into())),
-            6 => Some((f.owned.root().join(".gitignore"), "".into())),
-            7 => Some((f.owned.root().to_owned(), "track".into())),
+            5 => Some((f.owned.root().join("turbo.json"), UNSUPPORTED_SETUP.into())),
             _ => None,
         };
         let mut corrupted = f;
@@ -176,9 +145,19 @@ fn force_late_failures_keep_the_healthy_complete_inventory() {
         }
         let u = Upstream::new(&corrupted, case == 1, drift);
         assert!(corrupted.run(&u, FORCE).is_err(), "case {case}");
-        assert_eq!(u.hits(), if case == 0 { 1 } else { 3 });
+        // Downloads run concurrently, so a corrupt Node may race pnpm's two fetches.
+        let hits = u.hits();
+        assert!(
+            if case == 0 {
+                (1..=3).contains(&hits)
+            } else {
+                hits == 3
+            },
+            "case {case}: {hits}"
+        );
         assert_eq!(corrupted.manifest().unwrap(), before);
-        let retained = turborepo_tool_install::Store::inspect(corrupted.owned.root())
+        let retained = Installed::open(&corrupted.owned)
+            .current()
             .unwrap()
             .unwrap();
         assert_eq!(retained.bin, old.bin);
@@ -196,15 +175,25 @@ fn force_late_failures_keep_the_healthy_complete_inventory() {
 #[test]
 fn force_modes_parse_but_unimplemented_combinations_never_mutate() {
     for flags in [
-        vec!["--force"],
+        vec!["--force", "--offline"],
         vec!["--force", "--tools-only", "--offline"],
-        vec!["--force", "--tools-only", "--plan"],
+        vec!["--force", "--tools-only", "--plan", "--no-lock"],
         vec!["--force", "--tools-only", "--no-lock"],
         vec!["--force", "--tools-only", "--no-frozen", "--update-lock"],
     ] {
         let f = Fixture::new();
         let u = Upstream::new(&f, false, None);
-        assert!(matches!(f.run(&u, &flags), Err(Error::NotImplemented)));
+        let result = f.run(&u, &flags);
+        if flags.contains(&"--offline") && !flags.contains(&"--tools-only") {
+            // Offline dependency setup needs the fixture's missing
+            // pnpm-lock.yaml before anything else.
+            assert!(matches!(result, Err(Error::Dependencies(_))));
+        } else if flags.contains(&"--offline") {
+            // Nothing is in the tool store, so offline force names it all.
+            assert!(matches!(result, Err(Error::OfflineMissing(_))));
+        } else {
+            assert!(matches!(result, Err(Error::NotImplemented)));
+        }
         assert_eq!(u.hits(), 0);
         assert!(!f.owned.root().join(".turbo").exists());
     }
@@ -229,11 +218,12 @@ fn force_node_only_uses_locked_bytes_without_selection_traffic() {
     f.run(&u, FORCE).unwrap();
     let before = f.manifest().unwrap();
     f.run(&u, FORCE).unwrap();
-    assert_ne!(f.manifest().unwrap(), before);
-    assert_eq!(u.requests(), [f.node_path.clone(), f.node_path.clone()]);
+    assert_eq!(f.manifest().unwrap(), before);
+    assert_eq!(u.requests(), [f.node_path.clone()]);
     assert_eq!(fs::read(f.owned.root().join("turbo.lock")).unwrap(), lock);
     assert_eq!(
-        turborepo_tool_install::Store::inspect(f.owned.root())
+        Installed::open(&f.owned)
+            .current()
             .unwrap()
             .unwrap()
             .tools
@@ -251,22 +241,18 @@ fn force_keeps_authored_sha512_verification_and_binding() {
     let u = Upstream::new(&f, false, None);
     f.run(&u, FROZEN).unwrap();
     f.run(&u, FORCE).unwrap();
-    assert_locked_traffic(&f, &u, 2);
+    assert_locked_traffic(&f, &u, 1);
     let before = f.manifest().unwrap();
-    let selected = turborepo_tool_install::Store::inspect(f.owned.root())
-        .unwrap()
-        .unwrap();
+    let selected = Installed::open(&f.owned).current().unwrap().unwrap();
     let pin = format!("pnpm@10.0.0+sha512.{}", "0".repeat(128));
     f.declare(json!({"packageManager":pin}));
     assert!(f.run(&u, FORCE).is_err());
-    // Node artifact and exact registry verification only; reject before tarball.
-    assert_eq!(u.hits(), 8);
+    // Exact registry verification only; reject before the tarball. The
+    // healthy Node tree needs no download.
+    assert_eq!(u.hits(), 4);
     assert_eq!(f.manifest().unwrap(), before);
     assert_eq!(
-        turborepo_tool_install::Store::inspect(f.owned.root())
-            .unwrap()
-            .unwrap()
-            .tools,
+        Installed::open(&f.owned).current().unwrap().unwrap().tools,
         selected.tools
     );
     f.no_execution();
