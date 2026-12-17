@@ -194,12 +194,12 @@ impl PackageIndex {
         Some((key.as_ref(), entry))
     }
 
-    /// Get all lockfile keys that map to a given ident.
+    /// Every lockfile key that installs `ident`, in key order.
     ///
-    /// This is useful when you need to find all aliases for a package.
-    #[cfg(test)]
-    pub fn get_all_keys_for_ident(&self, ident: &str) -> Option<&[StringRef]> {
-        self.by_ident.get(ident).map(|v| v.as_slice())
+    /// One ident can be installed at several keys, and the installations can
+    /// resolve their own nested dependencies differently.
+    pub fn keys_for_ident(&self, ident: &str) -> &[StringRef] {
+        self.by_ident.get(ident).map_or(&[], |keys| keys.as_slice())
     }
 
     /// Get a workspace-scoped package entry.
@@ -355,7 +355,7 @@ mod tests {
         assert_eq!(entry.ident, "lodash@4.17.21");
 
         // Should have both keys indexed
-        let all_keys = index.get_all_keys_for_ident("lodash@4.17.21").unwrap();
+        let all_keys = index.keys_for_ident("lodash@4.17.21");
         assert_eq!(all_keys.len(), 2);
         assert!(all_keys.iter().any(|k| k.as_ref() == "lodash"));
         assert!(all_keys.iter().any(|k| k.as_ref() == "web/lodash"));

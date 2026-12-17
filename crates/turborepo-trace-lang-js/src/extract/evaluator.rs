@@ -1194,21 +1194,58 @@ pub(crate) fn stringy_right(v: JsVal, reason: impl Fn() -> Box<str>) -> JsVal {
     }
 }
 
+/// The length of the known text of a value: a wildcard stands for at least one
+/// byte.
+fn text_len(v: &Value) -> usize {
+    match v {
+        Value::Str(s) => s.len(),
+        Value::Pattern(p) => p
+            .iter()
+            .map(|x| match x {
+                PatPart::Lit(s) => s.len(),
+                PatPart::Wild { .. } => 1,
+            })
+            .sum(),
+        Value::Alternatives(a) => a.iter().map(text_len).sum(),
+        Value::Unknown { .. } => 1,
+    }
+}
+
 fn too_long(v: &Value) -> bool {
     match v {
-        Value::Str(s) => s.len() > MAX_STR,
-        Value::Pattern(p) => {
-            p.iter()
-                .map(|x| match x {
-                    PatPart::Lit(s) => s.len(),
-                    PatPart::Wild { .. } => 1,
-                })
-                .sum::<usize>()
-                > MAX_STR
-        }
         Value::Alternatives(a) => a.iter().any(too_long),
         Value::Unknown { .. } => false,
+        v => text_len(v) > MAX_STR,
     }
+}
+
+/// Whether [`path::join`] over `args` stays within [`MAX_STR`] once a `/`
+/// between the operands is counted. A chain of helpers that passes repeated
+/// copies of its parameter to `path.join` doubles the text at every hop, and
+/// the budgets that bound an evaluation count operations, not bytes: past this
+/// the join is not built.
+fn join_fits(args: &[JsVal]) -> bool {
+    /// The text one operand contributes: the join throws on a value it does not
+    /// take, so that value contributes nothing.
+    fn len(j: &JsVal) -> usize {
+        match j {
+            JsVal::Str(v) | JsVal::Path(_, v) | JsVal::Url(_, v) | JsVal::Resolved(_, v) => {
+                text_len(v)
+            }
+            JsVal::Unknown(_) => 1,
+            JsVal::Alts(vs) => vs.iter().map(len).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+    let mut total = 0usize;
+    for a in args {
+        // One for the separator in front of the operand.
+        total = total.saturating_add(1).saturating_add(len(a));
+        if total > MAX_STR {
+            return false;
+        }
+    }
+    true
 }
 
 fn starts_with_slash_or_wild(v: &Value) -> bool {
@@ -1416,6 +1453,20 @@ fn distribute(args: Vec<JsVal>, f: impl Fn(&[JsVal]) -> Option<JsVal>) -> Option
 }
 
 pub(crate) fn apply(func: Func, args: &[JsVal], sc: &Scope<'_, '_>) -> Option<JsVal> {
+    // The operations that build a path by joining their operands are bounded
+    // like a concatenation: the budgets that bound an evaluation count
+    // operations, not the bytes of the path they build.
+    if matches!(
+        func,
+        Func::PathJoin
+            | Func::PathResolve
+            | Func::GuessJoin
+            | Func::GuessResolve
+            | Func::ResolveFrom
+    ) && !join_fits(args)
+    {
+        return None;
+    }
     match func {
         Func::PathJoin => path_join(args),
         Func::PathResolve => path_resolve(args),
@@ -2612,6 +2663,22 @@ mod tests {
         assert_eq!(m("path.join('a', '..', '..', 'b')"), "dir:../b");
         assert_eq!(m("path.join('/a', '..', '..', 'b')"), "dir:/b");
         assert_eq!(m("path.join()"), "dir:.");
+    }
+
+    #[test]
+    fn a_join_longer_than_a_path_is_unknown() {
+        // `path.join(x, x)` doubles the text of `x`, and a chain of helpers does it
+        // again at every hop: the budgets count operations, not bytes.
+        let half = "a".repeat(MAX_STR / 2);
+        let long = format!("path.join('{half}', '{half}')");
+        assert!(m(&long).starts_with('!'), "{}", m(&long));
+        assert!(m(&long.replace("join", "resolve")).starts_with('!'));
+        // One byte less and the join is a path as usual.
+        let fits = "a".repeat(MAX_STR / 2 - 1);
+        assert_eq!(
+            m(&format!("path.join('{fits}', '{fits}')")),
+            format!("dir:{fits}/{fits}")
+        );
     }
 
     #[test]

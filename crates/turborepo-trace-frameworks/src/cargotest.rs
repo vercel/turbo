@@ -16,9 +16,9 @@
 //! Computed paths are reported as uncertainties and fall back to the same
 //! membership.
 //!
-//! Discovery: `tests/*.rs`, `tests/*/main.rs` and every target root cargo
-//! builds a test harness for (lib, bins, `[[test]]`, `[[bench]]`/`[[example]]`
-//! with `test = true`).
+//! Discovery: `tests/*.rs`, `tests/*/main.rs` and every target root `cargo
+//! test` runs tests from (a lib, with doctests too, and bins, `[[test]]`,
+//! `[[bench]]`/`[[example]]` with `test = true`).
 //!
 //! Dev-dependency identities (name, version, checksum from `Cargo.lock`) are
 //! available from [`CargoTest::crate_inputs`]; the neutral [`TestInputs`] has
@@ -273,7 +273,7 @@ fn line_of(src: &[u8], offset: u32) -> u32 {
 fn rel(dir: &Path, p: &Path) -> Option<String> {
     p.strip_prefix(dir)
         .ok()
-        .map(|r| r.to_string_lossy().into_owned())
+        .map(|r| turborepo_trace_core::fs::graph_path(r).into_owned())
 }
 
 impl Framework for CargoTest {

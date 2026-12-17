@@ -2039,6 +2039,7 @@ impl RunBuilder {
                         // Adding a tag must not opt --affected into task-input semantics.
                         let mut opts = self.opts.clone();
                         opts.scope_opts.filter_patterns.clear();
+                        opts.scope_opts.pkg_inference_root = None;
                         let (packages, _, _) = Self::calculate_filtered_packages(
                             &self.repo_root,
                             &opts,

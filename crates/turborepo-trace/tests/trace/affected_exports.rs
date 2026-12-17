@@ -260,6 +260,23 @@ fn a_changed_entry_selects_the_importers_that_request_it() {
         "{err}"
     );
 
+    // An exact key's target is taken as written: a literal `*` added to it is a
+    // different path, even though Node finds no file there.
+    edit(
+        r,
+        r#""default": "./src/util.js""#,
+        r#""default": "./src/util*.js""#,
+    );
+    assert_eq!(since(r), [UTIL]);
+    let err = stats(r);
+    assert!(
+        err.contains(
+            "config packages/lib/package.json (exports): resolution fields applied per request of \
+             each importer"
+        ),
+        "{err}"
+    );
+
     // A `null` target takes the subpath away.
     edit(
         r,
@@ -371,6 +388,13 @@ fn imports_select_the_packages_own_files() {
         r,
         r##""#cfg": "./src/cfg.js""##,
         r##""#cfg": "./src/cfg2.js""##,
+    );
+    assert_eq!(since(r), [OWN_CFG]);
+    // An exact `imports` key's target keeps its literal `*`.
+    edit(
+        r,
+        r##""#cfg": "./src/cfg.js""##,
+        r##""#cfg": "./src/cfg*.js""##,
     );
     assert_eq!(since(r), [OWN_CFG]);
     edit(

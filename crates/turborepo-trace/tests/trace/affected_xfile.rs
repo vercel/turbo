@@ -591,6 +591,77 @@ fn the_floor_report_shows_bound_records_on_the_supplier() {
     assert!(off.contains("uncertainty floor: 2 of 2 entries"), "{off}");
 }
 
+/// A helper that loads the module a property of its options names. The key
+/// reads like the tracer's name for an array read, and is a property like any
+/// other.
+const MARKED: &str = r#"interface Options {
+  configPath?: string;
+}
+
+export function loadConfig(options: Options) {
+  return require(options['\u0000array']);
+}
+"#;
+
+/// ```text
+/// packages/loader/{load.ts, jest.config.js}
+/// packages/loader/fixtures/routes.ts → ./endpoint.ts
+/// packages/loader/test/known.test.ts    loadConfig({ '\u0000array': configPath })
+/// packages/loader/test/other.test.ts    imports load.ts, calls nothing
+/// ```
+fn marked_property_repo() -> tempfile::TempDir {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(r, "package.json", r#"{"name":"r","version":"1.0.0"}"#);
+    write(
+        r,
+        "packages/loader/package.json",
+        r#"{"name":"loader","version":"1.0.0"}"#,
+    );
+    write(
+        r,
+        "packages/loader/jest.config.js",
+        "module.exports = {};\n",
+    );
+    write(r, "packages/loader/load.ts", MARKED);
+    write(
+        r,
+        "packages/loader/test/known.test.ts",
+        "import { loadConfig } from '../load';\nconst configPath = \
+         './fixtures/routes.ts';\ntest('known', () => {\n  loadConfig({ '\\u0000array': \
+         configPath });\n});\n",
+    );
+    write(
+        r,
+        "packages/loader/fixtures/routes.ts",
+        "import { endpoint } from './endpoint';\nexport const routes = [endpoint];\n",
+    );
+    write(
+        r,
+        "packages/loader/fixtures/endpoint.ts",
+        "export const endpoint = () => 1;\n",
+    );
+    write(
+        r,
+        "packages/loader/test/other.test.ts",
+        "import '../load';\ntest('other', () => {});\n",
+    );
+    write(r, "README.md", "x\n");
+    d
+}
+
+#[test]
+fn a_property_named_like_the_array_marker_is_a_property() {
+    let d = marked_property_repo();
+    let r = d.path();
+    const KNOWN: &str = "packages/loader/test/known.test.ts";
+    // The value the caller passes under that name is the module the helper
+    // loads: the test depends on it and on what it imports.
+    assert_eq!(affected(r, "packages/loader/fixtures/endpoint.ts"), [KNOWN]);
+    // The load is closed by the caller, not left open to every change.
+    assert!(affected(r, "README.md").is_empty());
+}
+
 /// ```text
 /// lib/paths.ts            configPath(name) → <dir>/configs/<name>.js, DEFAULT → <dir>/configs/default.js
 /// lib/configs/{prod,default,other}.js
