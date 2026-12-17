@@ -590,6 +590,10 @@ fn explicit_unset_default_keeps_output_links() {
         "background unset state",
         r#"OUT=../fixtures; unset OUT & node gen.js < "$OUT/data.json" > dist/out.js"#,
     );
+    assert_generated_output_links_consumer(
+        "background and-list state",
+        r#"OUT=../fixtures; unset OUT && OUT=../other & node gen.js < "$OUT/data.json" > dist/out.js"#,
+    );
     assert_generated_output_links_consumer_at(
         "empty default with spaces",
         r#"A=; node gen.js < "${A:-../fixtures/a b.txt}" > dist/out.js"#,

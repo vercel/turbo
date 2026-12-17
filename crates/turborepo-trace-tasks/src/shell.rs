@@ -85,6 +85,7 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
         exported: Rc::new(env.keys().cloned().collect()),
         changed_exports: Rc::new(BTreeSet::new()),
         shell_env_cache: None,
+        undo: None,
         out: Vec::new(),
         cwd_unknown: false,
     };
@@ -702,6 +703,7 @@ impl Lexer {
             exported: Rc::new(env.keys().cloned().collect()),
             changed_exports: Rc::new(BTreeSet::new()),
             shell_env_cache: None,
+            undo: None,
             out: Vec::new(),
             cwd_unknown: false,
         };
@@ -1492,12 +1494,31 @@ struct SubshellState {
     shell_env_cache: Option<std::sync::Arc<Env>>,
 }
 
+/// Inverse change for an environment mutation in a potential background
+/// AND/OR list. Keeping deltas instead of whole environment snapshots avoids
+/// copying the accumulated environment on every ordinary assignment.
+enum Undo {
+    Env(String, Option<String>),
+    Unknown(String, bool),
+    Unset(String, bool),
+    Template(String, Option<Word>),
+    Exported(String, bool),
+    Changed(String, bool),
+}
+
+#[derive(Default)]
+struct UndoLog {
+    entries: Vec<Undo>,
+    touched: BTreeSet<(u8, String)>,
+}
+
 struct Parser {
     lx: Lexer,
     env: Rc<Env>,
     exported: Rc<BTreeSet<String>>,
     changed_exports: Rc<BTreeSet<String>>,
     shell_env_cache: Option<std::sync::Arc<Env>>,
+    undo: Option<UndoLog>,
     out: Vec<Command>,
     /// The working directory is not known: a `cd` to a computed directory came
     /// before.
@@ -1610,6 +1631,12 @@ fn collect_array_outputs(
 const KEYWORDS_SKIP: &[&str] = &[
     "then", "do", "else", "fi", "done", "esac", "in", "!", "{", "}",
 ];
+/// A brace group does not run in a subshell, but pipeline/background stages
+/// need its entry state to roll back assignments. Bound both nesting and total
+/// retained snapshot entries so deeply nested groups cannot retain quadratic
+/// environment copies.
+const MAX_BRACE_NEST: usize = 32;
+const MAX_BRACE_SNAPSHOT_WORK: usize = 262_144;
 
 impl Parser {
     fn save_subshell_state(&self) -> SubshellState {
@@ -1634,6 +1661,154 @@ impl Parser {
         self.shell_env_cache = state.shell_env_cache;
     }
 
+    fn undo_first(&mut self, kind: u8, name: &str) -> bool {
+        self.undo
+            .as_mut()
+            .is_some_and(|log| log.touched.insert((kind, name.to_string())))
+    }
+
+    fn set_env_value(&mut self, name: String, value: Option<String>) {
+        if self.undo_first(0, &name) {
+            let old = self.env.get(&name).cloned();
+            if let Some(log) = self.undo.as_mut() {
+                log.entries.push(Undo::Env(name.clone(), old));
+            }
+        }
+        match value {
+            Some(value) => {
+                Rc::make_mut(&mut self.env).insert(name, value);
+            }
+            None => {
+                Rc::make_mut(&mut self.env).remove(&name);
+            }
+        }
+    }
+
+    fn set_unknown(&mut self, name: &str, present: bool) {
+        if self.undo_first(1, name) {
+            let old = self.lx.unknown.contains(name);
+            if let Some(log) = self.undo.as_mut() {
+                log.entries.push(Undo::Unknown(name.to_string(), old));
+            }
+        }
+        if present {
+            Rc::make_mut(&mut self.lx.unknown).insert(name.to_string());
+        } else {
+            Rc::make_mut(&mut self.lx.unknown).remove(name);
+        }
+    }
+
+    fn set_unset(&mut self, name: &str, present: bool) {
+        if self.undo_first(2, name) {
+            let old = self.lx.unset.contains(name);
+            if let Some(log) = self.undo.as_mut() {
+                log.entries.push(Undo::Unset(name.to_string(), old));
+            }
+        }
+        if present {
+            Rc::make_mut(&mut self.lx.unset).insert(name.to_string());
+        } else {
+            Rc::make_mut(&mut self.lx.unset).remove(name);
+        }
+    }
+
+    fn set_template(&mut self, name: String, value: Option<Word>) {
+        if self.undo_first(3, &name) {
+            let old = self.lx.shell_templates.get(&name).cloned();
+            if let Some(log) = self.undo.as_mut() {
+                log.entries.push(Undo::Template(name.clone(), old));
+            }
+        }
+        match value {
+            Some(value) => {
+                Rc::make_mut(&mut self.lx.shell_templates).insert(name, value);
+            }
+            None => {
+                Rc::make_mut(&mut self.lx.shell_templates).remove(&name);
+            }
+        }
+    }
+
+    fn set_exported(&mut self, name: &str, present: bool) -> bool {
+        let old = self.exported.contains(name);
+        if self.undo_first(4, name)
+            && let Some(log) = self.undo.as_mut()
+        {
+            log.entries.push(Undo::Exported(name.to_string(), old));
+        }
+        if present {
+            Rc::make_mut(&mut self.exported).insert(name.to_string());
+        } else {
+            Rc::make_mut(&mut self.exported).remove(name);
+        }
+        old
+    }
+
+    fn set_changed_export(&mut self, name: &str, present: bool) {
+        if self.undo_first(5, name) {
+            let old = self.changed_exports.contains(name);
+            if let Some(log) = self.undo.as_mut() {
+                log.entries.push(Undo::Changed(name.to_string(), old));
+            }
+        }
+        if present {
+            Rc::make_mut(&mut self.changed_exports).insert(name.to_string());
+        } else {
+            Rc::make_mut(&mut self.changed_exports).remove(name);
+        }
+    }
+
+    fn rollback_undo(&mut self, log: Vec<Undo>) {
+        for entry in log.into_iter().rev() {
+            match entry {
+                Undo::Env(name, value) => match value {
+                    Some(value) => {
+                        Rc::make_mut(&mut self.env).insert(name, value);
+                    }
+                    None => {
+                        Rc::make_mut(&mut self.env).remove(&name);
+                    }
+                },
+                Undo::Unknown(name, present) => {
+                    if present {
+                        Rc::make_mut(&mut self.lx.unknown).insert(name);
+                    } else {
+                        Rc::make_mut(&mut self.lx.unknown).remove(&name);
+                    }
+                }
+                Undo::Unset(name, present) => {
+                    if present {
+                        Rc::make_mut(&mut self.lx.unset).insert(name);
+                    } else {
+                        Rc::make_mut(&mut self.lx.unset).remove(&name);
+                    }
+                }
+                Undo::Template(name, value) => match value {
+                    Some(value) => {
+                        Rc::make_mut(&mut self.lx.shell_templates).insert(name, value);
+                    }
+                    None => {
+                        Rc::make_mut(&mut self.lx.shell_templates).remove(&name);
+                    }
+                },
+                Undo::Exported(name, present) => {
+                    if present {
+                        Rc::make_mut(&mut self.exported).insert(name);
+                    } else {
+                        Rc::make_mut(&mut self.exported).remove(&name);
+                    }
+                }
+                Undo::Changed(name, present) => {
+                    if present {
+                        Rc::make_mut(&mut self.changed_exports).insert(name);
+                    } else {
+                        Rc::make_mut(&mut self.changed_exports).remove(&name);
+                    }
+                }
+            }
+        }
+    }
+
     /// Parses a list until EOF or (at depth > 0) a closing paren.
     fn list(&mut self, cwd: &mut PathBuf, stack: &mut Vec<PathBuf>, depth: usize) {
         let mut cur = Command {
@@ -1651,7 +1826,9 @@ impl Parser {
         let mut in_test = false;
         let mut after_op = false;
         let mut brace_depth = 0usize;
-        let mut brace_states: Vec<SubshellState> = Vec::new();
+        let mut brace_snapshot_work = 0usize;
+        let mut brace_budget_reported = false;
+        let mut brace_states: Vec<Option<SubshellState>> = Vec::new();
         let mut closed_brace_state: Option<SubshellState> = None;
         let mut pipeline_bases: Vec<(usize, SubshellState)> = Vec::new();
         loop {
@@ -1676,6 +1853,7 @@ impl Parser {
             }
             match tok {
                 Tok::Eof => {
+                    self.undo = None;
                     self.finish(&mut cur, cwd, stack, start, end, Connector::Seq);
                     while let Some((_, base)) = pipeline_bases.pop() {
                         self.restore_subshell_state(base);
@@ -1687,6 +1865,7 @@ impl Parser {
                 }
                 Tok::RParen(_) if in_case => {}
                 Tok::RParen(_) if depth > 0 => {
+                    self.undo = None;
                     self.finish(&mut cur, cwd, stack, start, end, Connector::Seq);
                     while let Some((_, base)) = pipeline_bases.pop() {
                         self.restore_subshell_state(base);
@@ -1712,12 +1891,15 @@ impl Parser {
                     let mut sub_stack = stack.clone();
                     let unknown = self.cwd_unknown;
                     let state = self.save_subshell_state();
+                    let undo = self.undo.take();
                     self.list(&mut sub_cwd, &mut sub_stack, depth + 1);
+                    self.undo = undo;
                     self.restore_subshell_state(state);
                     self.cwd_unknown = unknown;
                 }
                 Tok::Sep(_) => {
                     skip_to_sep = false;
+                    self.undo = None;
                     self.finish(&mut cur, cwd, stack, start, end, Connector::Seq);
                     if pipeline_bases
                         .last()
@@ -1752,6 +1934,15 @@ impl Parser {
                     } else {
                         None
                     };
+                    match c {
+                        Connector::And | Connector::Or | Connector::Background => {
+                            if self.undo.is_none() {
+                                self.undo = Some(UndoLog::default());
+                            }
+                        }
+                        Connector::Pipe => {}
+                        Connector::Seq => self.undo = None,
+                    }
                     self.finish(&mut cur, cwd, stack, start, end, c);
                     if c == Connector::Pipe {
                         if let Some(base) = pipe_base {
@@ -1768,6 +1959,11 @@ impl Parser {
                         }
                     } else if pipeline_at_scope && let Some((_, base)) = pipeline_bases.pop() {
                         self.restore_subshell_state(base);
+                    }
+                    if c == Connector::Background
+                        && let Some(log) = self.undo.take()
+                    {
+                        self.rollback_undo(log.entries);
                     }
                     closed_brace_state = None;
                     start = None;
@@ -1789,7 +1985,9 @@ impl Parser {
                     let mut sub_stack = stack.clone();
                     let unknown = self.cwd_unknown;
                     let state = self.save_subshell_state();
+                    let undo = self.undo.take();
                     self.list(&mut sub_cwd, &mut sub_stack, depth + 1);
+                    self.undo = undo;
                     self.restore_subshell_state(state);
                     self.cwd_unknown = unknown;
                     if !redirected && !cur.argv.is_empty() {
@@ -1927,14 +2125,35 @@ impl Parser {
                             }
                             "{" => {
                                 brace_depth += 1;
-                                brace_states.push(self.save_subshell_state());
+                                let entries = self
+                                    .env
+                                    .len()
+                                    .saturating_add(self.exported.len())
+                                    .saturating_add(self.changed_exports.len())
+                                    .saturating_add(self.lx.unknown.len())
+                                    .saturating_add(self.lx.unset.len())
+                                    .saturating_add(self.lx.shell_templates.len());
+                                let next_work = brace_snapshot_work.saturating_add(entries);
+                                if brace_depth > MAX_BRACE_NEST
+                                    || next_work > MAX_BRACE_SNAPSHOT_WORK
+                                {
+                                    if !brace_budget_reported {
+                                        self.lx.issue("shell brace snapshot budget exhausted");
+                                        brace_budget_reported = true;
+                                    }
+                                    self.lx.budget.exhausted.set(true);
+                                    brace_states.push(None);
+                                } else {
+                                    brace_snapshot_work = next_work;
+                                    brace_states.push(Some(self.save_subshell_state()));
+                                }
                                 closed_brace_state = None;
                                 continue;
                             }
                             "}" => {
                                 if brace_depth > 0 {
                                     brace_depth -= 1;
-                                    closed_brace_state = brace_states.pop();
+                                    closed_brace_state = brace_states.pop().flatten();
                                 }
                                 continue;
                             }
@@ -2019,7 +2238,7 @@ impl Parser {
     /// parsing. Array literals are not command text and are skipped.
     fn remember_template(&mut self, name: String, value: &Word, snapshot: ValueSnapshot) {
         if value.text.starts_with('(') && value.text.ends_with(')') {
-            Rc::make_mut(&mut self.lx.shell_templates).remove(&name);
+            self.set_template(name, None);
             return;
         }
         let (env, unknown, unset, templates, depth) = snapshot;
@@ -2030,7 +2249,7 @@ impl Parser {
         template.assignment_unset = Some(unset);
         template.assignment_templates = templates;
         template.assignment_template_depth = depth;
-        Rc::make_mut(&mut self.lx.shell_templates).insert(name, template);
+        self.set_template(name, Some(template));
     }
 
     /// Snapshot only the environment variables referenced by a command's
@@ -2091,20 +2310,20 @@ impl Parser {
                 .collect();
             for ((k, v), snapshot) in c.assigns.into_iter().zip(snapshots) {
                 if self.exported.contains(&k) {
-                    Rc::make_mut(&mut self.changed_exports).insert(k.clone());
+                    self.set_changed_export(&k, true);
                 }
                 if v.dynamic {
                     if let Some(snapshot) = snapshot {
                         self.remember_template(k.clone(), &v, snapshot);
                     }
-                    Rc::make_mut(&mut self.env).remove(&k);
-                    Rc::make_mut(&mut self.lx.unknown).insert(k.clone());
-                    Rc::make_mut(&mut self.lx.unset).remove(&k);
+                    self.set_env_value(k.clone(), None);
+                    self.set_unknown(&k, true);
+                    self.set_unset(&k, false);
                 } else {
-                    Rc::make_mut(&mut self.lx.shell_templates).remove(&k);
-                    Rc::make_mut(&mut self.lx.unknown).remove(&k);
-                    Rc::make_mut(&mut self.lx.unset).remove(&k);
-                    Rc::make_mut(&mut self.env).insert(k, v.text);
+                    self.set_template(k.clone(), None);
+                    self.set_unknown(&k, false);
+                    self.set_unset(&k, false);
+                    self.set_env_value(k, Some(v.text));
                 }
             }
             return;
@@ -2235,21 +2454,21 @@ impl Parser {
                             if let Some((value, snapshot)) = prep {
                                 self.remember_template(k.to_string(), &value, snapshot);
                             }
-                            Rc::make_mut(&mut self.env).remove(k);
-                            Rc::make_mut(&mut self.lx.unknown).insert(k.to_string());
-                            Rc::make_mut(&mut self.lx.unset).remove(k);
+                            self.set_env_value(k.to_string(), None);
+                            self.set_unknown(k, true);
+                            self.set_unset(k, false);
                         } else {
-                            Rc::make_mut(&mut self.lx.shell_templates).remove(k);
-                            Rc::make_mut(&mut self.env).insert(k.to_string(), v.to_string());
-                            Rc::make_mut(&mut self.lx.unknown).remove(k);
-                            Rc::make_mut(&mut self.lx.unset).remove(k);
+                            self.set_template(k.to_string(), None);
+                            self.set_env_value(k.to_string(), Some(v.to_string()));
+                            self.set_unknown(k, false);
+                            self.set_unset(k, false);
                         }
-                        Rc::make_mut(&mut self.exported).insert(k.to_string());
-                        Rc::make_mut(&mut self.changed_exports).insert(k.to_string());
+                        self.set_exported(k, true);
+                        self.set_changed_export(k, true);
                     } else if w.is_static() && !w.text.starts_with('-') {
-                        Rc::make_mut(&mut self.exported).insert(w.text.clone());
+                        self.set_exported(&w.text, true);
                         if self.env.contains_key(&w.text) {
-                            Rc::make_mut(&mut self.changed_exports).insert(w.text.clone());
+                            self.set_changed_export(&w.text, true);
                         }
                     }
                 }
@@ -2280,12 +2499,12 @@ impl Parser {
                 }
                 if vars || !funcs {
                     for name in names {
-                        Rc::make_mut(&mut self.env).remove(&name);
-                        Rc::make_mut(&mut self.lx.unknown).remove(&name);
-                        Rc::make_mut(&mut self.lx.shell_templates).remove(&name);
-                        Rc::make_mut(&mut self.lx.unset).insert(name.clone());
-                        if Rc::make_mut(&mut self.exported).remove(&name) {
-                            Rc::make_mut(&mut self.changed_exports).insert(name);
+                        self.set_env_value(name.clone(), None);
+                        self.set_unknown(&name, false);
+                        self.set_template(name.clone(), None);
+                        self.set_unset(&name, true);
+                        if self.set_exported(&name, false) {
+                            self.set_changed_export(&name, true);
                         }
                     }
                 }
@@ -3235,6 +3454,35 @@ mod tests {
             r.commands.last().unwrap().redirects[0].target.text,
             "dist/out.js"
         );
+
+        // Nested brace groups with interleaved assignments stay bounded.
+        let mut nested = String::new();
+        for i in 0..2_000 {
+            nested.push_str(&format!("{{ V{i}={i}; "));
+        }
+        for _ in 0..2_000 {
+            nested.push_str("}; ");
+        }
+        nested.push_str("node gen.js > dist/out.js");
+        let start = std::time::Instant::now();
+        let r = p(&nested);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "nested braces took {:?}",
+            start.elapsed()
+        );
+        assert_eq!(
+            r.commands.last().unwrap().redirects[0].target.text,
+            "dist/out.js"
+        );
+
+        // A background AND-list does not leak its assignments to the parent.
+        let r = p(
+            r#"OUT=../fixtures; unset OUT && OUT=../other & node gen.js < "$OUT/data.json" > dist/out.js"#,
+        );
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.redirects[0].target.text, "../fixtures/data.json");
+        assert!(!c.redirects[0].target.dynamic);
 
         // A double-quoted enclosing word preserves spaces in the default.
         let r = p(r#"A=; node gen.js < "${A:-../fixtures/a b.txt}" > dist/out.js"#);
