@@ -264,9 +264,10 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
                                     dockerfile::VarValue::Unknown
                                 }
                             }
-                            None => global
+                            None => vars
                                 .get(&k)
                                 .cloned()
+                                .or_else(|| global.get(&k).cloned())
                                 .unwrap_or(dockerfile::VarValue::Unset),
                         };
                         vars.insert(k, value);
@@ -804,10 +805,11 @@ impl Cx<'_> {
                                     dockerfile::VarValue::Unknown
                                 }
                             }
-                            None => self
-                                .global
+                            None => state
+                                .vars
                                 .get(&k)
                                 .cloned()
+                                .or_else(|| self.global.get(&k).cloned())
                                 .unwrap_or(dockerfile::VarValue::Unset),
                         },
                     };
@@ -2226,6 +2228,106 @@ mod tests {
         let dockerfile = root.join("apps/web/Dockerfile");
         assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A bare `ARG` in a derived stage keeps the value inherited from its base
+    /// stage instead of resetting it to unset, so context inference selects
+    /// `apps/web` and keeps its `config.json` as a build input.
+    #[test]
+    fn a_derived_stage_bare_arg_preserves_the_inherited_value_for_context() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-derived-bare-arg-context-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web/client")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/config.json"), "{}").unwrap();
+        std::fs::write(root.join("config.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src = "FROM alpine AS base\nARG SRC=client\nFROM base\nARG SRC\nCOPY config.json \
+                   /app/config.json\nCOPY ${SRC:-src} /app/src\n";
+        let df = dockerfile::parse(src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert_eq!(
+            local_sources(&df),
+            vec!["config.json".to_string(), "client".to_string()]
+        );
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
+        let a = analyze(&ws, &dockerfile, Some(src), None, &BuildVars::new());
+        assert_eq!(a.context, root.join("apps/web"));
+        let memberships = &a.stages[1].spec.memberships;
+        assert!(
+            memberships
+                .iter()
+                .any(|m| m.pattern == "{config.json,config.json/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            memberships
+                .iter()
+                .any(|m| m.pattern == "{client,client/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            memberships.iter().all(|m| !m.pattern.contains("src")),
+            "{memberships:?}"
+        );
+        assert!(
+            a.stages[1].spec.uncertainties.is_empty(),
+            "{:?}",
+            a.stages[1].spec.uncertainties
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A bare `ARG` in a derived stage keeps the inherited stage value during
+    /// full analysis; an explicit default still overrides it.
+    #[test]
+    fn a_derived_stage_bare_arg_preserves_the_inherited_stage_value() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let src = "FROM alpine AS base\nARG SRC=client\nFROM base\nARG SRC\nCOPY ${SRC:-src} \
+                   /out\nFROM base\nARG SRC=other\nCOPY ${SRC:-src} /other\n";
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        assert!(
+            a.stages[1].spec.uncertainties.is_empty(),
+            "{:?}",
+            a.stages[1].spec.uncertainties
+        );
+        assert!(
+            a.stages[1]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "{client,client/**}"),
+            "{:?}",
+            a.stages[1].spec.memberships
+        );
+        assert!(
+            a.stages[1]
+                .spec
+                .memberships
+                .iter()
+                .all(|m| m.pattern != "{src,src/**}"),
+            "{:?}",
+            a.stages[1].spec.memberships
+        );
+        assert!(
+            a.stages[2]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "{other,other/**}"),
+            "{:?}",
+            a.stages[2].spec.memberships
+        );
     }
 
     #[test]
