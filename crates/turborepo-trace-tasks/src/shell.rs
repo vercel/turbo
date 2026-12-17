@@ -81,9 +81,9 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
             shell_templates: Rc::new(BTreeMap::new()),
             array_outputs: BTreeMap::new(),
         },
-        env: env.clone(),
-        exported: env.keys().cloned().collect(),
-        changed_exports: BTreeSet::new(),
+        env: Rc::new(env.clone()),
+        exported: Rc::new(env.keys().cloned().collect()),
+        changed_exports: Rc::new(BTreeSet::new()),
         shell_env_cache: None,
         out: Vec::new(),
         cwd_unknown: false,
@@ -698,9 +698,9 @@ impl Lexer {
                 shell_templates: Rc::clone(&self.shell_templates),
                 array_outputs: BTreeMap::new(),
             },
-            env: env.clone(),
-            exported: env.keys().cloned().collect(),
-            changed_exports: BTreeSet::new(),
+            env: Rc::new(env.clone()),
+            exported: Rc::new(env.keys().cloned().collect()),
+            changed_exports: Rc::new(BTreeSet::new()),
             shell_env_cache: None,
             out: Vec::new(),
             cwd_unknown: false,
@@ -1481,21 +1481,22 @@ type ValueSnapshot = (
     u8,
 );
 
+#[derive(Clone)]
 struct SubshellState {
-    env: Env,
-    exported: BTreeSet<String>,
-    changed_exports: BTreeSet<String>,
-    unknown: BTreeSet<String>,
-    unset: BTreeSet<String>,
-    shell_templates: BTreeMap<String, Word>,
+    env: Rc<Env>,
+    exported: Rc<BTreeSet<String>>,
+    changed_exports: Rc<BTreeSet<String>>,
+    unknown: Rc<BTreeSet<String>>,
+    unset: Rc<BTreeSet<String>>,
+    shell_templates: Rc<BTreeMap<String, Word>>,
     shell_env_cache: Option<std::sync::Arc<Env>>,
 }
 
 struct Parser {
     lx: Lexer,
-    env: Env,
-    exported: BTreeSet<String>,
-    changed_exports: BTreeSet<String>,
+    env: Rc<Env>,
+    exported: Rc<BTreeSet<String>>,
+    changed_exports: Rc<BTreeSet<String>>,
     shell_env_cache: Option<std::sync::Arc<Env>>,
     out: Vec<Command>,
     /// The working directory is not known: a `cd` to a computed directory came
@@ -1613,12 +1614,12 @@ const KEYWORDS_SKIP: &[&str] = &[
 impl Parser {
     fn save_subshell_state(&self) -> SubshellState {
         SubshellState {
-            env: self.env.clone(),
-            exported: self.exported.clone(),
-            changed_exports: self.changed_exports.clone(),
-            unknown: (*self.lx.unknown).clone(),
-            unset: (*self.lx.unset).clone(),
-            shell_templates: (*self.lx.shell_templates).clone(),
+            env: Rc::clone(&self.env),
+            exported: Rc::clone(&self.exported),
+            changed_exports: Rc::clone(&self.changed_exports),
+            unknown: Rc::clone(&self.lx.unknown),
+            unset: Rc::clone(&self.lx.unset),
+            shell_templates: Rc::clone(&self.lx.shell_templates),
             shell_env_cache: self.shell_env_cache.clone(),
         }
     }
@@ -1627,9 +1628,9 @@ impl Parser {
         self.env = state.env;
         self.exported = state.exported;
         self.changed_exports = state.changed_exports;
-        self.lx.unknown = Rc::new(state.unknown);
-        self.lx.unset = Rc::new(state.unset);
-        self.lx.shell_templates = Rc::new(state.shell_templates);
+        self.lx.unknown = state.unknown;
+        self.lx.unset = state.unset;
+        self.lx.shell_templates = state.shell_templates;
         self.shell_env_cache = state.shell_env_cache;
     }
 
@@ -1649,6 +1650,8 @@ impl Parser {
         // test, not of the shell, so its words stay one command.
         let mut in_test = false;
         let mut after_op = false;
+        let mut command_state = self.save_subshell_state();
+        let mut pipeline_base: Option<SubshellState> = None;
         loop {
             self.lx.redirect_target = pending_redir.is_some();
             self.lx.output_option_value =
@@ -1672,6 +1675,9 @@ impl Parser {
             match tok {
                 Tok::Eof => {
                     self.finish(&mut cur, cwd, stack, start, end, Connector::Seq);
+                    if let Some(base) = pipeline_base.take() {
+                        self.restore_subshell_state(base);
+                    }
                     if depth > 0 {
                         self.lx.issue("unbalanced parentheses");
                     }
@@ -1680,6 +1686,9 @@ impl Parser {
                 Tok::RParen(_) if in_case => {}
                 Tok::RParen(_) if depth > 0 => {
                     self.finish(&mut cur, cwd, stack, start, end, Connector::Seq);
+                    if let Some(base) = pipeline_base.take() {
+                        self.restore_subshell_state(base);
+                    }
                     return;
                 }
                 Tok::RParen(_) => self.lx.issue("unbalanced parentheses"),
@@ -1708,12 +1717,27 @@ impl Parser {
                 Tok::Sep(_) => {
                     skip_to_sep = false;
                     self.finish(&mut cur, cwd, stack, start, end, Connector::Seq);
+                    if let Some(base) = pipeline_base.take() {
+                        self.restore_subshell_state(base);
+                    }
                     start = None;
+                    command_state = self.save_subshell_state();
                 }
                 Tok::Op(c, _) => {
                     skip_to_sep = false;
                     self.finish(&mut cur, cwd, stack, start, end, c);
+                    if c == Connector::Pipe {
+                        if pipeline_base.is_none() {
+                            pipeline_base = Some(command_state);
+                        }
+                        if let Some(base) = &pipeline_base {
+                            self.restore_subshell_state(base.clone());
+                        }
+                    } else if let Some(base) = pipeline_base.take() {
+                        self.restore_subshell_state(base);
+                    }
                     start = None;
+                    command_state = self.save_subshell_state();
                 }
                 Tok::Redir(op, p) => {
                     start.get_or_insert(p);
@@ -2021,20 +2045,20 @@ impl Parser {
                 .collect();
             for ((k, v), snapshot) in c.assigns.into_iter().zip(snapshots) {
                 if self.exported.contains(&k) {
-                    self.changed_exports.insert(k.clone());
+                    Rc::make_mut(&mut self.changed_exports).insert(k.clone());
                 }
                 if v.dynamic {
                     if let Some(snapshot) = snapshot {
                         self.remember_template(k.clone(), &v, snapshot);
                     }
-                    self.env.remove(&k);
+                    Rc::make_mut(&mut self.env).remove(&k);
                     Rc::make_mut(&mut self.lx.unknown).insert(k.clone());
                     Rc::make_mut(&mut self.lx.unset).remove(&k);
                 } else {
                     Rc::make_mut(&mut self.lx.shell_templates).remove(&k);
                     Rc::make_mut(&mut self.lx.unknown).remove(&k);
                     Rc::make_mut(&mut self.lx.unset).remove(&k);
-                    self.env.insert(k, v.text);
+                    Rc::make_mut(&mut self.env).insert(k, v.text);
                 }
             }
             return;
@@ -2086,7 +2110,7 @@ impl Parser {
                 });
             }
             let mut exports = BTreeMap::new();
-            for name in &self.changed_exports {
+            for name in self.changed_exports.iter() {
                 if !self.exported.contains(name) {
                     // A name unset or reassigned without `export` must not leak
                     // its later local value into the child environment.
@@ -2165,21 +2189,21 @@ impl Parser {
                             if let Some((value, snapshot)) = prep {
                                 self.remember_template(k.to_string(), &value, snapshot);
                             }
-                            self.env.remove(k);
+                            Rc::make_mut(&mut self.env).remove(k);
                             Rc::make_mut(&mut self.lx.unknown).insert(k.to_string());
                             Rc::make_mut(&mut self.lx.unset).remove(k);
                         } else {
                             Rc::make_mut(&mut self.lx.shell_templates).remove(k);
-                            self.env.insert(k.to_string(), v.to_string());
+                            Rc::make_mut(&mut self.env).insert(k.to_string(), v.to_string());
                             Rc::make_mut(&mut self.lx.unknown).remove(k);
                             Rc::make_mut(&mut self.lx.unset).remove(k);
                         }
-                        self.exported.insert(k.to_string());
-                        self.changed_exports.insert(k.to_string());
+                        Rc::make_mut(&mut self.exported).insert(k.to_string());
+                        Rc::make_mut(&mut self.changed_exports).insert(k.to_string());
                     } else if w.is_static() && !w.text.starts_with('-') {
-                        self.exported.insert(w.text.clone());
+                        Rc::make_mut(&mut self.exported).insert(w.text.clone());
                         if self.env.contains_key(&w.text) {
-                            self.changed_exports.insert(w.text.clone());
+                            Rc::make_mut(&mut self.changed_exports).insert(w.text.clone());
                         }
                     }
                 }
@@ -2210,12 +2234,12 @@ impl Parser {
                 }
                 if vars || !funcs {
                     for name in names {
-                        self.env.remove(&name);
+                        Rc::make_mut(&mut self.env).remove(&name);
                         Rc::make_mut(&mut self.lx.unknown).remove(&name);
                         Rc::make_mut(&mut self.lx.shell_templates).remove(&name);
                         Rc::make_mut(&mut self.lx.unset).insert(name.clone());
-                        if self.exported.remove(&name) {
-                            self.changed_exports.insert(name);
+                        if Rc::make_mut(&mut self.exported).remove(&name) {
+                            Rc::make_mut(&mut self.changed_exports).insert(name);
                         }
                     }
                 }
@@ -3104,6 +3128,23 @@ mod tests {
         assert_eq!(c.redirects[0].target.text, "../fixtures/data.json");
         assert!(!c.redirects[0].target.dynamic);
 
+        // Pipeline stage unset changes stay scoped to the pipeline stages.
+        let r =
+            p(r#"OUT=../fixtures; unset OUT | cat; node gen.js < "$OUT/data.json" > dist/out.js"#);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.redirects[0].target.text, "../fixtures/data.json");
+        let r = p(
+            r#"OUT=../fixtures; unset OUT | cat "$OUT/data.json" | wc -l; node gen.js < "$OUT/data.json" > dist/out.js"#,
+        );
+        let cat = r
+            .commands
+            .iter()
+            .find(|c| c.program() == Some("cat"))
+            .unwrap();
+        assert_eq!(cat.argv[1].text, "../fixtures/data.json");
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.redirects[0].target.text, "../fixtures/data.json");
+
         // A double-quoted enclosing word preserves spaces in the default.
         let r = p(r#"A=; node gen.js < "${A:-../fixtures/a b.txt}" > dist/out.js"#);
         let c = r.commands.last().unwrap();
@@ -3155,5 +3196,25 @@ mod tests {
             c.possible_outputs
         );
         assert!(c.possible_outputs_unknown);
+
+        // Many shallow no-op subshells after a large literal environment stay
+        // linear through copy-on-write state.
+        let mut src = String::new();
+        for i in 0..3_000 {
+            src.push_str(&format!("V{i}={i}; "));
+        }
+        for _ in 0..3_000 {
+            src.push_str("( : ); ");
+        }
+        src.push_str("node gen.js > dist/out.js");
+        let start = std::time::Instant::now();
+        let r = p(&src);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "subshell state copies took {:?}",
+            start.elapsed()
+        );
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.redirects[0].target.text, "dist/out.js");
     }
 }

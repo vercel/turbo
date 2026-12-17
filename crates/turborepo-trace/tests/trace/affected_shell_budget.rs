@@ -567,9 +567,20 @@ fn explicit_unset_default_keeps_output_links() {
         "packages/app/dist/out.js",
         "../../../packages/app/dist/out.js",
     );
+    assert_generated_output_links_consumer_at(
+        "quoted default node fixture with spaces",
+        r#"unset F; sh -c "node gen.js < ${F:-'../fixtures/data file.json'} > dist/out.js""#,
+        "packages/fixtures/data file.json",
+        "packages/app/dist/out.js",
+        "../../../packages/app/dist/out.js",
+    );
     assert_generated_output_links_consumer(
         "subshell unset state",
         r#"OUT=../fixtures; (unset OUT); node gen.js < "$OUT/data.json" > dist/out.js"#,
+    );
+    assert_generated_output_links_consumer(
+        "pipeline unset state",
+        r#"OUT=../fixtures; unset OUT | cat; node gen.js < "$OUT/data.json" > dist/out.js"#,
     );
     assert_generated_output_links_consumer_at(
         "empty default with spaces",
