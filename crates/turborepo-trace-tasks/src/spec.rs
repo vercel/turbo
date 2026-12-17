@@ -1231,15 +1231,19 @@ pub struct Word {
     /// outer shell leaves those for a child shell rather than expanding them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub escaped_dollars: Vec<usize>,
-    /// Shell variables at the time an array element was assigned, when the
-    /// element is dynamic: recovery resolves rejected expansions against the
-    /// assignment environment, not a later invocation environment.
+    /// Shell variables at the time a dynamic word or assignment template was
+    /// assigned: recovery resolves rejected expansions against the assignment
+    /// environment, not a later invocation environment.
     #[serde(skip)]
     pub assignment_env: Option<std::sync::Arc<std::collections::BTreeMap<String, String>>>,
-    /// Shell variables whose value was unknown when the array element was
+    /// Shell variables whose value was unknown when the word or template was
     /// assigned, alongside [`Word::assignment_env`].
     #[serde(skip)]
     pub assignment_unknown: Option<std::sync::Arc<std::collections::BTreeSet<String>>>,
+    /// Recovery templates of dynamic variables referenced by an assignment
+    /// template, snapshotted when it was assigned.
+    #[serde(skip)]
+    pub assignment_templates: Option<std::sync::Arc<std::collections::BTreeMap<String, Word>>>,
 }
 
 impl PartialEq for Word {
@@ -1260,12 +1264,15 @@ impl PartialEq for Word {
         let eb = other.assignment_env.as_deref();
         let ua = self.assignment_unknown.as_deref();
         let ub = other.assignment_unknown.as_deref();
+        let ta = self.assignment_templates.as_deref();
+        let tb = other.assignment_templates.as_deref();
         for name in env_refs(&self.text, &self.escaped_dollars) {
             let va = ea.and_then(|e| e.get(name));
             let vb = eb.and_then(|e| e.get(name));
             let ka = va.is_none() && ua.is_some_and(|u| u.contains(name));
             let kb = vb.is_none() && ub.is_some_and(|u| u.contains(name));
-            if va != vb || ka != kb {
+            if va != vb || ka != kb || ta.and_then(|t| t.get(name)) != tb.and_then(|t| t.get(name))
+            {
                 return false;
             }
         }
@@ -1275,7 +1282,7 @@ impl PartialEq for Word {
 
 impl Eq for Word {}
 
-fn env_refs<'a>(text: &'a str, escaped_dollars: &[usize]) -> Vec<&'a str> {
+pub(crate) fn env_refs<'a>(text: &'a str, escaped_dollars: &[usize]) -> Vec<&'a str> {
     let mut out = Vec::new();
     let b = text.as_bytes();
     let mut i = 0;
@@ -1321,6 +1328,7 @@ impl Word {
             escaped_dollars: Vec::new(),
             assignment_env: None,
             assignment_unknown: None,
+            assignment_templates: None,
         }
     }
 
@@ -1374,8 +1382,8 @@ pub struct ShellRecovery {
     pub unknown: BTreeSet<String>,
     /// Source templates of variables assigned dynamic values, so inline-shell
     /// recovery can still find their literal paths (such as output redirects)
-    /// after a rejected expansion. Each template snapshots the environment at
-    /// its assignment.
+    /// after a rejected expansion. Each template snapshots the environment and
+    /// referenced templates at its assignment.
     pub templates: BTreeMap<String, Word>,
 }
 

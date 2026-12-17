@@ -1367,15 +1367,24 @@ impl Parser {
         value: &Word,
         env: &std::sync::Arc<Env>,
         unknown: &std::sync::Arc<BTreeSet<String>>,
+        templates: &BTreeMap<String, Word>,
     ) {
         if value.text.starts_with('(') && value.text.ends_with(')') {
             self.shell_templates.remove(&name);
             return;
         }
+        let mut dependencies = BTreeMap::new();
+        for reference in crate::spec::env_refs(&value.text, &value.escaped_dollars) {
+            if let Some(template) = templates.get(reference) {
+                dependencies.insert(reference.to_string(), template.clone());
+            }
+        }
         let mut template = value.clone();
         template.dynamic = true;
         template.assignment_env = Some(std::sync::Arc::clone(env));
         template.assignment_unknown = Some(std::sync::Arc::clone(unknown));
+        template.assignment_templates =
+            (!dependencies.is_empty()).then(|| std::sync::Arc::new(dependencies));
         self.shell_templates.insert(name, template);
     }
 
@@ -1397,13 +1406,16 @@ impl Parser {
             let dynamic = c.assigns.iter().any(|(_, v)| v.dynamic);
             let env_before = dynamic.then(|| std::sync::Arc::new(self.env.clone()));
             let unknown_before = dynamic.then(|| std::sync::Arc::new(self.lx.unknown.clone()));
+            let templates_before = dynamic.then(|| self.shell_templates.clone());
             for (k, v) in c.assigns {
                 if self.exported.contains(&k) {
                     self.changed_exports.insert(k.clone());
                 }
                 if v.dynamic {
-                    if let (Some(env), Some(unknown)) = (&env_before, &unknown_before) {
-                        self.remember_template(k.clone(), &v, env, unknown);
+                    if let (Some(env), Some(unknown), Some(templates)) =
+                        (&env_before, &unknown_before, &templates_before)
+                    {
+                        self.remember_template(k.clone(), &v, env, unknown, templates);
                     }
                     self.env.remove(&k);
                     self.lx.unknown.insert(k);
@@ -1477,10 +1489,13 @@ impl Parser {
                     .any(|w| w.dynamic && w.text.contains('='));
                 let env_before = dynamic.then(|| std::sync::Arc::new(self.env.clone()));
                 let unknown_before = dynamic.then(|| std::sync::Arc::new(self.lx.unknown.clone()));
+                let templates_before = dynamic.then(|| self.shell_templates.clone());
                 for w in c.argv.iter().skip(1) {
                     if let Some((k, v)) = w.text.split_once('=') {
                         if w.dynamic {
-                            if let (Some(env), Some(unknown)) = (&env_before, &unknown_before) {
+                            if let (Some(env), Some(unknown), Some(templates)) =
+                                (&env_before, &unknown_before, &templates_before)
+                            {
                                 let value_start = w.text.len() - v.len();
                                 let mut value = Word::lit(v);
                                 value.dynamic = true;
@@ -1491,7 +1506,13 @@ impl Parser {
                                     .iter()
                                     .filter_map(|p| p.checked_sub(value_start))
                                     .collect();
-                                self.remember_template(k.to_string(), &value, env, unknown);
+                                self.remember_template(
+                                    k.to_string(),
+                                    &value,
+                                    env,
+                                    unknown,
+                                    templates,
+                                );
                             }
                             self.env.remove(k);
                             self.lx.unknown.insert(k.to_string());
@@ -2103,6 +2124,23 @@ mod tests {
             template.text.ends_with("> dist/out.js"),
             "{}",
             template.text
+        );
+
+        let src = format!(
+            "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD > dist/out.js\"; NEXT=\"$CMD\"; bash -c \
+             \"$NEXT\""
+        );
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        let next = c
+            .shell_recovery
+            .templates
+            .get("NEXT")
+            .expect("copied command template");
+        assert!(
+            next.assignment_templates
+                .as_ref()
+                .is_some_and(|templates| templates.contains_key("CMD"))
         );
     }
 

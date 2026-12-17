@@ -405,6 +405,45 @@ fn simple_var_ref(s: &str) -> Option<&str> {
         .then_some(name)
 }
 
+/// Byte offset of the `}` matching the `${` whose body starts at `start`.
+/// Nested braces, quotes and backslash escapes are honored.
+fn matching_brace(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 1,
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+const MAX_TEMPLATE_DEPTH: usize = 64;
+
 /// Expands known `$VAR` / `${VAR}` references in an outer inline word before
 /// the child shell parses the resulting command text. Values stay literal
 /// source, so operators inside a command variable become syntax only in the
@@ -421,6 +460,18 @@ fn outer_expand_source(
     escaped: &[usize],
     child_env: Option<&Env>,
     templates: Option<&std::collections::BTreeMap<String, Word>>,
+) -> String {
+    outer_expand_source_at(s, env, unknown, escaped, child_env, templates, 0)
+}
+
+fn outer_expand_source_at(
+    s: &str,
+    env: &Env,
+    unknown: &std::collections::BTreeSet<String>,
+    escaped: &[usize],
+    child_env: Option<&Env>,
+    templates: Option<&std::collections::BTreeMap<String, Word>>,
+    depth: usize,
 ) -> String {
     const CAP: usize = 512 * 1024;
     let bytes = s.as_bytes();
@@ -447,9 +498,8 @@ fn outer_expand_source(
                     && bytes.get(j + 1) == Some(&b'-')
                 {
                     let dstart = j + 2;
-                    match bytes[dstart..].iter().position(|&b| b == b'}') {
-                        Some(rel) => {
-                            let close = dstart + rel;
+                    match matching_brace(bytes, dstart) {
+                        Some(close) => {
                             default_value = Some((&s[dstart..close], true));
                             (&s[start..j], close + 1)
                         }
@@ -457,9 +507,8 @@ fn outer_expand_source(
                     }
                 } else if j > start && bytes.get(j) == Some(&b'-') {
                     let dstart = j + 1;
-                    match bytes[dstart..].iter().position(|&b| b == b'}') {
-                        Some(rel) => {
-                            let close = dstart + rel;
+                    match matching_brace(bytes, dstart) {
+                        Some(close) => {
                             default_value = Some((&s[dstart..close], false));
                             (&s[start..j], close + 1)
                         }
@@ -489,7 +538,7 @@ fn outer_expand_source(
                     i = end;
                     continue;
                 }
-                let template = if unknown.contains(name) {
+                let template = if unknown.contains(name) && depth < MAX_TEMPLATE_DEPTH {
                     templates.and_then(|all| all.get(name))
                 } else {
                     None
@@ -499,13 +548,14 @@ fn outer_expand_source(
                     let template_env = template.assignment_env.as_deref().unwrap_or(env);
                     let template_unknown =
                         template.assignment_unknown.as_deref().unwrap_or(unknown);
-                    outer_expand_source(
+                    outer_expand_source_at(
                         &text,
                         template_env,
                         template_unknown,
                         &template.escaped_dollars,
                         child_env,
-                        None,
+                        template.assignment_templates.as_deref(),
+                        depth + 1,
                     )
                 });
                 let value = if recovered_template.is_some() {
@@ -1535,6 +1585,7 @@ mod tests {
         };
         let pad = "x".repeat(40_000);
         let literal_pad = "x".repeat(70_000);
+        let word_pad = "x".repeat(4_200);
         let scripts = [
             format!(
                 "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD < ../fixtures/data.json > \
@@ -1558,6 +1609,29 @@ mod tests {
                 "D=dist; CMD=\"node gen.js --pad={literal_pad} > $D/out.js\"; D=other; bash -c \
                  \"$CMD\""
             ),
+            // A nested parameter default must consume its matching outer brace.
+            format!(
+                "CMD=\"node gen.js --pad={word_pad} < ../fixtures/data.json > dist/out.js\"; \
+                 FALLBACK=fallback; bash -c \"${{CMD:-${{FALLBACK}}}}\""
+            ),
+            format!(
+                "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD > dist/out.js\"; FALLBACK=fallback; \
+                 bash -c \"${{CMD:-${{FALLBACK}}}}\""
+            ),
+            // Assignment templates resolve across variable copies, including
+            // multi-hop copies, exports, and copies before reassignment.
+            format!(
+                "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD < ../fixtures/data.json > \
+                 dist/out.js\"; NEXT=\"$CMD\"; bash -c \"$NEXT\""
+            ),
+            format!(
+                "PAD={pad}; export CMD=\"node gen.js --pad=$PAD$PAD > dist/out.js\"; \
+                 NEXT=\"$CMD\"; bash -c \"$NEXT\""
+            ),
+            format!(
+                "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD > dist/out.js\"; NEXT1=\"$CMD\"; \
+                 NEXT2=\"$NEXT1\"; bash -c \"$NEXT2\""
+            ),
         ];
         for script in scripts {
             let out = run(&script);
@@ -1569,6 +1643,26 @@ mod tests {
                 out.outputs
             );
         }
+        // A copy keeps the template bound when it was assigned.
+        let script = format!(
+            "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD > dist/old.js\"; NEXT=\"$CMD\"; \
+             CMD=\"node gen.js --pad=$PAD$PAD > dist/new.js\"; bash -c \"$NEXT\""
+        );
+        let out = run(&script);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/old.js")),
+            "{:?}",
+            out.outputs
+        );
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/new.js")),
+            "{:?}",
+            out.outputs
+        );
     }
 
     #[test]

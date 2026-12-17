@@ -378,3 +378,90 @@ fn a_rejected_command_assignment_keeps_its_output_redirect() {
         ["apps/web/lib/entry.test.js"]
     );
 }
+
+fn assert_generated_output_links_consumer(script: &str) {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["packages/*","apps/*"]}"#,
+    );
+    write(r, "turbo.json", r#"{"tasks":{"generate":{},"test":{}}}"#);
+    write(
+        r,
+        "packages/fixtures/package.json",
+        r#"{"name":"@acme/fixtures","version":"1.0.0"}"#,
+    );
+    write(r, "packages/fixtures/data.json", "{\"value\":1}\n");
+    let package = serde_json::json!({
+        "name": "@acme/app",
+        "version": "1.0.0",
+        "scripts": { "generate": script }
+    });
+    write(
+        r,
+        "packages/app/package.json",
+        &serde_json::to_string(&package).unwrap(),
+    );
+    write(
+        r,
+        "packages/app/gen.js",
+        "require('node:fs').writeFileSync('dist/out.js', 'module.exports = { value: 1 };\\n');\n",
+    );
+    write(
+        r,
+        "packages/app/dist/out.js",
+        "module.exports = { value: 1 };\n",
+    );
+    write(
+        r,
+        "apps/web/package.json",
+        r#"{"name":"web","private":true,"scripts":{"test":"jest"}}"#,
+    );
+    write(r, "apps/web/jest.config.js", "module.exports = {};\n");
+    write(
+        r,
+        "apps/web/lib/entry.test.js",
+        "const { value } = require('../../../packages/app/dist/out.js');\ntest('value', () => \
+         expect(value).toBe(1));\n",
+    );
+    write(
+        r,
+        ".github/workflows/ci.yml",
+        "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pnpm \
+         --filter @acme/app generate\n      - run: pnpm --filter web test\n",
+    );
+    assert_eq!(
+        selected(r, "packages/fixtures/data.json"),
+        ["apps/web/lib/entry.test.js"],
+        "{script:.80}"
+    );
+}
+
+#[test]
+fn nested_default_and_copied_command_assignments_keep_output_redirects() {
+    let pad = "x".repeat(40_000);
+    let word_pad = "x".repeat(4_200);
+    let scripts = [
+        format!(
+            "CMD=\"node gen.js --pad={word_pad} < ../fixtures/data.json > dist/out.js\"; \
+             FALLBACK=fallback; bash -c \"${{CMD:-${{FALLBACK}}}}\""
+        ),
+        format!(
+            "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD < ../fixtures/data.json > dist/out.js\"; \
+             NEXT=\"$CMD\"; bash -c \"$NEXT\""
+        ),
+        format!(
+            "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD > dist/out.js\"; NEXT1=\"$CMD\"; \
+             NEXT2=\"$NEXT1\"; bash -c \"$NEXT2\""
+        ),
+        format!(
+            "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD > dist/out.js\"; NEXT=\"$CMD\"; \
+             CMD=\"node gen.js --pad=$PAD$PAD > dist/other.js\"; bash -c \"$NEXT\""
+        ),
+    ];
+    for script in scripts {
+        assert_generated_output_links_consumer(&script);
+    }
+}
