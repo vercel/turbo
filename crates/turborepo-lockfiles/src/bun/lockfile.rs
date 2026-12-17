@@ -328,13 +328,10 @@ impl Lockfile for BunLockfile {
 
     fn artifact_identity(&self, package: &crate::Package) -> Option<String> {
         // `Package::key` is the entry's ident, which several lockfile keys can
-        // share, so resolve it to the entry the same way `all_dependencies`
-        // does. Overridden packages arrive here with the override entry's own
-        // ident, so they report the bytes the override installs.
-        let entry = self
-            .data
-            .packages
-            .get(self.key_to_entry.get(&package.key)?)?;
+        // share, so resolve it through the package index. Overridden packages
+        // arrive here with the override entry's own ident, so they report the
+        // bytes the override installs.
+        let (_, entry) = self.index.get_by_ident(&package.key)?;
         let registry = entry.registry.as_deref().unwrap_or_default();
         let checksum = entry.checksum.as_deref().unwrap_or_default();
         let integrity = entry.integrity.as_deref().unwrap_or_default();
