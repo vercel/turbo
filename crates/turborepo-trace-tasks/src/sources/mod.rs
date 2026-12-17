@@ -424,19 +424,24 @@ impl Workspace {
                             (e == "**" || e.ends_with("/**")) && crate::glob::matches(e, &probe)
                         })
                     };
-                    let mut rank = |d: &Path| {
+                    let mut filter = |d: &Path| {
                         let Ok(rel) = d.strip_prefix(root) else {
-                            return Some(0);
+                            return Some(fsx::RouteFilter::rank_only(0));
                         };
                         let rel = rel.to_string_lossy().replace('\\', "/");
-                        crate::glob::prefix_rank(pat, &rel).map(|rank| {
+                        let rank = crate::glob::prefix_rank(pat, &rel).map(|rank| {
                             let partial_exclude = exclude
                                 .iter()
                                 .any(|e| crate::glob::prefix_rank(e, &rel).is_some());
                             rank.saturating_mul(2) + usize::from(!partial_exclude)
-                        })
+                        })?;
+                        let mut state = crate::glob::prefix_state(pat, &rel);
+                        for e in &exclude {
+                            state.extend(crate::glob::prefix_state(e, &rel));
+                        }
+                        Some(fsx::RouteFilter::new(rank, state))
                     };
-                    fsx::walk_dirs_dedup(&base, &mut prune, &mut rank, &mut visit);
+                    fsx::walk_dirs_dedup(&base, &mut prune, &mut filter, &mut visit);
                 }
             }
         }

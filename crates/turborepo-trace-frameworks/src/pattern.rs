@@ -572,8 +572,13 @@ impl CompiledPattern {
 pub(crate) fn automaton_text(p: &TestPattern) -> String {
     match p {
         TestPattern::Glob(g) => glob_to_regex(g).0,
-        TestPattern::Regex(r) => translate(r.source(), r.flags()),
+        TestPattern::Regex(r) => regex_automaton_text(r),
     }
+}
+
+/// A JS regex as an expression in the `regex` crate's syntax.
+pub(crate) fn regex_automaton_text(r: &JsRegex) -> String {
+    translate(r.source(), r.flags())
 }
 
 /// Matches a glob against a path (convenience for tests and callers).
@@ -589,6 +594,25 @@ pub fn prefix_rank(pattern: &str, rel: &str) -> Option<usize> {
         .iter()
         .filter_map(|pat| prefix_rank_one(pat.strip_prefix("./").unwrap_or(pat), rel))
         .max()
+}
+
+/// The reachable segment states of `pattern` after `rel`, encoded as a bitset
+/// per brace alternative (least-significant bit first, alternatives in
+/// expansion order). Two paths with equal states match the same descendants.
+pub fn prefix_state(pattern: &str, rel: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    for pat in expand_braces(pattern) {
+        let pat = pat.strip_prefix("./").unwrap_or(&pat);
+        let states = prefix_state_one(pat, rel);
+        let mut words = vec![0u64; states.len().div_ceil(64)];
+        for (i, &state) in states.iter().enumerate() {
+            if state {
+                words[i / 64] |= 1u64 << (i % 64);
+            }
+        }
+        out.extend(words);
+    }
+    out
 }
 
 pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
@@ -643,6 +667,10 @@ pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
 }
 
 fn prefix_rank_one(pattern: &str, rel: &str) -> Option<usize> {
+    prefix_state_one(pattern, rel).iter().rposition(|&x| x)
+}
+
+fn prefix_state_one(pattern: &str, rel: &str) -> Vec<bool> {
     let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
     let rel: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
     let n = pat.len();
@@ -673,7 +701,7 @@ fn prefix_rank_one(pattern: &str, rel: &str) -> Option<usize> {
         close(&mut next);
         states = next;
     }
-    states.iter().rposition(|&x| x)
+    states
 }
 
 #[cfg(test)]

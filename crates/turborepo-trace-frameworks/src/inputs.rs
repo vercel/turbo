@@ -777,6 +777,7 @@ impl TestDiscovery {
                 }
             };
             if !crate::fsx::walk_files(r, &mut visit) {
+                let states = FilterStates::new(&m);
                 // One fallback per include alternative preserves distinct
                 // include states instead of collapsing them to a max rank.
                 for index in 0..self.include.len() {
@@ -791,7 +792,7 @@ impl TestDiscovery {
                         crate::fsx::walk_files_dedup(
                             r,
                             &mut |d| m.excludes_below(d),
-                            &mut |d| m.include_rank_alt(index, alt.as_deref(), d),
+                            &mut |d| m.include_route_filter(index, alt.as_deref(), &states, d),
                             &mut visit,
                         );
                     }
@@ -815,6 +816,7 @@ impl TestDiscovery {
                 }
             };
             if !crate::fsx::walk_files(r, &mut visit) {
+                let states = FilterStates::new(&m);
                 for index in 0..self.include.len() {
                     let alternatives: Vec<Option<String>> = match &self.include[index] {
                         TestPattern::Glob(glob) => crate::pattern::expand_braces(glob.as_str())
@@ -827,7 +829,7 @@ impl TestDiscovery {
                         crate::fsx::walk_files_dedup(
                             r,
                             &mut |d| m.excludes_below(d),
-                            &mut |d| m.include_rank_alt(index, alt.as_deref(), d),
+                            &mut |d| m.include_route_filter(index, alt.as_deref(), &states, d),
                             &mut visit,
                         );
                         if found.get() {
@@ -903,6 +905,112 @@ fn glob_segment_sample(segment: &str) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+/// A pattern's exact filter state for distinguishing recovery routes.
+enum FilterPattern {
+    Glob(String),
+    Regex(Box<RegexFilterState>),
+}
+
+struct RegexFilterState {
+    dfa: Option<regex_automata::dfa::dense::DFA<Vec<u32>>>,
+}
+
+impl RegexFilterState {
+    fn new(r: &JsRegex) -> Self {
+        use regex_automata::dfa::{StartKind, dense};
+        let text = crate::pattern::regex_automaton_text(r);
+        let dfa = dense::Builder::new()
+            .configure(
+                dense::Config::new()
+                    .start_kind(StartKind::Unanchored)
+                    .dfa_size_limit(Some(1 << 20))
+                    .determinize_size_limit(Some(1 << 20)),
+            )
+            .build(&text)
+            .ok();
+        Self { dfa }
+    }
+
+    /// The automaton state after reading `subject`, which determines how the
+    /// regex matches every descendant path. `[1]` means the regex already
+    /// matched a substring of `subject` (so every descendant matches); `[0,
+    /// id]` is a DFA state; a regex no automaton can build records the
+    /// subject itself so its routes are never merged.
+    fn state(&self, subject: &str) -> Vec<u64> {
+        use regex_automata::dfa::Automaton;
+        let Some(dfa) = &self.dfa else {
+            return subject_state(subject);
+        };
+        let input = regex_automata::Input::new(subject.as_bytes());
+        let Ok(mut sid) = dfa.start_state_forward(&input) else {
+            return subject_state(subject);
+        };
+        for &b in subject.as_bytes() {
+            sid = dfa.next_state(sid, b);
+            if dfa.is_quit_state(sid) {
+                return subject_state(subject);
+            }
+            if dfa.is_match_state(sid) {
+                return vec![1];
+            }
+        }
+        vec![0, u64::from(sid.as_u32())]
+    }
+}
+
+fn subject_state(subject: &str) -> Vec<u64> {
+    let mut out = vec![2];
+    for chunk in subject.as_bytes().chunks(8) {
+        let mut word = 0u64;
+        for (i, &b) in chunk.iter().enumerate() {
+            word |= u64::from(b) << (8 * i);
+        }
+        out.push(word);
+    }
+    out
+}
+
+impl FilterPattern {
+    fn new(p: &TestPattern) -> Self {
+        match p {
+            TestPattern::Glob(glob) => FilterPattern::Glob(glob.clone()),
+            TestPattern::Regex(re) => FilterPattern::Regex(Box::new(RegexFilterState::new(re))),
+        }
+    }
+
+    fn state(&self, alt: Option<&str>, subject: &str) -> Vec<u64> {
+        match self {
+            FilterPattern::Glob(glob) => crate::pattern::prefix_state(alt.unwrap_or(glob), subject),
+            FilterPattern::Regex(re) => re.state(subject),
+        }
+    }
+}
+
+/// The per-pattern filter states of one discovery, built only for a recovery
+/// walk.
+struct FilterStates {
+    include: Vec<FilterPattern>,
+    exclude: Vec<FilterPattern>,
+}
+
+impl FilterStates {
+    fn new(m: &DiscoveryMatcher<'_>) -> Self {
+        Self {
+            include: m.d.include.iter().map(FilterPattern::new).collect(),
+            exclude: m.d.exclude.iter().map(FilterPattern::new).collect(),
+        }
+    }
+}
+
+/// The spelling of `path` a compiled pattern matches: relative to the glob
+/// base for globs with a base, absolute otherwise.
+fn pattern_subject<'a>(p: &CompiledPattern, abs: &'a str, rel: &'a Option<String>) -> &'a str {
+    match (p.is_glob(), rel) {
+        (true, Some(r)) => r.as_str(),
+        _ => abs,
+    }
+}
+
 impl DiscoveryMatcher<'_> {
     /// Names the repository root (absolute, real), for a matcher that is asked
     /// outside [`crate::fsx::with_fs`]: where the part of a path starts that is
@@ -949,34 +1057,28 @@ impl DiscoveryMatcher<'_> {
             })
     }
 
-    fn include_rank_alt(&self, index: usize, alt: Option<&str>, dir: &Path) -> Option<usize> {
+    fn include_route_filter(
+        &self,
+        index: usize,
+        alt: Option<&str>,
+        states: &FilterStates,
+        dir: &Path,
+    ) -> Option<crate::fsx::RouteFilter> {
         let Some((abs, rel)) = self.subject(dir) else {
-            return Some(0);
+            return Some(crate::fsx::RouteFilter::rank_only(0));
         };
         let (raw, p) = self.d.include.get(index).zip(self.include.get(index))?;
+        let include_subject = pattern_subject(p, &abs, &rel);
         let rank = match raw {
             TestPattern::Glob(glob) => {
-                let subject = match (p.is_glob(), &rel) {
-                    (true, Some(r)) => r.as_str(),
-                    _ => abs.as_str(),
-                };
-                crate::pattern::prefix_rank(alt.unwrap_or(glob), subject)?
+                crate::pattern::prefix_rank(alt.unwrap_or(glob), include_subject)?
             }
-            TestPattern::Regex(re) => {
-                let subject = match (p.is_glob(), &rel) {
-                    (true, Some(r)) => r.as_str(),
-                    _ => abs.as_str(),
-                };
-                regex_prefix_rank(re.source(), re.flags(), subject)?
-            }
+            TestPattern::Regex(re) => regex_prefix_rank(re.source(), re.flags(), include_subject)?,
         };
         const RANK_SCALE: usize = 1024;
         let mut penalty = 0usize;
         for (raw, p) in self.d.exclude.iter().zip(&self.exclude) {
-            let subject = match (p.is_glob(), &rel) {
-                (true, Some(r)) => r.as_str(),
-                _ => abs.as_str(),
-            };
+            let subject = pattern_subject(p, &abs, &rel);
             match raw {
                 TestPattern::Glob(glob) => {
                     if let Some(progress) = crate::pattern::prefix_rank(glob, subject) {
@@ -994,7 +1096,19 @@ impl DiscoveryMatcher<'_> {
                 }
             }
         }
-        Some(rank.saturating_mul(RANK_SCALE) + (RANK_SCALE - 1 - penalty))
+        let rank = rank.saturating_mul(RANK_SCALE) + (RANK_SCALE - 1 - penalty);
+
+        let mut state = Vec::new();
+        let mut push = |part: Vec<u64>| {
+            state.push(part.len() as u64);
+            state.extend(part);
+        };
+        push(states.include.get(index)?.state(alt, include_subject));
+        for (i, p) in self.exclude.iter().enumerate() {
+            let subject = pattern_subject(p, &abs, &rel);
+            push(states.exclude.get(i)?.state(None, subject));
+        }
+        Some(crate::fsx::RouteFilter::new(rank, state))
     }
 
     fn subject(&self, path: &Path) -> Option<(String, Option<String>)> {
@@ -1082,6 +1196,13 @@ impl DiscoveryMatcher<'_> {
 /// Ranks a directory prefix using the regex's literal leading path segments;
 /// case-insensitive patterns compare lowercase segments.
 fn regex_prefix_rank(source: &str, flags: &str, subject: &str) -> Option<usize> {
+    regex_alternatives(source)
+        .into_iter()
+        .filter_map(|alt| regex_alternative_rank(alt, flags, subject))
+        .max()
+}
+
+fn regex_alternative_rank(source: &str, flags: &str, subject: &str) -> Option<usize> {
     let (anchored, mut literals, partial_tail) = regex_literal_segments(source);
     if literals.is_empty() {
         return Some(0);
@@ -1106,6 +1227,36 @@ fn regex_prefix_rank(source: &str, flags: &str, subject: &str) -> Option<usize> 
         format!("**/{body}/**")
     };
     crate::pattern::prefix_rank(&pattern, subject).or_else(|| (!anchored).then_some(0))
+}
+
+/// Splits `source` at top-level `|` alternatives, keeping groups, character
+/// classes and escapes intact.
+fn regex_alternatives(source: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut in_class = false;
+    let mut escaped = false;
+    for (i, c) in source.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' => escaped = true,
+            '[' if !in_class => in_class = true,
+            ']' if in_class => in_class = false,
+            '(' if !in_class => depth += 1,
+            ')' if !in_class => depth = depth.saturating_sub(1),
+            '|' if !in_class && depth == 0 => {
+                out.push(&source[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&source[start..]);
+    out
 }
 
 fn regex_literal_segments(source: &str) -> (bool, Vec<String>, bool) {
@@ -1639,6 +1790,53 @@ mod tests {
         );
     }
 
+    /// A filename-specific regex exclusion can match one alias route's files
+    /// and not another's even when the directory rank is the same. Recovery
+    /// must not let the excluded route memoize the shared canonical directory
+    /// for the accepted route.
+    #[test]
+    fn enumerate_keeps_third_alias_with_filename_regex_exclusions() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob("**/*.test.ts".into())],
+            exclude: vec![
+                TestPattern::Regex(JsRegex::new("/a/", "")),
+                TestPattern::Regex(JsRegex::new(r"a[0-5]/.*foo\.test\.ts$", "")),
+            ],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
     #[test]
     fn any_test_uses_include_aware_alias_recovery() {
         let t = tempfile::tempdir().unwrap();
@@ -1757,6 +1955,51 @@ mod tests {
             r"^{}/src/b/thir\w/.*\.test\.ts$",
             regex_escape(root.to_string_lossy().as_ref())
         );
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Regex(JsRegex::new(&pattern, ""))],
+            absolute: true,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    /// An anchored regex include with top-level alternatives must not treat
+    /// only the first alternative's literal prefix as mandatory: the second
+    /// alternative can match the accepted route even when the first cannot.
+    #[test]
+    fn enumerate_keeps_anchored_regex_alternative_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let escaped = regex_escape(root.to_string_lossy().as_ref());
+        let pattern = format!("^{escaped}/unused/|^{escaped}/src/b/third/");
         let d = TestDiscovery {
             roots: vec![root.join("src")],
             glob_base: Some(root.clone()),

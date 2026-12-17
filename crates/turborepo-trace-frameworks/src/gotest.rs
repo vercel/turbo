@@ -115,6 +115,43 @@ fn walk_go_dirs(root: &Path, f: &mut dyn FnMut(&Path) -> bool) {
     go(root, 0, f);
 }
 
+/// Collects `testdata` entries up to [`MAX_TESTDATA`] and counts the overflow.
+/// Once the entry cap is reached the deduplication set is no longer grown: no
+/// further path can become an entry, so retaining it would only copy a large
+/// fixture tree's path set.
+struct TestdataEntries<'a> {
+    out: &'a mut Vec<InputRef>,
+    seen: std::collections::HashSet<PathBuf>,
+    count: usize,
+    truncated: bool,
+}
+
+impl TestdataEntries<'_> {
+    fn new(out: &mut Vec<InputRef>) -> TestdataEntries<'_> {
+        TestdataEntries {
+            out,
+            seen: std::collections::HashSet::new(),
+            count: 0,
+            truncated: false,
+        }
+    }
+
+    fn visit(&mut self, p: &Path) {
+        if self.count < MAX_TESTDATA {
+            if !self.seen.insert(p.to_path_buf()) {
+                return;
+            }
+            self.out.push(InputRef {
+                role: InputRole::TestData,
+                target: Target::Path(p.to_path_buf()),
+            });
+        } else {
+            self.truncated = true;
+        }
+        self.count += 1;
+    }
+}
+
 impl GoTest {
     /// The build context tests are selected for: the host, every target
     /// included.
@@ -285,27 +322,14 @@ impl Framework for GoTest {
         // testdata/**.
         let td = dir.join("testdata");
         if td.fx_is_dir() {
-            let mut n = 0usize;
-            let mut truncated = false;
-            let mut seen = std::collections::HashSet::new();
-            let mut visit = |p: &Path| {
-                if !seen.insert(p.to_path_buf()) {
-                    return;
+            let (n, truncated) = {
+                let mut entries = TestdataEntries::new(&mut out.entries);
+                if !fsx::walk_files(&td, &mut |p| entries.visit(p)) {
+                    fsx::walk_real_files(&td, &mut |p| entries.visit(p));
+                    entries.truncated = true;
                 }
-                if n < MAX_TESTDATA {
-                    out.entries.push(InputRef {
-                        role: InputRole::TestData,
-                        target: Target::Path(p.to_path_buf()),
-                    });
-                } else {
-                    truncated = true;
-                }
-                n += 1;
+                (entries.count, entries.truncated)
             };
-            if !fsx::walk_files(&td, &mut visit) {
-                fsx::walk_real_files(&td, &mut visit);
-                truncated = true;
-            }
             if truncated {
                 out.uncertainties.push(FrameworkUncertainty {
                     kind: UncertaintyKind::PatternTooBroad,
@@ -472,6 +496,30 @@ mod tests {
             &SimpleResolver::default(),
         );
         assert_eq!(ti.probes, [root.join("testdata")]);
+    }
+
+    #[test]
+    fn testdata_entries_bound_dedup_after_the_cap() {
+        let mut out = Vec::new();
+        let mut entries = TestdataEntries::new(&mut out);
+        // Duplicates under the cap are not listed twice.
+        entries.visit(Path::new("/t/duplicate"));
+        entries.visit(Path::new("/t/duplicate"));
+        assert_eq!(entries.out.len(), 1);
+        assert_eq!(entries.count, 1);
+        for i in 1..MAX_TESTDATA {
+            entries.visit(Path::new(&format!("/t/f{i}")));
+        }
+        assert_eq!(entries.out.len(), MAX_TESTDATA);
+        assert_eq!(entries.seen.len(), MAX_TESTDATA);
+        assert!(!entries.truncated);
+        for i in 0..10 {
+            entries.visit(Path::new(&format!("/t/overflow{i}")));
+        }
+        assert_eq!(entries.out.len(), MAX_TESTDATA);
+        assert!(entries.truncated);
+        assert_eq!(entries.seen.len(), MAX_TESTDATA);
+        assert_eq!(entries.count, MAX_TESTDATA + 10);
     }
 
     #[test]
