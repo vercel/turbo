@@ -17,7 +17,11 @@
 //! The [`NxCli`] recognizer turns `nx run web:build`, `nx build web`, `nx
 //! run-many -t test` and `nx affected -t lint` into dependencies.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 
 use serde_json::{Map, Value};
 use turborepo_trace_core::UncertaintyKind;
@@ -398,6 +402,60 @@ fn q(p: &Path) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// How many named-input steps one target may expand. A repeated reference is
+/// memoized and does not spend another step. Past the budget the rest of the
+/// expansion is the project directory.
+const MAX_NAMED_STEPS: usize = 1024;
+
+fn empty_named() -> &'static Map<String, Value> {
+    static EMPTY: OnceLock<Map<String, Value>> = OnceLock::new();
+    EMPTY.get_or_init(Map::new)
+}
+
+/// One target's named-input walk. `seen` memoizes a finished or in-progress
+/// `(project, name)`. `stack` is the names on the current path, so a cycle is
+/// distinct from a repeated reference.
+struct NamedExpand<'a> {
+    global: &'a Map<String, Value>,
+    seen: BTreeSet<(PathBuf, String)>,
+    stack: Vec<(PathBuf, String)>,
+    remaining: usize,
+    reported: bool,
+}
+
+impl<'a> NamedExpand<'a> {
+    fn new(global: Option<&'a Map<String, Value>>) -> NamedExpand<'a> {
+        Self {
+            global: global.unwrap_or(empty_named()),
+            seen: BTreeSet::new(),
+            stack: Vec::new(),
+            remaining: MAX_NAMED_STEPS,
+            reported: false,
+        }
+    }
+
+    fn take(&mut self) -> bool {
+        if self.remaining == 0 {
+            false
+        } else {
+            self.remaining -= 1;
+            true
+        }
+    }
+
+    fn spent(&self) -> bool {
+        self.remaining == 0
+    }
+}
+
+fn named_fallback(exp: &mut NamedExpand<'_>, spec: &mut TaskSpec, p: &Project, detail: &str) {
+    if !exp.reported {
+        exp.reported = true;
+        spec.uncertain(UncertaintyKind::PatternTooBroad, detail.to_string());
+    }
+    spec.membership(p.dir.clone(), "**", detail);
+}
+
 /// Resolves one `inputs` entry into `spec`.
 #[allow(clippy::too_many_arguments)]
 fn add_input(
@@ -407,21 +465,30 @@ fn add_input(
     input: &Value,
     spec: &mut TaskSpec,
     negations: &mut Vec<(PathBuf, String)>,
-    depth: usize,
+    exp: &mut NamedExpand<'_>,
 ) {
-    if depth > 8 {
+    if !exp.take() {
+        named_fallback(
+            exp,
+            spec,
+            p,
+            "nx named input expansion over the recognition budget",
+        );
         return;
     }
     match input {
         Value::String(s) => {
             if let Some(n) = s.strip_prefix('^') {
                 for d in deps {
-                    add_named(ws, d, &[], n, spec, negations, depth + 1);
+                    add_named(ws, d, &[], n, spec, negations, exp);
+                    if exp.spent() {
+                        break;
+                    }
                 }
             } else if s.contains('{') || s.contains('/') || s.contains('*') || s.starts_with('!') {
                 fileset(ws, p, s, spec, negations);
             } else {
-                add_named(ws, p, deps, s, spec, negations, depth + 1);
+                add_named(ws, p, deps, s, spec, negations, exp);
             }
         }
         Value::Object(o) => {
@@ -442,10 +509,13 @@ fn add_input(
                     || o.get("projects").and_then(Value::as_str) == Some("dependencies");
                 if to_deps {
                     for d in deps {
-                        add_named(ws, d, &[], n, spec, negations, depth + 1);
+                        add_named(ws, d, &[], n, spec, negations, exp);
+                        if exp.spent() {
+                            break;
+                        }
                     }
                 } else {
-                    add_named(ws, p, deps, n, spec, negations, depth + 1);
+                    add_named(ws, p, deps, n, spec, negations, exp);
                 }
             }
         }
@@ -454,7 +524,8 @@ fn add_input(
 }
 
 /// Resolves named input `name` in project `p` (project `namedInputs`, else
-/// `nx.json`). An undefined `default` is the whole project.
+/// `nx.json`). An undefined `default` is the whole project. A cycle or a spent
+/// budget keeps that project directory and records an uncertainty.
 fn add_named(
     ws: &Ws<'_>,
     p: &Project,
@@ -462,18 +533,33 @@ fn add_named(
     name: &str,
     spec: &mut TaskSpec,
     negations: &mut Vec<(PathBuf, String)>,
-    depth: usize,
+    exp: &mut NamedExpand<'_>,
 ) {
-    let global = obj(ws.nx_json.get("namedInputs"));
-    let def = p
-        .named_inputs
-        .get(name)
-        .or_else(|| global.get(name))
-        .cloned();
-    match def {
+    let key = (p.dir.clone(), name.to_string());
+    if exp.stack.iter().any(|k| k == &key) {
+        named_fallback(exp, spec, p, &format!("nx named input `{name}` is cyclic"));
+        return;
+    }
+    if !exp.seen.insert(key.clone()) {
+        return;
+    }
+    if !exp.take() {
+        named_fallback(
+            exp,
+            spec,
+            p,
+            "nx named input expansion over the recognition budget",
+        );
+        return;
+    }
+    exp.stack.push(key);
+    match p.named_inputs.get(name).or_else(|| exp.global.get(name)) {
         Some(Value::Array(items)) => {
-            for i in &items {
-                add_input(ws, p, deps, i, spec, negations, depth + 1);
+            for i in items {
+                add_input(ws, p, deps, i, spec, negations, exp);
+                if exp.spent() {
+                    break;
+                }
             }
         }
         _ => {
@@ -482,6 +568,7 @@ fn add_named(
             spec.membership(p.dir.clone(), "**", format!("nx input `{name}`"));
         }
     }
+    exp.stack.pop();
 }
 
 /// A fileset pattern.
@@ -608,12 +695,18 @@ fn target(
             }
         }
     }
-    // Declared inputs.
+    // Declared inputs. One walk for this target, shared with the `default`
+    // fallback below.
     let mut negations = Vec::new();
+    let global_named = ws.nx_json.get("namedInputs").and_then(Value::as_object);
+    let mut named = NamedExpand::new(global_named);
     let declared = def.get("inputs").and_then(Value::as_array).cloned();
     if let Some(inputs) = &declared {
         for i in inputs {
-            add_input(ws, p, deps, i, spec, &mut negations, 0);
+            add_input(ws, p, deps, i, spec, &mut negations, &mut named);
+            if named.spent() {
+                break;
+            }
         }
     }
     // The executor.
@@ -881,9 +974,8 @@ fn target(
                 format!("nx executor `{other}`"),
             );
             if declared.is_none() {
-                let global = obj(ws.nx_json.get("namedInputs"));
-                if p.named_inputs.contains_key("default") || global.contains_key("default") {
-                    add_named(ws, p, deps, "default", spec, &mut negations, 0);
+                if p.named_inputs.contains_key("default") || named.global.contains_key("default") {
+                    add_named(ws, p, deps, "default", spec, &mut negations, &mut named);
                 } else {
                     spec.membership(p.dir.clone(), "**", format!("nx executor `{other}`"));
                 }
@@ -1171,5 +1263,89 @@ mod tests {
         );
         // JSON in a command is left alone.
         assert!(interpolate("echo '{\"a\": 1}'", &p, r, &o, true).1);
+    }
+
+    fn project(dir: &str) -> Project {
+        Project {
+            name: "web".into(),
+            dir: PathBuf::from(dir),
+            file: PathBuf::from(dir).join("project.json"),
+            targets: Map::new(),
+            named_inputs: Map::new(),
+            implicit_deps: Vec::new(),
+            scripts: Vec::new(),
+        }
+    }
+
+    fn expand(nx_json: Value, input: &str) -> TaskSpec {
+        let root = Path::new("/r");
+        let ws = Ws {
+            root,
+            nx_json,
+            nx_file: root.join("nx.json"),
+        };
+        let p = project("/r/apps/web");
+        let mut spec = TaskSpec::default();
+        let mut negations = Vec::new();
+        let global = ws.nx_json.get("namedInputs").and_then(Value::as_object);
+        let mut exp = NamedExpand::new(global);
+        add_input(
+            &ws,
+            &p,
+            &[],
+            &Value::String(input.into()),
+            &mut spec,
+            &mut negations,
+            &mut exp,
+        );
+        spec
+    }
+
+    #[test]
+    fn repeated_named_input_keeps_the_fileset() {
+        let spec = expand(
+            serde_json::json!({
+                "namedInputs": {
+                    "default": ["src", "src"],
+                    "src": ["{projectRoot}/src/**/*.ts"]
+                }
+            }),
+            "default",
+        );
+        assert!(spec.uncertainties.is_empty(), "{:?}", spec.uncertainties);
+        assert!(
+            spec.memberships
+                .iter()
+                .any(|m| { m.dir == Path::new("/r/apps/web/src") && m.pattern == "**/*.ts" }),
+            "{:?}",
+            spec.memberships
+        );
+    }
+
+    #[test]
+    fn cyclic_named_input_keeps_the_project() {
+        let spec = expand(
+            serde_json::json!({
+                "namedInputs": {
+                    "default": ["loop"],
+                    "loop": ["default"]
+                }
+            }),
+            "default",
+        );
+        assert!(
+            spec.uncertainties
+                .iter()
+                .any(|u| u.detail.contains("cyclic")),
+            "{:?}",
+            spec.uncertainties
+        );
+        assert!(
+            spec.memberships
+                .iter()
+                .any(|m| { m.dir == Path::new("/r/apps/web") && m.pattern == "**" }),
+            "{:?}",
+            spec.memberships
+        );
     }
 }

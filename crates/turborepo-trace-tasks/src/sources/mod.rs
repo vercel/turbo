@@ -42,7 +42,7 @@ pub mod tox;
 pub mod turbo;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -356,21 +356,22 @@ impl Workspace {
         let (exclude, include): (Vec<_>, Vec<_>) =
             patterns.iter().partition(|p| p.starts_with('!'));
         let exclude: Vec<String> = exclude.iter().map(|p| norm_rel(&p[1..])).collect();
+        let include: Vec<String> = include.iter().map(|p| norm_rel(p)).collect();
         let mut rels = Vec::new();
-        for pat in include {
-            let pat = norm_rel(pat);
-            let (prefix, _) = crate::glob::split_static_prefix(&pat);
+        let mut truncated = false;
+        for pat in &include {
+            let (prefix, _) = crate::glob::split_static_prefix(pat);
             let base = if prefix.is_empty() {
                 root.to_path_buf()
             } else {
                 root.join(prefix)
             };
-            fsx::walk_dirs(&base, &mut |d| {
+            truncated |= !fsx::walk_dirs(&base, &mut |d| {
                 let Ok(rel) = d.strip_prefix(root) else {
                     return;
                 };
                 let rel = rel.to_string_lossy().replace('\\', "/");
-                if rel.is_empty() || !crate::glob::matches(&pat, &rel) {
+                if rel.is_empty() || !crate::glob::matches(pat, &rel) {
                     return;
                 }
                 if exclude.iter().any(|e| crate::glob::matches(e, &rel)) {
@@ -381,6 +382,66 @@ impl Workspace {
                 }
             });
         }
+        if truncated {
+            // A bounded walk could not finish replaying alias paths. Walk again
+            // with one canonical directory visit per link, pruning universally
+            // excluded prefixes, so the workspace patterns still select
+            // alias-only packages without admitting excluded fixtures.
+            for pat in &include {
+                for expanded in crate::glob::expand_braces(pat) {
+                    let pat = expanded.as_str();
+                    let (prefix, _) = crate::glob::split_static_prefix(pat);
+                    let base = if prefix.is_empty() {
+                        root.to_path_buf()
+                    } else {
+                        root.join(prefix)
+                    };
+                    let mut visit = |d: &Path| {
+                        let Ok(rel) = d.strip_prefix(root) else {
+                            return;
+                        };
+                        let rel = rel.to_string_lossy().replace('\\', "/");
+                        if rel.is_empty()
+                            || !crate::glob::matches(pat, &rel)
+                            || exclude.iter().any(|e| crate::glob::matches(e, &rel))
+                        {
+                            return;
+                        }
+                        if fsx::is_file(&d.join("package.json")) {
+                            rels.push(rel);
+                        }
+                    };
+                    let mut prune = |d: &Path| {
+                        let Ok(rel) = d.strip_prefix(root) else {
+                            return false;
+                        };
+                        let rel = rel.to_string_lossy().replace('\\', "/");
+                        if rel.is_empty() {
+                            return false;
+                        }
+                        let probe = format!("{rel}/x");
+                        exclude.iter().any(|e| {
+                            (e == "**" || e.ends_with("/**")) && crate::glob::matches(e, &probe)
+                        })
+                    };
+                    let mut rank = |d: &Path| {
+                        let Ok(rel) = d.strip_prefix(root) else {
+                            return Some(0);
+                        };
+                        let rel = rel.to_string_lossy().replace('\\', "/");
+                        crate::glob::prefix_rank(pat, &rel).map(|rank| {
+                            let partial_exclude = exclude
+                                .iter()
+                                .any(|e| crate::glob::prefix_rank(e, &rel).is_some());
+                            rank.saturating_mul(2) + usize::from(!partial_exclude)
+                        })
+                    };
+                    fsx::walk_dirs_dedup(&base, &mut prune, &mut rank, &mut visit);
+                }
+            }
+        }
+        rels.sort();
+        rels.dedup();
         Workspace::from_roots(root, rels)
     }
 
@@ -497,6 +558,19 @@ pub struct SourceCx<'a> {
     pub package: &'a Package,
 }
 
+/// Directories one package discovery walk may enter.
+const MAX_DISCOVERY_DIRS: usize = 4_096;
+/// Files one package discovery walk may retain.
+const MAX_DISCOVERY_FILES: usize = 20_000;
+
+#[derive(Default)]
+struct DiscoveryWalk {
+    dirs: usize,
+    files: usize,
+    seen: HashSet<PathBuf>,
+    incomplete: bool,
+}
+
 impl SourceCx<'_> {
     /// Whether `dir` (absolute) belongs to this package rather than a nested
     /// one.
@@ -510,10 +584,23 @@ impl SourceCx<'_> {
     /// `node_modules`, `.git`, ...) for which `pred(file name)` holds,
     /// sorted. Walks at most `max_depth` levels.
     pub fn find_files(&self, max_depth: usize, pred: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
+        self.find_files_capped(max_depth, pred).0
+    }
+
+    /// [`find_files`] plus whether the walk stopped early. A depth limit alone
+    /// does not bound symlink aliases, so the walk also visits each canonical
+    /// directory once and stops at a shared file and directory budget. The
+    /// flag is the conservative signal that the result may be missing files.
+    pub fn find_files_capped(
+        &self,
+        max_depth: usize,
+        pred: &dyn Fn(&str) -> bool,
+    ) -> (Vec<PathBuf>, bool) {
         let mut out = Vec::new();
-        self.find_in(&self.package.dir, 0, max_depth, pred, &mut out);
+        let mut walk = DiscoveryWalk::default();
+        self.find_in(&self.package.dir, 0, max_depth, pred, &mut walk, &mut out);
         out.sort();
-        out
+        (out, walk.incomplete)
     }
 
     fn find_in(
@@ -522,14 +609,28 @@ impl SourceCx<'_> {
         depth: usize,
         max: usize,
         pred: &dyn Fn(&str) -> bool,
+        walk: &mut DiscoveryWalk,
         out: &mut Vec<PathBuf>,
     ) {
-        let Some(entries) = fsx::read_dir(dir) else {
+        if walk.incomplete {
+            return;
+        }
+        if !walk.seen.insert(fsx::normalize(dir)) {
+            return;
+        }
+        walk.dirs += 1;
+        if walk.dirs > MAX_DISCOVERY_DIRS {
+            walk.incomplete = true;
+            return;
+        }
+        let Some(entries) = fsx::read_dir_links(dir) else {
             return;
         };
-        for (p, is_dir) in entries {
+        for (p, is_dir, is_link) in entries {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if is_dir {
+                // A directory symlink is entered only through its canonical
+                // identity, and only once. Alias fan-out does not multiply visits.
                 if depth < max
                     && !fsx::skip_dir(name)
                     && name != "dist"
@@ -537,9 +638,22 @@ impl SourceCx<'_> {
                     && name != "target"
                     && self.owns(&p)
                 {
-                    self.find_in(&p, depth + 1, max, pred, out);
+                    if is_link {
+                        let canon = fsx::dir_identity(&p);
+                        if !self.owns(&canon) || walk.seen.contains(&fsx::normalize(&canon)) {
+                            continue;
+                        }
+                        self.find_in(&canon, depth + 1, max, pred, walk, out);
+                    } else {
+                        self.find_in(&p, depth + 1, max, pred, walk, out);
+                    }
                 }
             } else if pred(name) {
+                if walk.files >= MAX_DISCOVERY_FILES {
+                    walk.incomplete = true;
+                    return;
+                }
+                walk.files += 1;
                 out.push(p);
             }
         }
