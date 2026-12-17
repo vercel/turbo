@@ -14,7 +14,7 @@ related:
 
 Turborepo speeds up builds, lints, tests, and any other tasks that you need to do in your Continuous Integration pipelines. Through parallelization and [Remote Caching](/docs/core-concepts/remote-caching), Turborepo makes your CI dramatically faster.
 
-For examples of how to connect your CI vendor to Remote Cache and run tasks, visit our [CI guides](/docs/guides/ci-vendors).
+For zero-config CI built directly on your Turborepo Task Graph and Remote Cache, see [Vercel CI](https://vercel.com/docs/ci) (or our [Vercel CI guide](/docs/guides/ci-vendors/vercel)). For examples of how to connect other CI vendors to Remote Cache and run tasks, visit our [CI guides](/docs/guides/ci-vendors).
 
 ## Enabling Remote Caching
 
@@ -28,7 +28,7 @@ To enable Remote Caching for your CI, setup the environment variables for Turbor
 When you run tasks through `turbo`, your CI will be able to hit cache, speeding up your pipelines.
 
 <Callout type="info" title="Remote Cache hosting">
-Vercel's built-in CI/CD is automatically connected to your managed Vercel Remote Cache with zero configuration. To retrieve a token for connecting your other CI vendors to Vercel Remote Cache, visit the [Vercel Remote Cache documentation](https://vercel.com/docs/monorepos/remote-caching#use-remote-caching-from-external-ci/cd).
+[Vercel CI](https://vercel.com/docs/ci) and Vercel's built-in deployments are automatically connected to your managed Vercel Remote Cache with zero configuration. To retrieve a token for connecting your other CI vendors to Vercel Remote Cache, visit the [Vercel Remote Cache documentation](https://vercel.com/docs/monorepos/remote-caching#use-remote-caching-from-external-ci/cd).
 
 For self-hosted Remote Cache options, visit [Turborepo's Remote Cache documentation](/docs/core-concepts/remote-caching#remote-cache-api).
 
