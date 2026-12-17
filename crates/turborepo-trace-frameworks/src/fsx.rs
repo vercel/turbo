@@ -1285,37 +1285,97 @@ pub fn walk_real_dirs(root: &Path, f: &mut dyn FnMut(&Path)) {
     go(root, 0, f);
 }
 
+/// How a deduplicated recovery walk's filters see a directory path: its
+/// traversal priority `rank` and an exact `state` key for the route's filter
+/// state.
+///
+/// Two routes to one canonical directory are deduplicated only when their
+/// filter states agree. A scalar rank alone is not enough: an excluded route
+/// and an accepted route can have the same rank while an include or exclude
+/// pattern treats their descendant paths differently (a filename-specific
+/// regex exclusion, for example). Intersecting their state keys preserves
+/// both routes while still collapsing routes the filters cannot tell apart.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RouteFilter {
+    /// A route revisits a canonical directory and filter state only when its
+    /// rank is higher than the rank already walked.
+    pub rank: usize,
+    /// The exact filter state of the route's path.
+    pub state: Vec<u64>,
+}
+
+impl RouteFilter {
+    /// A route with an explicit rank and filter state.
+    pub fn new(rank: usize, state: Vec<u64>) -> Self {
+        Self { rank, state }
+    }
+
+    /// A route whose filters do not depend on the path beyond the rank.
+    pub fn rank_only(rank: usize) -> Self {
+        Self {
+            rank,
+            state: Vec::new(),
+        }
+    }
+}
+
+type RouteKey = (PathBuf, Vec<u64>);
+type RoutePoint = (usize, usize);
+
+/// Routes a deduplicated recovery walk has already walked, per canonical
+/// directory and filter state. Each key keeps its non-dominated `(rank, depth)`
+/// pairs: a route is skipped only when an earlier route had at least as good a
+/// rank and no more depth (leaving at least as much remaining depth). A deeper
+/// visit therefore cannot suppress a later shallower route that can still
+/// reach descendants past [`MAX_DEPTH`].
+#[derive(Default)]
+struct SeenRoutes {
+    routes: std::collections::HashMap<RouteKey, Vec<RoutePoint>>,
+}
+
+impl SeenRoutes {
+    fn admit(&mut self, key: RouteKey, rank: usize, depth: usize) -> bool {
+        let routes = self.routes.entry(key).or_default();
+        if routes
+            .iter()
+            .any(|&(prev_rank, prev_depth)| prev_rank >= rank && prev_depth <= depth)
+        {
+            return false;
+        }
+        routes.retain(|&(prev_rank, prev_depth)| !(rank >= prev_rank && depth <= prev_depth));
+        routes.push((rank, depth));
+        true
+    }
+}
+
 /// Calls `f` for every file under `root`, following directory links once per
-/// canonical directory, skipping [`skip_dir`]s and directories `prune` rejects.
-/// Bounded by the real tree; used as a conservative fallback when a bounded
-/// walk exhausts its replay budget.
+/// canonical directory and filter state, skipping [`skip_dir`]s and
+/// directories `prune` rejects. Bounded by the real tree; used as a
+/// conservative fallback when a bounded walk exhausts its replay budget.
 pub fn walk_files_dedup(
     root: &Path,
     prune: &mut dyn FnMut(&Path) -> bool,
-    rank: &mut dyn FnMut(&Path) -> Option<usize>,
+    filter: &mut dyn FnMut(&Path) -> Option<RouteFilter>,
     f: &mut dyn FnMut(&Path),
 ) {
     fn go(
         dir: &Path,
         depth: usize,
-        seen: &mut std::collections::HashMap<PathBuf, usize>,
+        seen: &mut SeenRoutes,
         prune: &mut dyn FnMut(&Path) -> bool,
-        rank: &mut dyn FnMut(&Path) -> Option<usize>,
+        filter: &mut dyn FnMut(&Path) -> Option<RouteFilter>,
         f: &mut dyn FnMut(&Path),
     ) {
         if depth > MAX_DEPTH {
             return;
         }
-        let Some(rk) = rank(dir) else {
+        let Some(RouteFilter { rank: rk, state }) = filter(dir) else {
             return;
         };
-        let real = real_dir(dir);
-        if let Some(prev) = seen.get(&real)
-            && *prev >= rk
-        {
+        let key = (real_dir(dir), state);
+        if !seen.admit(key, rk, depth) {
             return;
         }
-        seen.insert(real, rk);
         let Some(entries) = entries(dir) else {
             return;
         };
@@ -1324,7 +1384,7 @@ pub fn walk_files_dedup(
                 if skip_dir(&name_of(&e.path)) || prune(&e.path) {
                     continue;
                 }
-                go(&e.path, depth + 1, seen, prune, rank, f);
+                go(&e.path, depth + 1, seen, prune, filter, f);
             } else {
                 f(&e.path);
             }
@@ -1334,48 +1394,46 @@ pub fn walk_files_dedup(
         return;
     }
     listed(root, "**");
-    let mut seen = std::collections::HashMap::new();
-    go(root, 0, &mut seen, prune, rank, f);
+    let mut seen = SeenRoutes::default();
+    go(root, 0, &mut seen, prune, filter, f);
 }
 
 /// Calls `f` for every directory under `root` (including `root`), following
-/// directory links once per canonical directory, skipping [`skip_dir`]s and
-/// directories `prune` rejects. Bounded by the real tree; used as a
-/// conservative fallback when a bounded walk exhausts its replay budget.
+/// directory links once per canonical directory and filter state, skipping
+/// [`skip_dir`]s and directories `prune` rejects. Bounded by the real tree;
+/// used as a conservative fallback when a bounded walk exhausts its replay
+/// budget.
 pub fn walk_dirs_dedup(
     root: &Path,
     prune: &mut dyn FnMut(&Path) -> bool,
-    rank: &mut dyn FnMut(&Path) -> Option<usize>,
+    filter: &mut dyn FnMut(&Path) -> Option<RouteFilter>,
     f: &mut dyn FnMut(&Path),
 ) {
     fn go(
         dir: &Path,
         depth: usize,
-        seen: &mut std::collections::HashMap<PathBuf, usize>,
+        seen: &mut SeenRoutes,
         prune: &mut dyn FnMut(&Path) -> bool,
-        rank: &mut dyn FnMut(&Path) -> Option<usize>,
+        filter: &mut dyn FnMut(&Path) -> Option<RouteFilter>,
         f: &mut dyn FnMut(&Path),
     ) {
         if depth > MAX_DEPTH {
             return;
         }
-        let Some(rk) = rank(dir) else {
+        let Some(RouteFilter { rank: rk, state }) = filter(dir) else {
             return;
         };
-        let real = real_dir(dir);
-        if let Some(prev) = seen.get(&real)
-            && *prev >= rk
-        {
+        let key = (real_dir(dir), state);
+        if !seen.admit(key, rk, depth) {
             return;
         }
-        seen.insert(real, rk);
         f(dir);
         let Some(entries) = entries(dir) else {
             return;
         };
         for e in entries {
             if e.dir && !skip_dir(&name_of(&e.path)) && !prune(&e.path) {
-                go(&e.path, depth + 1, seen, prune, rank, f);
+                go(&e.path, depth + 1, seen, prune, filter, f);
             }
         }
     }
@@ -1383,8 +1441,8 @@ pub fn walk_dirs_dedup(
         return;
     }
     listed(root, "**");
-    let mut seen = std::collections::HashMap::new();
-    go(root, 0, &mut seen, prune, rank, f);
+    let mut seen = SeenRoutes::default();
+    go(root, 0, &mut seen, prune, filter, f);
 }
 
 /// Calls `f` for every real file under `root` without following symbolic links

@@ -841,7 +841,12 @@ fn public_files(build: &NextBuild) -> (BTreeMap<String, String>, bool) {
     };
     let complete = crate::fsx::walk_files(&dir, &mut visit);
     if !complete {
-        crate::fsx::walk_files_dedup(&dir, &mut |_| false, &mut |_| Some(0), &mut visit);
+        crate::fsx::walk_files_dedup(
+            &dir,
+            &mut |_| false,
+            &mut |_| Some(crate::fsx::RouteFilter::rank_only(0)),
+            &mut visit,
+        );
     }
     (out, complete)
 }
