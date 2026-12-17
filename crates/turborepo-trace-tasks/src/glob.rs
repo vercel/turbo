@@ -258,8 +258,8 @@ pub fn expand_braces_limited(p: &str) -> BraceExpand {
 /// A pattern that matches every alternative of `p`, and possibly more.
 ///
 /// A brace group whose alternatives stay in one path segment becomes `*`. A
-/// group that contains `/`, or a `{` with no match, becomes `**`. An escaped
-/// brace is not a group.
+/// group that can cross `/` (including `**`) needs a recursive cover. An
+/// escaped brace is not a group.
 pub fn brace_cover(p: &str) -> String {
     if p.len() > MAX_BRACE_BYTES || p.bytes().filter(|&c| c == b'{').count() > MAX_BRACE_GROUPS {
         return "**".to_string();
@@ -289,7 +289,7 @@ pub fn brace_cover(p: &str) -> String {
                 let mut depth = 0;
                 let mut class = false;
                 let mut j = i;
-                let mut slash = false;
+                let mut recursive = false;
                 let mut closed = false;
                 while j < b.len() {
                     match b[j] {
@@ -305,7 +305,7 @@ pub fn brace_cover(p: &str) -> String {
                                 break;
                             }
                         }
-                        b'/' if !class => slash = true,
+                        b'/' | b'*' if !class => recursive = true,
                         _ => {}
                     }
                     j += 1;
@@ -313,7 +313,7 @@ pub fn brace_cover(p: &str) -> String {
                 if !closed {
                     return "**".to_string();
                 }
-                out.push_str(if slash { "**" } else { "*" });
+                out.push_str(if recursive { "**" } else { "*" });
                 i = j;
             }
             _ => {
@@ -757,6 +757,14 @@ mod tests {
             "packages/**/third/**",
             "packages/b/a0third/next/package.json"
         ));
+    }
+
+    #[test]
+    fn truncated_brace_cover_keeps_recursive_matches() {
+        let pattern = format!("{{**,{}}}.ts", vec!["a"; MAX_BRACE_ALTS].join(","));
+        assert!(expand_braces_limited(&pattern).truncated);
+        assert!(matches(&pattern, "src/nested/file.ts"));
+        assert!(matches_bounded(&pattern, "src/nested/file.ts").is_none());
     }
 
     #[test]

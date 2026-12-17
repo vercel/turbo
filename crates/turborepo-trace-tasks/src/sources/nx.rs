@@ -407,6 +407,8 @@ fn q(p: &Path) -> String {
 /// expansion is the project directory.
 const MAX_NAMED_STEPS: usize = 1024;
 
+const NAMED_BUDGET: &str = "nx named input expansion over the recognition budget";
+
 fn empty_named() -> &'static Map<String, Value> {
     static EMPTY: OnceLock<Map<String, Value>> = OnceLock::new();
     EMPTY.get_or_init(Map::new)
@@ -468,20 +470,18 @@ fn add_input(
     exp: &mut NamedExpand<'_>,
 ) {
     if !exp.take() {
-        named_fallback(
-            exp,
-            spec,
-            p,
-            "nx named input expansion over the recognition budget",
-        );
+        named_fallback(exp, spec, p, NAMED_BUDGET);
         return;
     }
     match input {
         Value::String(s) => {
             if let Some(n) = s.strip_prefix('^') {
-                for d in deps {
+                for (i, d) in deps.iter().enumerate() {
                     add_named(ws, d, &[], n, spec, negations, exp);
                     if exp.spent() {
+                        for rest in &deps[i + 1..] {
+                            named_fallback(exp, spec, rest, NAMED_BUDGET);
+                        }
                         break;
                     }
                 }
@@ -508,9 +508,12 @@ fn add_input(
                 let to_deps = o.get("dependencies").and_then(Value::as_bool) == Some(true)
                     || o.get("projects").and_then(Value::as_str) == Some("dependencies");
                 if to_deps {
-                    for d in deps {
+                    for (i, d) in deps.iter().enumerate() {
                         add_named(ws, d, &[], n, spec, negations, exp);
                         if exp.spent() {
+                            for rest in &deps[i + 1..] {
+                                named_fallback(exp, spec, rest, NAMED_BUDGET);
+                            }
                             break;
                         }
                     }
@@ -544,20 +547,18 @@ fn add_named(
         return;
     }
     if !exp.take() {
-        named_fallback(
-            exp,
-            spec,
-            p,
-            "nx named input expansion over the recognition budget",
-        );
+        named_fallback(exp, spec, p, NAMED_BUDGET);
         return;
     }
     exp.stack.push(key);
     match p.named_inputs.get(name).or_else(|| exp.global.get(name)) {
         Some(Value::Array(items)) => {
-            for i in items {
-                add_input(ws, p, deps, i, spec, negations, exp);
+            for (i, item) in items.iter().enumerate() {
+                add_input(ws, p, deps, item, spec, negations, exp);
                 if exp.spent() {
+                    if i + 1 < items.len() {
+                        named_fallback(exp, spec, p, NAMED_BUDGET);
+                    }
                     break;
                 }
             }
@@ -702,9 +703,12 @@ fn target(
     let mut named = NamedExpand::new(global_named);
     let declared = def.get("inputs").and_then(Value::as_array).cloned();
     if let Some(inputs) = &declared {
-        for i in inputs {
-            add_input(ws, p, deps, i, spec, &mut negations, &mut named);
+        for (i, input) in inputs.iter().enumerate() {
+            add_input(ws, p, deps, input, spec, &mut negations, &mut named);
             if named.spent() {
+                if i + 1 < inputs.len() {
+                    named_fallback(&mut named, spec, p, NAMED_BUDGET);
+                }
                 break;
             }
         }
@@ -1346,6 +1350,71 @@ mod tests {
                 .any(|m| { m.dir == Path::new("/r/apps/web") && m.pattern == "**" }),
             "{:?}",
             spec.memberships
+        );
+    }
+
+    fn covers_project(spec: &TaskSpec) -> bool {
+        spec.uncertainties
+            .iter()
+            .any(|u| u.detail.contains("recognition budget"))
+            && spec
+                .memberships
+                .iter()
+                .any(|m| m.dir == Path::new("/r/apps/web") && m.pattern == "**")
+    }
+
+    /// Declared filesets past the expansion budget, and a named input with the
+    /// same tail, must widen to the project instead of dropping the tail.
+    #[test]
+    fn inputs_past_the_budget_keep_the_project() {
+        let root = Path::new("/r");
+        let nx = Ws {
+            root,
+            nx_json: serde_json::json!({
+                "namedInputs": {
+                    "wide": (0..MAX_NAMED_STEPS)
+                        .map(|i| format!("{{projectRoot}}/n{i}.ts"))
+                        .chain(["{projectRoot}/important.ts".to_string()])
+                        .collect::<Vec<_>>()
+                }
+            }),
+            nx_file: root.join("nx.json"),
+        };
+        let named = expand(nx.nx_json.clone(), "wide");
+        assert!(
+            covers_project(&named),
+            "named tail dropped: {:?}",
+            named.uncertainties
+        );
+
+        let workspace = crate::sources::Workspace {
+            root: root.to_path_buf(),
+            ..crate::sources::Workspace::default()
+        };
+        let package = crate::sources::Package {
+            dir: PathBuf::from("/r/apps/web"),
+            rel: "apps/web".into(),
+            name: Some("web".into()),
+            deps: Vec::new(),
+        };
+        let cx = SourceCx {
+            workspace: &workspace,
+            package: &package,
+        };
+        let inputs: Vec<Value> = (0..MAX_NAMED_STEPS)
+            .map(|i| Value::String(format!("{{projectRoot}}/a{i}.ts")))
+            .chain([Value::String("{projectRoot}/important.ts".into())])
+            .collect();
+        let def = serde_json::json!({
+            "executor": "nx:noop",
+            "inputs": inputs,
+        });
+        let tasks = target(&nx, &cx, &project("/r/apps/web"), &[], "build", &def);
+        let spec = &tasks[0].spec;
+        assert!(
+            covers_project(spec),
+            "declared tail dropped: {:?}",
+            spec.uncertainties
         );
     }
 }
