@@ -79,10 +79,17 @@ fn escape_brace_atom(p: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() {
+        if b[i] == b'\\' {
+            // Preserve Docker wildcard escapes. An ordinary backslash is
+            // literal and must itself be escaped in the task glob.
             out.push(b'\\');
-            out.push(b[i + 1]);
-            i += 2;
+            if matches!(b.get(i + 1), Some(b'*' | b'?' | b'[' | b']' | b'\\')) {
+                i += 1;
+                out.push(b[i]);
+            } else {
+                out.push(b'\\');
+            }
+            i += 1;
             continue;
         }
         if b[i] == b'[' {

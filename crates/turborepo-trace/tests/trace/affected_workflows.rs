@@ -256,6 +256,120 @@ fn a_nested_local_action_selects_the_tests_of_the_jobs_that_use_it() {
 }
 
 #[test]
+fn a_nested_local_docker_action_copied_input_selects_the_dependent_job() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    let write = |rel: &str, s: &str| {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, s).unwrap();
+    };
+    write(".gitignore", ".turbo/trace\n");
+    write("package.json", r#"{"name":"root","private":true}"#);
+    write(
+        "actions/build/action.yml",
+        "runs:\n  using: docker\n  image: Dockerfile\n",
+    );
+    write(
+        "actions/build/Dockerfile",
+        &format!(
+            "FROM alpine\nENV PAD={}\nFROM alpine\nCOPY entrypoint.sh /entrypoint.sh\n",
+            "x".repeat(1025)
+        ),
+    );
+    write("actions/build/entrypoint.sh", "#!/bin/sh\necho hi\n");
+    write(
+        ".github/workflows/ci.yml",
+        "on: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: \
+         actions/checkout@v4\n      - uses: ./actions/build\n      - uses: ./actions/build\n",
+    );
+    git(r, &["init", "-q", "-b", "main"]);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "base"]);
+    edit(r, "actions/build/entrypoint.sh", "echo hi", "echo bye");
+    let (_, jobs) = since(r);
+    assert_eq!(jobs, ["ci.yml#build"]);
+}
+
+#[test]
+fn sibling_docker_actions_with_one_dockerfile_keep_distinct_contexts() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    let write = |rel: &str, s: &str| {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, s).unwrap();
+    };
+    write(".gitignore", ".turbo/trace\n");
+    write("package.json", r#"{"name":"root","private":true}"#);
+    write(
+        "actions/Dockerfile",
+        "FROM alpine\nCOPY check.sh /check.sh\n",
+    );
+    for name in ["a", "b"] {
+        write(
+            &format!("actions/{name}/action.yml"),
+            "runs:\n  using: docker\n  image: ../Dockerfile\n",
+        );
+        write(
+            &format!("actions/{name}/check.sh"),
+            "#!/bin/sh\necho check\n",
+        );
+    }
+    write(
+        ".github/workflows/ci.yml",
+        "on: [push]\njobs:\n  job-a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: \
+         ./actions/a\n  job-b:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: \
+         ./actions/b\n  job-both:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: \
+         ./actions/a\n      - uses: ./actions/b\n",
+    );
+    git(r, &["init", "-q", "-b", "main"]);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "base"]);
+    edit(r, "actions/a/check.sh", "echo check", "echo changed");
+    let (_, jobs) = since(r);
+    assert_eq!(jobs, ["ci.yml#job-a", "ci.yml#job-both"]);
+    git(r, &["checkout", "-q", "."]);
+    edit(r, "actions/b/check.sh", "echo check", "echo changed");
+    let (_, jobs) = since(r);
+    assert_eq!(jobs, ["ci.yml#job-b", "ci.yml#job-both"]);
+}
+
+#[test]
+fn an_onbuild_docker_action_copy_selects_the_dependent_job() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    let write = |rel: &str, s: &str| {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, s).unwrap();
+    };
+    write(".gitignore", ".turbo/trace\n");
+    write("package.json", r#"{"name":"root","private":true}"#);
+    write(
+        "actions/onbuild/action.yml",
+        "runs:\n  using: docker\n  image: Dockerfile\n",
+    );
+    write(
+        "actions/onbuild/Dockerfile",
+        "FROM alpine AS unused\nCOPY ${MISSING}/x /x\nFROM alpine AS base\nONBUILD COPY script.sh \
+         /app/script.sh\nFROM base\n",
+    );
+    write("actions/onbuild/script.sh", "#!/bin/sh\necho hi\n");
+    write(
+        ".github/workflows/ci.yml",
+        "on: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: \
+         actions/checkout@v4\n      - uses: ./actions/onbuild\n",
+    );
+    git(r, &["init", "-q", "-b", "main"]);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "base"]);
+    edit(r, "actions/onbuild/script.sh", "echo hi", "echo bye");
+    let (_, jobs) = since(r);
+    assert_eq!(jobs, ["ci.yml#build"]);
+}
+
+#[test]
 fn a_job_with_mapped_tests_only() {
     let d = repo();
     let r = d.path();
@@ -450,6 +564,42 @@ fn a_test_runner_config_named_by_a_script_selects_that_script_s_tests() {
     edit(r, "packages/b/jest.ci.config.js", "ci: true", "ci: false");
     let (tests, _) = since(r);
     assert_eq!(tests, [B]);
+}
+
+/// A job whose only test launch is a runtime-selected npm script with a
+/// literal `jest:` prefix still selects the Jest tests when the job's runner
+/// changes.
+#[test]
+fn a_computed_jest_script_selects_its_tests() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    let write = |rel: &str, s: &str| {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, s).unwrap();
+    };
+    write(".gitignore", ".turbo/trace\n");
+    write("package.json", r#"{"name":"root","private":true}"#);
+    write("jest.config.js", "module.exports = {};\n");
+    write("src/a.js", "exports.a = 1;\n");
+    write("src/a.test.js", "require('./a');\ntest('a', () => {});\n");
+    write(
+        ".github/workflows/ci.yml",
+        "on: [push]\njobs:\n  shard:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: \
+         actions/checkout@v4\n      - run: pnpm run \"jest:$SHARD\"\n",
+    );
+    git(r, &["init", "-q", "-b", "main"]);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "base"]);
+    edit(
+        r,
+        ".github/workflows/ci.yml",
+        "runs-on: ubuntu-latest",
+        "runs-on: ubuntu-24.04",
+    );
+    let (tests, jobs) = since(r);
+    assert_eq!(tests, ["src/a.test.js"]);
+    assert_eq!(jobs, ["ci.yml#shard"]);
 }
 
 #[test]
