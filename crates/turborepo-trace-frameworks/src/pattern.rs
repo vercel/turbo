@@ -778,9 +778,15 @@ fn segment_prefix_state(segments: &[Segment], rel: &[&str]) -> Vec<bool> {
 }
 
 pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
+    expand_braces_capped(pattern).0
+}
+
+/// Expands `{a,b}` alternatives up to 256 results and reports whether any
+/// alternatives were dropped.
+pub(crate) fn expand_braces_capped(pattern: &str) -> (Vec<String>, bool) {
     let b = pattern.as_bytes();
     let Some(open) = b.iter().position(|&c| c == b'{') else {
-        return vec![pattern.to_string()];
+        return (vec![pattern.to_string()], false);
     };
     let mut depth = 0;
     let mut close = None;
@@ -800,10 +806,10 @@ pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
         }
     }
     let Some(close) = close else {
-        return vec![pattern.to_string()];
+        return (vec![pattern.to_string()], false);
     };
     if commas.is_empty() {
-        return vec![pattern.to_string()];
+        return (vec![pattern.to_string()], false);
     }
     let mut starts = Vec::with_capacity(commas.len() + 1);
     starts.push(open + 1);
@@ -813,19 +819,24 @@ pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
     let prefix = &pattern[..open];
     let suffix = &pattern[close + 1..];
     let mut out = Vec::new();
+    let mut truncated = false;
     for (start, end) in starts.iter().zip(&ends) {
         if out.len() >= 256 {
+            truncated = true;
             break;
         }
         let alt = &pattern[*start..*end];
-        for expanded in expand_braces(&format!("{prefix}{alt}{suffix}")) {
+        let (rest, rest_truncated) = expand_braces_capped(&format!("{prefix}{alt}{suffix}"));
+        truncated |= rest_truncated;
+        for expanded in rest {
             if out.len() >= 256 {
+                truncated = true;
                 break;
             }
             out.push(expanded);
         }
     }
-    out
+    (out, truncated)
 }
 
 #[cfg(test)]

@@ -782,10 +782,17 @@ impl TestDiscovery {
                 // include states instead of collapsing them to a max rank.
                 for index in 0..self.include.len() {
                     let alternatives: Vec<Option<String>> = match &self.include[index] {
-                        TestPattern::Glob(glob) => crate::pattern::expand_braces(glob.as_str())
-                            .into_iter()
-                            .map(Some)
-                            .collect(),
+                        TestPattern::Glob(glob) => {
+                            let (expanded, truncated) =
+                                crate::pattern::expand_braces_capped(glob.as_str());
+                            if truncated {
+                                // Dropped alternatives can still match; use the raw
+                                // pattern's full automaton instead of only the kept ones.
+                                vec![None]
+                            } else {
+                                expanded.into_iter().map(Some).collect()
+                            }
+                        }
                         TestPattern::Regex(_) => vec![None],
                     };
                     for alt in alternatives {
@@ -819,10 +826,17 @@ impl TestDiscovery {
                 let states = FilterStates::new(&m);
                 for index in 0..self.include.len() {
                     let alternatives: Vec<Option<String>> = match &self.include[index] {
-                        TestPattern::Glob(glob) => crate::pattern::expand_braces(glob.as_str())
-                            .into_iter()
-                            .map(Some)
-                            .collect(),
+                        TestPattern::Glob(glob) => {
+                            let (expanded, truncated) =
+                                crate::pattern::expand_braces_capped(glob.as_str());
+                            if truncated {
+                                // Dropped alternatives can still match; use the raw
+                                // pattern's full automaton instead of only the kept ones.
+                                vec![None]
+                            } else {
+                                expanded.into_iter().map(Some).collect()
+                            }
+                        }
                         TestPattern::Regex(_) => vec![None],
                     };
                     for alt in alternatives {
@@ -979,16 +993,23 @@ fn subject_state(subject: &str) -> Vec<u64> {
 impl FilterPattern {
     fn include(p: &TestPattern) -> Self {
         match p {
-            TestPattern::Glob(glob) => FilterPattern::Glob(Box::new(GlobFilter {
-                raw: crate::pattern::GlobMatcher::new(glob),
-                alternatives: crate::pattern::expand_braces(glob)
-                    .into_iter()
-                    .map(|alt| {
-                        let matcher = crate::pattern::GlobMatcher::new(&alt);
-                        (alt, matcher)
-                    })
-                    .collect(),
-            })),
+            TestPattern::Glob(glob) => {
+                let (expanded, truncated) = crate::pattern::expand_braces_capped(glob);
+                FilterPattern::Glob(Box::new(GlobFilter {
+                    raw: crate::pattern::GlobMatcher::new(glob),
+                    alternatives: if truncated {
+                        Vec::new()
+                    } else {
+                        expanded
+                            .into_iter()
+                            .map(|alt| {
+                                let matcher = crate::pattern::GlobMatcher::new(&alt);
+                                (alt, matcher)
+                            })
+                            .collect()
+                    },
+                }))
+            }
             TestPattern::Regex(re) => FilterPattern::Regex(Box::new(RegexFilterState::new(re))),
         }
     }
@@ -1350,6 +1371,12 @@ impl PrefixBuilder {
         }
         self.ended_with_separator = true;
     }
+
+    fn optional_separator(&mut self) {
+        if !self.current.is_empty() {
+            self.segments.push(std::mem::take(&mut self.current));
+        }
+    }
 }
 
 fn regex_literal_segments(source: &str) -> RegexLiteralPrefix {
@@ -1373,6 +1400,7 @@ fn regex_literal_segments(source: &str) -> RegexLiteralPrefix {
         ended_with_separator: false,
     };
     let mut stopped = false;
+    let mut optional_tail = false;
     let mut chars = source.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' {
@@ -1381,10 +1409,24 @@ fn regex_literal_segments(source: &str) -> RegexLiteralPrefix {
                 break;
             };
             match next {
-                '/' => builder.separator(),
+                '/' => {
+                    if separator_optional(&mut chars) {
+                        builder.optional_separator();
+                        stopped = true;
+                        optional_tail = true;
+                        break;
+                    }
+                    builder.separator();
+                }
                 'x' | 'u' => {
                     let digits = if next == 'x' { 2 } else { 4 };
                     if consume_regex_escape_hex(&mut chars, digits) == Some(u32::from('/')) {
+                        if separator_optional(&mut chars) {
+                            builder.optional_separator();
+                            stopped = true;
+                            optional_tail = true;
+                            break;
+                        }
                         builder.separator();
                     } else {
                         builder.wildcard();
@@ -1421,6 +1463,12 @@ fn regex_literal_segments(source: &str) -> RegexLiteralPrefix {
             continue;
         }
         if c == '/' {
+            if separator_optional(&mut chars) {
+                builder.optional_separator();
+                stopped = true;
+                optional_tail = true;
+                break;
+            }
             builder.separator();
             continue;
         }
@@ -1436,7 +1484,8 @@ fn regex_literal_segments(source: &str) -> RegexLiteralPrefix {
     if !stopped && !builder.current.is_empty() {
         builder.segments.push(std::mem::take(&mut builder.current));
     }
-    let partial_tail = !stopped && !end_anchored && !builder.ended_with_separator;
+    let partial_tail =
+        optional_tail || (!stopped && !end_anchored && !builder.ended_with_separator);
     RegexLiteralPrefix {
         anchored,
         leading_separator: builder.leading.unwrap_or(false),
@@ -1495,6 +1544,33 @@ fn consume_until(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, close: ch
         if c == close {
             break;
         }
+    }
+}
+
+/// Whether the characters after a separator quantifier make that separator
+/// optional (`?`, `*`, or `{0,...}`).
+fn separator_optional(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
+    match chars.peek() {
+        Some('?') | Some('*') => true,
+        Some('{') => {
+            let mut look = chars.clone();
+            look.next();
+            let mut digits = String::new();
+            while let Some(&c) = look.peek() {
+                if c.is_ascii_digit() {
+                    digits.push(c);
+                    look.next();
+                } else {
+                    break;
+                }
+            }
+            if digits.is_empty() {
+                return false;
+            }
+            let zero = digits.chars().all(|c| c == '0');
+            zero && matches!(look.peek(), Some('}') | Some(','))
+        }
+        _ => false,
     }
 }
 
@@ -2178,6 +2254,70 @@ mod tests {
         );
     }
 
+    /// Brace alternatives dropped by the expansion cap must remain eligible
+    /// during recovery by falling back to the raw pattern's full matcher.
+    #[test]
+    fn enumerate_and_any_test_keep_dropped_brace_alternatives_in_recovery() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("foo.test.ts"), "test").unwrap();
+        turborepo_trace_core::os::symlink(".", src.join("loop")).unwrap();
+        let d = TestDiscovery {
+            roots: vec![src.clone()],
+            glob_base: Some(src.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob(
+                "{a,b,c,d,loop}/{a,b,c,d,loop}/{a,b,c,d,loop}/{a,b,c,d,loop}/*.test.ts".into(),
+            )],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &src.join("loop/loop/loop/loop/foo.test.ts")),
+            "{tests:?}"
+        );
+        assert!(crate::fsx::with_fs(&fs, || d.any_test()));
+    }
+
+    /// An optional escaped separator must not become a mandatory path segment
+    /// in the recovery prefix.
+    #[test]
+    fn enumerate_and_any_test_keep_optional_separator_in_regex_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let src = root.join("src");
+        let loopthird = src.join("loopthird");
+        std::fs::create_dir_all(loopthird.join("next")).unwrap();
+        std::fs::write(loopthird.join("next/foo.test.ts"), "test").unwrap();
+        turborepo_trace_core::os::symlink(".", src.join("loop")).unwrap();
+        let pattern = format!(
+            "^{}/loop/loop/loop/loop/loop\\/?third/",
+            regex_escape(src.to_string_lossy().as_ref())
+        );
+        let d = TestDiscovery {
+            roots: vec![src.clone()],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Regex(JsRegex::new(&pattern, ""))],
+            absolute: true,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &src.join("loop/loop/loop/loop/loopthird/next/foo.test.ts")),
+            "{tests:?}"
+        );
+        assert!(crate::fsx::with_fs(&fs, || d.any_test()));
+    }
+
     /// A hex escape encoding `/` must keep splitting recovery segments rather
     /// than becoming a wildcard that prunes the real directory.
     #[test]
@@ -2230,6 +2370,20 @@ mod tests {
             );
         }
         assert!(regex_prefix_rank(r"^/r/src/loop/\x74hird/", "", "/r/src/loop/third").is_some());
+        for pattern in [
+            r"^/r/src/loop\/?third/",
+            r"^/r/src/loop\x2f?third/",
+            r"^/r/src/loop\u002f{0,1}third/",
+        ] {
+            assert!(
+                regex_prefix_rank(pattern, "", "/r/src/loopthird").is_some(),
+                "{pattern}"
+            );
+            assert!(
+                regex_prefix_rank(pattern, "", "/r/src/loop/third").is_some(),
+                "{pattern}"
+            );
+        }
     }
 
     /// A regex literal directory containing glob metacharacters must keep
