@@ -42,7 +42,7 @@ pub mod dockerfile;
 pub mod ignore;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
@@ -73,6 +73,79 @@ pub fn recognizers() -> Vec<&'static dyn Recognizer> {
 
 /// How deep below a package root Dockerfiles and compose files are looked for.
 const MAX_DEPTH: usize = 8;
+
+/// How many Docker or compose analyses may enclose one another.
+///
+/// A `RUN docker build` of the file being analyzed, or a compose file whose
+/// Dockerfile runs `docker compose`, would otherwise recurse until the stack
+/// overflows. Indirect chains of distinct files are bounded the same way.
+const MAX_ANALYSIS_DEPTH: u32 = 8;
+
+/// How many Docker or compose analyses one outermost analysis may start.
+const MAX_ANALYSIS_WORK: u32 = 64;
+
+/// Dockerfile/context and compose files currently being analyzed on this
+/// thread.
+struct AnalysisFrame {
+    active: BTreeSet<(u8, PathBuf, PathBuf)>,
+    depth: u32,
+    work: u32,
+}
+
+thread_local! {
+    static ANALYSIS: RefCell<AnalysisFrame> = const { RefCell::new(AnalysisFrame {
+        active: BTreeSet::new(),
+        depth: 0,
+        work: 0,
+    }) };
+}
+
+/// Pops one analysis from [`ANALYSIS`]. The outermost guard clears the frame so
+/// the next Dockerfile starts with a fresh budget.
+struct AnalysisGuard {
+    key: (u8, PathBuf, PathBuf),
+    outermost: bool,
+}
+
+impl Drop for AnalysisGuard {
+    fn drop(&mut self) {
+        ANALYSIS.with(|f| {
+            let mut f = f.borrow_mut();
+            f.active.remove(&self.key);
+            f.depth = f.depth.saturating_sub(1);
+            if self.outermost {
+                f.active.clear();
+                f.depth = 0;
+                f.work = 0;
+            }
+        });
+    }
+}
+
+/// Enters an analysis of `file` at `context`. `kind` separates a Dockerfile
+/// from a compose file that share a directory.
+fn enter_analysis(kind: u8, file: &Path, context: &Path) -> Result<AnalysisGuard, &'static str> {
+    let key = (kind, fsx::normalize(file), fsx::normalize(context));
+    ANALYSIS.with(|f| {
+        let mut f = f.borrow_mut();
+        if f.active.contains(&key) {
+            return Err("reentered while already in progress");
+        }
+        if f.depth >= MAX_ANALYSIS_DEPTH || f.work >= MAX_ANALYSIS_WORK {
+            return Err("exceeded its nesting budget");
+        }
+        let outermost = f.depth == 0 && f.work == 0;
+        f.active.insert(key.clone());
+        f.depth += 1;
+        f.work += 1;
+        Ok(AnalysisGuard { key, outermost })
+    })
+}
+
+/// A compose-file analysis. A reentry or an exhausted budget is `Err`.
+fn guard_compose(file: &Path) -> Result<AnalysisGuard, &'static str> {
+    enter_analysis(1, file, file)
+}
 
 /// The listing recorded for discovery: the file names [`is_dockerfile_name`]
 /// and [`is_compose_name`] accept (a superset), at any depth.
@@ -193,6 +266,10 @@ pub struct Analysis {
     pub runs: Vec<RunReport>,
     /// The Dockerfile could not be read.
     pub missing: bool,
+    /// This call reentered an analysis already on the stack, or the shared
+    /// nesting budget was spent. Callers record an uncertainty and the whole
+    /// context instead of trusting the stages.
+    pub stopped: bool,
 }
 
 /// Build variables of a stage or the global scope, with an index of the short
@@ -668,17 +745,34 @@ fn infer_context_with_uncertainty(
         .iter()
         .map(|s| s.split('/').next().unwrap_or(s))
         .collect();
+    // A comma in a source's first segment is a literal, not a brace alternative.
+    let literal = |s: &str| {
+        let mut o = String::new();
+        for c in s.chars() {
+            if matches!(c, ',' | '{' | '}' | '\\') {
+                o.push('\\');
+            }
+            o.push(c);
+        }
+        o
+    };
     let narrow = if firsts.len() == 1 {
         firsts
             .iter()
             .next()
-            .map(|s| s.to_string())
+            .copied()
+            .map(literal)
             .unwrap_or_default()
     } else {
-        format!(
-            "{{{}}}",
-            firsts.iter().copied().collect::<Vec<_>>().join(",")
-        )
+        let mut n = String::from("{");
+        for (i, s) in firsts.iter().enumerate() {
+            if i > 0 {
+                n.push(',');
+            }
+            n.push_str(&literal(s));
+        }
+        n.push('}');
+        n
     };
     let score = |d: &Path| {
         // Only the names checked are observed (a full listing would be shared by every
@@ -742,6 +836,12 @@ pub fn analyze(
     let (ctx, inferred_uncertain) = match context {
         Some(c) => (c.to_path_buf(), false),
         None => infer_context_with_uncertainty(ws, path, &df),
+    };
+    let _guard = match enter_analysis(0, path, &ctx) {
+        Ok(g) => g,
+        Err(why) => {
+            return stopped_analysis(path, ctx, &format!("Dockerfile analysis {why}"));
+        }
     };
     let mut a = Analysis {
         dockerfile: path.to_path_buf(),
@@ -898,6 +998,25 @@ fn unknown_reason(e: &dockerfile::Substitution) -> String {
         "an expansion nested too deeply".to_string()
     } else {
         format!("an expansion past {} bytes", dockerfile::MAX_EXPANSION)
+    }
+}
+
+/// An analysis that stopped on a cycle or a nesting budget. One stage carries
+/// the uncertainty and a membership of the whole context, so a caller that
+/// merges the closure still keeps every file the build might copy.
+fn stopped_analysis(path: &Path, ctx: PathBuf, why: &str) -> Analysis {
+    let mut spec = TaskSpec::default();
+    spec.uncertain(UncertaintyKind::UnknownCommand, why);
+    spec.membership(ctx.clone(), "**", why);
+    Analysis {
+        dockerfile: path.to_path_buf(),
+        context: ctx,
+        stopped: true,
+        stages: vec![Stage {
+            spec,
+            ..Default::default()
+        }],
+        ..Default::default()
     }
 }
 
@@ -1494,11 +1613,24 @@ impl Cx<'_> {
             // An unknown container program (`pip`, `apt-get`) does not run a
             // repository task; its effects stay inside the image. Shell issues and
             // computed task references can lose a task edge, so they keep the
-            // package-level fallback.
+            // package-level fallback. A nested `docker build` / `docker compose`
+            // reads the repository: its `UnknownCommand` (a cycle or a nesting
+            // budget) and the context membership stay.
+            let dockerish = cmd.program_name().is_some_and(|n| {
+                matches!(
+                    n,
+                    "docker"
+                        | "podman"
+                        | "nerdctl"
+                        | "docker-compose"
+                        | "podman-compose"
+                        | "buildah"
+                )
+            });
             let task_uncertainties: Vec<_> = scratch
                 .uncertainties
                 .into_iter()
-                .filter(|u| u.kind != UncertaintyKind::UnknownCommand)
+                .filter(|u| dockerish || u.kind != UncertaintyKind::UnknownCommand)
                 .collect();
             if !task_uncertainties.is_empty() {
                 stage.spec.uncertainties.extend(task_uncertainties);
@@ -1866,6 +1998,22 @@ fn build_args(vals: &[&str], env: &BTreeMap<String, String>) -> BuildVars {
     out
 }
 
+/// A nested build that reentered an analysis already on the stack, or spent the
+/// nesting budget. The context is a membership, so files the build might copy
+/// stay inputs.
+fn docker_cycle(out: &mut TaskSpec, file: &Path, ctx: &Path, a: &Analysis) -> Recognition {
+    let why = a
+        .stages
+        .first()
+        .and_then(|s| s.spec.uncertainties.first())
+        .map(|u| u.detail.clone())
+        .unwrap_or_else(|| "docker build reentered an analysis already in progress".into());
+    out.config(file.to_path_buf());
+    out.uncertain(UncertaintyKind::UnknownCommand, why.clone());
+    out.membership(ctx, "**", why);
+    Recognition::Partial
+}
+
 fn build_command(
     cmd: &Command,
     skip: usize,
@@ -1943,6 +2091,9 @@ fn build_command(
     }
     let ws = workspace_for(cx);
     let inferred = analyze(&ws, &file, None, None, &BuildVars::new());
+    if inferred.stopped {
+        return docker_cycle(out, &file, &ctx, &inferred);
+    }
     // The standalone `docker:` task describes this build only for the same context
     // and no build args.
     let same = inferred.context == fsx::normalize(&ctx) && bargs.is_empty();
@@ -1950,6 +2101,9 @@ fn build_command(
         inferred
     } else {
         analyze(&ws, &file, None, Some(&ctx), &bargs)
+    };
+    if a.stopped {
+        return docker_cycle(out, &file, &ctx, &a);
     };
     let Some(idx) = a.stage_index(target) else {
         out.config(file.clone());
@@ -1968,6 +2122,19 @@ fn build_command(
         };
         out.dep(TaskRef::Id { id }, "docker build");
         out.config(file);
+        // A linked file can still be mid-cycle (`A` builds `B` builds `A`). The
+        // dep does not carry that stop, so the caller keeps the uncertainty and
+        // the whole context.
+        if let Some(why) = a.stages.iter().find_map(|s| {
+            s.spec.uncertainties.iter().find_map(|u| {
+                (u.detail.contains("reentered") || u.detail.contains("nesting budget"))
+                    .then(|| u.detail.clone())
+            })
+        }) {
+            out.uncertain(UncertaintyKind::UnknownCommand, why.clone());
+            out.membership(&ctx, "**", why);
+            return Recognition::Partial;
+        }
         Recognition::Full
     } else {
         // A different context or build args: the standalone task does not describe this
@@ -3510,6 +3677,101 @@ mod tests {
         assert!(spec.memberships[0].exclude.is_empty());
     }
 
+    /// A Dockerfile nobody's CI job builds can still be discovered. One whose
+    /// `RUN` builds that same file must stop, and keep the context as an input,
+    /// instead of recursing until the stack overflows.
+    #[test]
+    fn unused_self_referential_dockerfile_stops() {
+        let dir = std::env::temp_dir().join(format!("tt-docker-self-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"p"}"#).unwrap();
+        std::fs::write(
+            dir.join("Dockerfile"),
+            "FROM scratch\nCOPY app,notes.txt /out/\nRUN docker build -f Dockerfile .\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("app,notes.txt"), "x\n").unwrap();
+        let ws = Workspace::from_roots(&dir, Vec::<String>::new());
+        let a = analyze(
+            &ws,
+            &dir.join("Dockerfile"),
+            None,
+            Some(&dir),
+            &BuildVars::new(),
+        );
+        assert!(a.stopped || !a.stages.is_empty());
+        let spec = &a.stages[0].spec;
+        assert!(
+            spec.uncertainties
+                .iter()
+                .any(|u| u.detail.contains("reentered") || u.detail.contains("budget")),
+            "{:?}",
+            spec.uncertainties
+        );
+        assert!(
+            spec.memberships.iter().any(|m| m.pattern == "**"),
+            "{:?}",
+            spec.memberships
+        );
+        // The comma-bearing COPY is still a member, either by its own pattern or
+        // by the whole-context fallback.
+        let notes = "app,notes.txt";
+        assert!(
+            spec.memberships.iter().any(|m| {
+                crate::glob::matches(&m.pattern, notes)
+                    && !m.exclude.iter().any(|e| crate::glob::matches(e, notes))
+            }),
+            "{:?}",
+            spec.memberships
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Distinct files that build each other are the same cycle, one step later.
+    #[test]
+    fn indirect_docker_cycle_stops() {
+        let dir = std::env::temp_dir().join(format!("tt-docker-cycle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("package.json"), r#"{"name":"p"}"#).unwrap();
+        std::fs::write(
+            dir.join("a.Dockerfile"),
+            "FROM scratch\nRUN docker build -f b.Dockerfile .\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.Dockerfile"),
+            "FROM scratch\nRUN docker build -f a.Dockerfile .\n",
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&dir, Vec::<String>::new());
+        let a = analyze(
+            &ws,
+            &dir.join("a.Dockerfile"),
+            None,
+            Some(&dir),
+            &BuildVars::new(),
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .uncertainties
+                .iter()
+                .any(|u| u.detail.contains("reentered") || u.detail.contains("budget")),
+            "{:?}",
+            a.stages[0].spec.uncertainties
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "**")
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A single Compose-inline `ENV` instruction with many bindings cannot
     /// buffer uncharged expansions: over the pending budget the value is held
     /// unknown, so the conditional input falls back to the whole context.
@@ -4185,7 +4447,8 @@ mod tests {
         assert!(
             spec.memberships
                 .iter()
-                .any(|m| m.pattern == "{a\\b,a\\b/**}"),
+                .any(|m| crate::glob::matches(&m.pattern, r"a\b")
+                    && !crate::glob::matches(&m.pattern, "ab")),
             "{:?}",
             spec.memberships
         );

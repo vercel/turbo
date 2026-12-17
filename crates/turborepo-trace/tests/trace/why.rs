@@ -534,6 +534,19 @@ fn two_witnesses_are_both_listed() {
     assert_eq!(links(&why(r, &change, A)), ["bounded load"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn terminal_explanations_escape_paths_without_changing_json() {
+    let d = workspace();
+    let path = "services/a/test/control\x1b.test.js";
+    write(d.path(), path, "test('selected', () => {});");
+    let change = ["--changed", path];
+    let text = why_text(d.path(), &change, path);
+    assert!(!text.contains('\x1b'), "{text:?}");
+    assert!(text.contains(r"control\u{1b}.test.js"), "{text:?}");
+    assert_eq!(why(d.path(), &change, path)["test"], path);
+}
+
 #[test]
 fn an_import_and_the_test_itself() {
     let d = workspace();

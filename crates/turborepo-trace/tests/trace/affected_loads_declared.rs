@@ -302,15 +302,20 @@ fn a_pnpm_workspace_with_a_hoisted_linker_keeps_its_loads_open() {
 /// from every package.
 #[test]
 fn a_publicly_hoisted_package_is_reachable_from_every_package() {
-    let d = repo(true);
-    let r = d.path();
-    write(
-        r,
-        "pnpm-workspace.yaml",
+    for yaml in [
         "packages:\n  - 'services/*'\n  - 'packages/*'\npublicHoistPattern:\n  - '@x/le*'\n",
-    );
-    assert_eq!(affected(r, "packages/leaf/index.js", &[], &[]), [A, B]);
-    assert!(affected(r, "README.md", &[], &[]).is_empty());
+        "packages: ['services/*', 'packages/*']\npublicHoistPattern: ['@x/le*']\n",
+    ] {
+        let d = repo(true);
+        let r = d.path();
+        write(r, "pnpm-workspace.yaml", yaml);
+        assert_eq!(
+            affected(r, "packages/leaf/index.js", &[], &[]),
+            [A, B],
+            "{yaml}"
+        );
+        assert!(affected(r, "README.md", &[], &[]).is_empty(), "{yaml}");
+    }
 }
 
 /// A load is held to what one step reaches: `leaf` is declared by `shared`,

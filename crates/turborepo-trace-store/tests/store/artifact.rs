@@ -307,6 +307,21 @@ fn a_graph_restored_at_another_location_is_reused_whole() {
 /// A checkout can hold a link where the graph directory keeps its caches:
 /// installing a graph there replaces and removes cache files, so nothing is
 /// installed, and the files behind the link stay.
+#[test]
+fn installing_a_graph_leaves_unrelated_staging_files_alone() {
+    let p = Packed::new(fixture);
+    let file = p.pack("graph.tta", false);
+    let there = p.elsewhere("staging");
+    let out = there.join(".turbotrace");
+    let staging = out
+        .join("store")
+        .join(format!("pack.tmp.{}", std::process::id()));
+    std::fs::create_dir_all(out.join("store")).unwrap();
+    std::fs::write(&staging, "unrelated").unwrap();
+    unpack(&file, &there, &out).unwrap();
+    assert_eq!(std::fs::read_to_string(staging).unwrap(), "unrelated");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_linked_cache_directory_installs_nothing_and_removes_nothing() {
@@ -1196,6 +1211,62 @@ fn apply(r: &Path, e: &Edit) {
             },
         ),
     }
+}
+
+#[cfg(unix)]
+fn created_file_mode(dir: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join("umask-probe");
+    std::fs::write(&p, b"x").unwrap();
+    let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+    std::fs::remove_file(&p).unwrap();
+    mode
+}
+
+/// Artifact packs and the graph files they install are shared outputs. The
+/// manifest cache stays owner-only; these do not.
+#[cfg(unix)]
+#[test]
+fn a_packed_artifact_and_its_graph_follow_the_process_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Packed::new(fixture);
+    let file = p.pack("graph.tta", false);
+    let expect = created_file_mode(&p.scratch);
+    let packed = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+    assert_eq!(packed, expect, "artifact pack");
+    let there = p.elsewhere("modes");
+    let out = there.join(".turbotrace");
+    unpack(&file, &there, &out).unwrap();
+    for rel in ["graph.json", "store/pack"] {
+        let got = std::fs::metadata(out.join(rel))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(got, expect, "{rel}");
+    }
+}
+
+/// `gc` still removes an interrupted store write named `<file>.tmp.<token>` and
+/// leaves a checkout file, including one named like tempfile's default.
+#[test]
+fn gc_removes_an_interrupted_store_write_and_leaves_checkout_files() {
+    let p = Packed::new(fixture);
+    let out = p.root.join(".turbotrace");
+    let store = out.join("store");
+    let orphan = store.join("pack.tmp.4242.1");
+    let notes = store.join("checkout-notes");
+    let foreign = store.join(".tmpAbC123");
+    std::fs::write(&orphan, b"partial").unwrap();
+    std::fs::write(&notes, b"keep").unwrap();
+    std::fs::write(&foreign, b"not ours").unwrap();
+    turborepo_trace_store::gc(&out).unwrap();
+    assert!(
+        !orphan.exists(),
+        "an interrupted store write is a store file"
+    );
+    assert_eq!(std::fs::read(&notes).unwrap(), b"keep");
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"not ours");
 }
 
 proptest! {

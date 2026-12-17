@@ -150,6 +150,20 @@ fn scalar(v: &Value) -> Option<String> {
 pub fn tasks(ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
     let rel = ws.rel(file);
     let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+    let _guard = match super::guard_compose(file) {
+        Ok(g) => g,
+        Err(why) => {
+            let mut file_task =
+                DiscoveredTask::new(TaskId::docker(rel.clone(), None), rel.clone(), dir.clone());
+            file_task.files.push(file.to_path_buf());
+            let detail = format!("compose analysis {why}");
+            file_task
+                .spec
+                .uncertain(UncertaintyKind::UnknownCommand, detail.clone());
+            file_task.spec.membership(dir, "**", detail);
+            return vec![file_task];
+        }
+    };
     let env_file = dir.join(".env");
     let env = fsx::read_to_string(&env_file)
         .map(|s| dotenv(&s))
@@ -328,6 +342,22 @@ pub fn tasks(ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
         let ctx: PathBuf = fsx::join(&dir, &ctx_s);
         let df_path = fsx::join(&ctx, dockerfile.as_deref().unwrap_or("Dockerfile"));
         let a = super::analyze(ws, &df_path, inline.as_deref(), Some(&ctx), &args);
+        if a.stopped {
+            spec.uncertain(
+                UncertaintyKind::UnknownCommand,
+                format!("compose service `{name}`: Dockerfile analysis stopped"),
+            );
+            spec.membership(ctx.clone(), "**", "docker analysis cycle");
+            t.spec.merge(spec);
+            file_task.spec.dep(
+                TaskRef::Id {
+                    id: TaskId::docker(rel.clone(), Some(name.clone())),
+                },
+                "compose service",
+            );
+            out.push(t);
+            continue;
+        }
         if a.missing {
             spec.input(df_path.clone());
             spec.uncertain(

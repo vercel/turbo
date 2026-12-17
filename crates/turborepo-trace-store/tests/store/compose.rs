@@ -1320,8 +1320,16 @@ fn mock_calls_and_the_composed_graph() {
     rebuild();
     assert!(!open_warm(&out), "a new marker: composed again");
     assert_eq!(check("a manual mock registered by a helper"), 1);
-    let manual = "mock:manual jest packages/b/src/__mocks__/db.ts for packages/b/src/db.ts";
-    assert_eq!(markers(&out, "test/helper.ts"), [manual]);
+    let mock = "packages/b/src/__mocks__/db.ts";
+    let module = "packages/b/src/db.ts";
+    let manual = format!(
+        "mock:manual jest {}:{} {}:{}",
+        mock.len(),
+        mock,
+        module.len(),
+        module
+    );
+    assert_eq!(markers(&out, "test/helper.ts"), [manual.as_str()]);
     // Moved in the helper: this marker names no line, so nothing that composition
     // reads changed. The composed parts are reused and the new manifest's layer
     // has the edge.
@@ -1329,7 +1337,7 @@ fn mock_calls_and_the_composed_graph() {
     rebuild();
     assert!(open_warm(&out), "the same marker: composed parts reused");
     assert_eq!(check("a helper's manual mock moved"), 1);
-    assert_eq!(markers(&out, "test/helper.ts"), [manual]);
+    assert_eq!(markers(&out, "test/helper.ts"), [manual.as_str()]);
     // Removed from the helper: the edge goes with the marker.
     write(&r, "test/helper.ts", &format!("{MOCK_HELPER}\n"));
     rebuild();

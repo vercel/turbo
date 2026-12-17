@@ -118,6 +118,15 @@ use crate::{
 /// Longest literal kept.
 const MAX_STRING: usize = 8192;
 
+/// Bytes of source name scanning will walk. Larger files are not scanned token
+/// by token: they name every path (`Names::overflow`), the same conservative
+/// result as an anchor follow that hits its step budget.
+const MAX_SCAN_BYTES: usize = 4 << 20;
+
+/// Significant tokens one scan will visit. Past this the scan stops and the
+/// file names every path.
+const MAX_SCAN_TOKENS: usize = 250_000;
+
 /// Largest value of [`Strings::parents`].
 const MAX_PARENTS: u32 = 64;
 
@@ -135,6 +144,8 @@ pub struct Literal {
 /// The path-relevant facts of one Go file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Strings {
+    /// The token scan stopped before all path literals could be collected.
+    pub overflow: bool,
     /// String literals in source order.
     pub literals: Vec<Literal>,
     /// Line of the first `runtime.Caller`.
@@ -434,6 +445,10 @@ fn location_literal(
 /// The span of each `Chdir`. A declaration of a function or method called
 /// `Chdir` is not a call.
 pub fn chdir_calls(src: &[u8]) -> Vec<turborepo_trace_core::Span> {
+    if src.len() > MAX_SCAN_BYTES {
+        // A call may be present; dropping it would hide a working-directory change.
+        return vec![turborepo_trace_core::Span::DUMMY];
+    }
     if memchr::memmem::find(src, b"Chdir").is_none() {
         return Vec::new();
     }
@@ -504,13 +519,30 @@ pub fn strings(src: &[u8]) -> Strings {
 /// literals it joined, of which only what follows the last parent step is kept
 /// as a string.
 fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
+    if src.len() > MAX_SCAN_BYTES {
+        return Strings {
+            overflow: true,
+            location: Some(1),
+            chdir: true,
+            ..Default::default()
+        };
+    }
     let (toks, _) = tokenize(src);
     let mut out = Strings::default();
     // The literals that are part of a followed path.
     let mut joined_at: Vec<usize> = Vec::new();
     let part = |offsets: &[u32], at: usize| offsets.binary_search(&(at as u32)).is_ok();
+    let sig: Vec<usize> = (0..toks.len())
+        .filter(|&i| !toks[i].is_comment())
+        .take(MAX_SCAN_TOKENS + 1)
+        .collect();
+    if sig.len() > MAX_SCAN_TOKENS {
+        out.overflow = true;
+        out.location = Some(1);
+        out.chdir = true;
+        return out;
+    }
     let roots = TempRoots::possible(src).then(|| TempRoots::of(src, &toks));
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !toks[i].is_comment()).collect();
     let files = if memchr::memmem::find(src, b"runtime.Caller").is_some() {
         caller_files(src, &toks, &sig)
     } else {
@@ -1073,6 +1105,13 @@ pub fn names(src: &[u8], test_file: bool) -> turborepo_trace_core::names::Names 
 pub fn names_with(src: &[u8], test_file: bool, follow: bool) -> turborepo_trace_core::names::Names {
     use turborepo_trace_core::names::{Collector, MAX_UPS};
     let mut s = strings(src);
+    if s.overflow {
+        return turborepo_trace_core::names::Names {
+            overflow: true,
+            anchor: Some(1),
+            ..Default::default()
+        };
+    }
     let mut followed = None;
     if follow
         && s.location.is_some()
@@ -1125,6 +1164,39 @@ mod tests {
 
     fn values(src: &str) -> Vec<String> {
         lits(src).into_iter().map(|l| l.0).collect()
+    }
+
+    #[test]
+    fn many_identifiers_still_mark_the_caller_file() {
+        let mut src = String::from("package p\nfunc f() {\n\t_, file, _, _ := runtime.Caller(0)\n");
+        for i in 0..2_000 {
+            src.push_str(&format!("\t_ = n{i}\n"));
+        }
+        src.push_str("\t_ = file\n}\n");
+        assert!(strings(src.as_bytes()).location.is_some());
+    }
+
+    #[test]
+    fn a_file_past_the_scan_budget_names_every_path() {
+        let src = vec![b' '; MAX_SCAN_BYTES + 1];
+        let n = names_with(&src, false, false);
+        assert!(n.overflow);
+        assert_eq!(n.anchor, Some(1));
+    }
+
+    #[test]
+    fn token_budget_overflow_cannot_narrow_to_the_file_location() {
+        let source = format!(
+            "package p\nvar data = []byte{{{}}}\n",
+            "1,".repeat(MAX_SCAN_TOKENS / 2)
+        );
+        assert!(source.len() < MAX_SCAN_BYTES);
+        for follow in [false, true] {
+            let names = names_with(source.as_bytes(), false, follow);
+            assert!(names.overflow);
+            assert_eq!(names.anchor, Some(1));
+            assert!(names.anchored.is_empty());
+        }
     }
 
     #[test]

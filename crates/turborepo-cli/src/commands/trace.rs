@@ -128,7 +128,7 @@ fn affected_text(tests: &AffectedTests) -> String {
     let mut last: Option<&str> = None;
     for test in &tests.items {
         if last != Some(test.path.as_str()) {
-            text.push_str(&test.path);
+            text.push_str(&one_line(&test.path));
             text.push('\n');
         }
         last = Some(&test.path);
@@ -480,6 +480,19 @@ mod tests {
             value["affectedTests"]["items"][1]["reason"]["__typename"],
             "FileChanged"
         );
+    }
+
+    #[test]
+    fn control_characters_are_escaped_only_in_text() {
+        let mut tests = sample();
+        tests.items[0].path = "a\nb\x1b.test.ts".into();
+        assert_eq!(
+            affected_text(&tests),
+            "a\\nb\\u{1b}.test.ts\npackages/b/b.test.ts\n"
+        );
+        let selection: serde_json::Value =
+            serde_json::from_str(&runners_json(&tests).unwrap()).unwrap();
+        assert_eq!(selection["files"][0], tests.items[0].path);
     }
 
     #[test]

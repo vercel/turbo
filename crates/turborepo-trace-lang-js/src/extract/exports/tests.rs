@@ -154,6 +154,15 @@ fn mocks_use_everything() {
     assert_eq!(use_of(&s, "./x"), Names::All);
     let s = ts("import { a } from './x';\njest.mock(name);\n");
     assert!(s.uses_all);
+    let s =
+        ts("import { a } from \
+            './x';\njest['requireActual']('./x');\nvi[\"importActual\"]('./y');\n");
+    assert_eq!(use_of(&s, "./x"), Names::All);
+    assert!(s.mocked.contains(&"./x"), "{:?}", s.mocked);
+    assert!(s.mocked.contains(&"./y"), "{:?}", s.mocked);
+    assert!(!s.uses_all);
+    let s = ts("import { a } from './x';\njest[name]('./x');\n");
+    assert!(s.uses_all);
     // Not a mock: a member of something else.
     let s = ts("import { a } from './x';\nfoo.jest.mock('./x');\n");
     assert_eq!(use_of(&s, "./x"), names(&["a"]));
