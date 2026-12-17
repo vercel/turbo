@@ -379,7 +379,7 @@ fn a_rejected_command_assignment_keeps_its_output_redirect() {
     );
 }
 
-fn assert_generated_output_links_consumer(script: &str) {
+fn assert_generated_output_links_consumer(label: &str, script: &str) {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
     write(
@@ -435,7 +435,7 @@ fn assert_generated_output_links_consumer(script: &str) {
     assert_eq!(
         selected(r, "packages/fixtures/data.json"),
         ["apps/web/lib/entry.test.js"],
-        "{script:.80}"
+        "{label}"
     );
 }
 
@@ -461,7 +461,21 @@ fn nested_default_and_copied_command_assignments_keep_output_redirects() {
              CMD=\"node gen.js --pad=$PAD$PAD > dist/other.js\"; bash -c \"$NEXT\""
         ),
     ];
-    for script in scripts {
-        assert_generated_output_links_consumer(&script);
+    for (i, script) in scripts.iter().enumerate() {
+        assert_generated_output_links_consumer(&format!("script {i}"), script);
+    }
+
+    let scripts = [
+        format!(
+            "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD < ../fixtures/data.json > dist/out.js\"; \
+             args=(bash -c \"$CMD\"); CMD=true; \"${{args[@]}}\""
+        ),
+        format!(
+            "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD < ../fixtures/data.json > dist/out.js\"; \
+             CMD=unused bash -c \"$CMD\""
+        ),
+    ];
+    for (i, script) in scripts.iter().enumerate() {
+        assert_generated_output_links_consumer(&format!("array/prefix script {i}"), script);
     }
 }

@@ -76,11 +76,11 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
             assignment_value: false,
             output_option_value: false,
             unknown: BTreeSet::new(),
+            shell_templates: BTreeMap::new(),
         },
         env: env.clone(),
         exported: env.keys().cloned().collect(),
         changed_exports: BTreeSet::new(),
-        shell_templates: BTreeMap::new(),
         out: Vec::new(),
         cwd_unknown: false,
     };
@@ -159,6 +159,9 @@ struct Lexer {
     output_option_value: bool,
     /// Names whose current shell value came from a dynamic assignment.
     unknown: BTreeSet<String>,
+    /// Dynamic command assignments kept as recoverable source templates for
+    /// inline shell parsing, keyed by variable name.
+    shell_templates: BTreeMap<String, Word>,
 }
 
 #[derive(Debug, Default)]
@@ -518,6 +521,7 @@ impl Lexer {
             assignment_value: true,
             output_option_value: false,
             unknown: self.unknown.clone(),
+            shell_templates: self.shell_templates.clone(),
         };
         let mut words = Vec::new();
         let mut previous_is_option = false;
@@ -532,6 +536,11 @@ impl Lexer {
                             env_snapshot.get_or_insert_with(|| std::sync::Arc::new(env.clone()));
                         word.assignment_env = Some(std::sync::Arc::clone(snapshot));
                         word.assignment_unknown = Some(std::sync::Arc::clone(&unknown_snapshot));
+                        word.assignment_templates = template_dependencies(
+                            &word.text,
+                            &word.escaped_dollars,
+                            &self.shell_templates,
+                        );
                     }
                     previous_is_option = is_output_option(&word.text);
                     words.push(word);
@@ -613,11 +622,11 @@ impl Lexer {
                 assignment_value: false,
                 output_option_value: false,
                 unknown: BTreeSet::new(),
+                shell_templates: self.shell_templates.clone(),
             },
             env: env.clone(),
             exported: env.keys().cloned().collect(),
             changed_exports: BTreeSet::new(),
-            shell_templates: BTreeMap::new(),
             out: Vec::new(),
             cwd_unknown: false,
         };
@@ -1114,14 +1123,29 @@ fn push_expanded(w: &mut Word, v: &str) {
     w.text.push_str(v);
 }
 
+/// Recovery templates referenced by `text`, or `None` when it references none.
+fn template_dependencies(
+    text: &str,
+    escaped_dollars: &[usize],
+    templates: &BTreeMap<String, Word>,
+) -> Option<std::sync::Arc<BTreeMap<String, Word>>> {
+    if templates.is_empty() {
+        return None;
+    }
+    let mut dependencies = BTreeMap::new();
+    for reference in crate::spec::env_refs(text, escaped_dollars) {
+        if let Some(template) = templates.get(reference) {
+            dependencies.insert(reference.to_string(), template.clone());
+        }
+    }
+    (!dependencies.is_empty()).then(|| std::sync::Arc::new(dependencies))
+}
+
 struct Parser {
     lx: Lexer,
     env: Env,
     exported: BTreeSet<String>,
     changed_exports: BTreeSet<String>,
-    /// Dynamic command assignments kept as recoverable source templates for
-    /// inline shell parsing, keyed by variable name.
-    shell_templates: BTreeMap<String, Word>,
     out: Vec<Command>,
     /// The working directory is not known: a `cd` to a computed directory came
     /// before.
@@ -1370,22 +1394,16 @@ impl Parser {
         templates: &BTreeMap<String, Word>,
     ) {
         if value.text.starts_with('(') && value.text.ends_with(')') {
-            self.shell_templates.remove(&name);
+            self.lx.shell_templates.remove(&name);
             return;
-        }
-        let mut dependencies = BTreeMap::new();
-        for reference in crate::spec::env_refs(&value.text, &value.escaped_dollars) {
-            if let Some(template) = templates.get(reference) {
-                dependencies.insert(reference.to_string(), template.clone());
-            }
         }
         let mut template = value.clone();
         template.dynamic = true;
         template.assignment_env = Some(std::sync::Arc::clone(env));
         template.assignment_unknown = Some(std::sync::Arc::clone(unknown));
         template.assignment_templates =
-            (!dependencies.is_empty()).then(|| std::sync::Arc::new(dependencies));
-        self.shell_templates.insert(name, template);
+            template_dependencies(&value.text, &value.escaped_dollars, templates);
+        self.lx.shell_templates.insert(name, template);
     }
 
     /// Completes the current command: handles builtins that change state, or
@@ -1406,7 +1424,7 @@ impl Parser {
             let dynamic = c.assigns.iter().any(|(_, v)| v.dynamic);
             let env_before = dynamic.then(|| std::sync::Arc::new(self.env.clone()));
             let unknown_before = dynamic.then(|| std::sync::Arc::new(self.lx.unknown.clone()));
-            let templates_before = dynamic.then(|| self.shell_templates.clone());
+            let templates_before = dynamic.then(|| self.lx.shell_templates.clone());
             for (k, v) in c.assigns {
                 if self.exported.contains(&k) {
                     self.changed_exports.insert(k.clone());
@@ -1420,7 +1438,7 @@ impl Parser {
                     self.env.remove(&k);
                     self.lx.unknown.insert(k);
                 } else {
-                    self.shell_templates.remove(&k);
+                    self.lx.shell_templates.remove(&k);
                     self.lx.unknown.remove(&k);
                     self.env.insert(k, v.text);
                 }
@@ -1440,7 +1458,7 @@ impl Parser {
                 c.shell_env = Some(self.env.clone());
                 c.shell_recovery = Box::new(ShellRecovery {
                     unknown: self.lx.unknown.clone(),
-                    templates: self.shell_templates.clone(),
+                    templates: self.lx.shell_templates.clone(),
                 });
             }
             let exports: BTreeMap<_, _> = self
@@ -1489,7 +1507,7 @@ impl Parser {
                     .any(|w| w.dynamic && w.text.contains('='));
                 let env_before = dynamic.then(|| std::sync::Arc::new(self.env.clone()));
                 let unknown_before = dynamic.then(|| std::sync::Arc::new(self.lx.unknown.clone()));
-                let templates_before = dynamic.then(|| self.shell_templates.clone());
+                let templates_before = dynamic.then(|| self.lx.shell_templates.clone());
                 for w in c.argv.iter().skip(1) {
                     if let Some((k, v)) = w.text.split_once('=') {
                         if w.dynamic {
@@ -1517,7 +1535,7 @@ impl Parser {
                             self.env.remove(k);
                             self.lx.unknown.insert(k.to_string());
                         } else {
-                            self.shell_templates.remove(k);
+                            self.lx.shell_templates.remove(k);
                             self.env.insert(k.to_string(), v.to_string());
                             self.lx.unknown.remove(k);
                         }
@@ -1536,7 +1554,7 @@ impl Parser {
                     if w.is_static() && !w.text.starts_with('-') {
                         self.env.remove(&w.text);
                         self.lx.unknown.remove(&w.text);
-                        self.shell_templates.remove(&w.text);
+                        self.lx.shell_templates.remove(&w.text);
                         if self.exported.remove(&w.text) {
                             self.changed_exports.insert(w.text.clone());
                         }
@@ -2139,6 +2157,21 @@ mod tests {
             .expect("copied command template");
         assert!(
             next.assignment_templates
+                .as_ref()
+                .is_some_and(|templates| templates.contains_key("CMD"))
+        );
+
+        // An array element keeps the recovery templates it referenced when
+        // the array literal was parsed, even after the variable is reassigned.
+        let src = format!(
+            "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD > dist/out.js\"; args=(bash -c \
+             \"$CMD\"); CMD=true; \"${{args[@]}}\""
+        );
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        let arg = c.argv.last().unwrap();
+        assert!(
+            arg.assignment_templates
                 .as_ref()
                 .is_some_and(|templates| templates.contains_key("CMD"))
         );

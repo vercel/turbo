@@ -530,7 +530,14 @@ fn outer_expand_source_at(
                 }
             };
             if !name.is_empty() {
-                if unknown.contains(name) && child_env.is_some_and(|child| child.contains_key(name))
+                let template = if unknown.contains(name) && depth < MAX_TEMPLATE_DEPTH {
+                    templates.and_then(|all| all.get(name))
+                } else {
+                    None
+                };
+                if template.is_none()
+                    && unknown.contains(name)
+                    && child_env.is_some_and(|child| child.contains_key(name))
                 {
                     // An unknown outer value must stay unresolved even when a
                     // child-only binding defines the same name.
@@ -538,11 +545,6 @@ fn outer_expand_source_at(
                     i = end;
                     continue;
                 }
-                let template = if unknown.contains(name) && depth < MAX_TEMPLATE_DEPTH {
-                    templates.and_then(|all| all.get(name))
-                } else {
-                    None
-                };
                 let recovered_template = template.map(|template| {
                     let text = blank_odd_whitespace(&template.text);
                     let template_env = template.assignment_env.as_deref().unwrap_or(env);
@@ -621,6 +623,7 @@ pub(crate) fn recover_word_source_unknown(
 ) -> String {
     let text = blank_odd_whitespace(&w.text);
     let outer_env = w.assignment_env.as_deref().unwrap_or(outer_env);
+    let templates = w.assignment_templates.as_deref().unwrap_or(templates);
     outer_expand_source(
         &text,
         outer_env,
@@ -811,8 +814,12 @@ impl Recognizer for ShellScript {
                     None
                 };
                 let template_known = w.dynamic
-                    && simple_var_ref(&w.text)
-                        .is_some_and(|name| cmd.shell_recovery.templates.contains_key(name));
+                    && simple_var_ref(&w.text).is_some_and(|name| {
+                        cmd.shell_recovery.templates.contains_key(name)
+                            || w.assignment_templates
+                                .as_ref()
+                                .is_some_and(|templates| templates.contains_key(name))
+                    });
                 if w.dynamic && known.is_none() && !template_known {
                     out.uncertain(
                         UncertaintyKind::ShellUnsupported,
@@ -1631,6 +1638,25 @@ mod tests {
             format!(
                 "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD > dist/out.js\"; NEXT1=\"$CMD\"; \
                  NEXT2=\"$NEXT1\"; bash -c \"$NEXT2\""
+            ),
+            // Array elements snapshot their referenced recovery templates.
+            format!(
+                "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD < ../fixtures/data.json > \
+                 dist/out.js\"; args=(bash -c \"$CMD\"); CMD=true; \"${{args[@]}}\""
+            ),
+            format!(
+                "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD > dist/out.js\"; NEXT=\"$CMD\"; \
+                 args=(bash -c \"$NEXT\"); CMD=true; \"${{args[@]}}\""
+            ),
+            // A child-prefix binding with the same name does not mask the
+            // recoverable outer assignment template.
+            format!(
+                "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD < ../fixtures/data.json > \
+                 dist/out.js\"; CMD=unused bash -c \"$CMD\""
+            ),
+            format!(
+                "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD > dist/out.js\"; CMD=unused bash -c \
+                 \"set -e; $CMD\""
             ),
         ];
         for script in scripts {
