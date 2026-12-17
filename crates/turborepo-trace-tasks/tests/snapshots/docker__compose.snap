@@ -94,6 +94,10 @@ expression: s
         "detail": "COPY source `${APP}/src` uses unknown APP (line 7)"
       },
       {
+        "kind": "computed_specifier",
+        "detail": "Dockerfile sources could not be resolved completely during context inference"
+      },
+      {
         "kind": "shell_unsupported",
         "detail": "unknown variable `${APP}`"
       }
@@ -116,23 +120,6 @@ expression: s
       "api/Dockerfile",
       "api/Dockerfile.dockerignore"
     ],
-    "memberships": [
-      {
-        "dir": ".",
-        "pattern": "**",
-        "reason": "Dockerfile context inference could not resolve every source"
-      },
-      {
-        "dir": ".",
-        "pattern": "**",
-        "reason": "Dockerfile not fully understood"
-      },
-      {
-        "dir": ".",
-        "pattern": "**",
-        "reason": "uncertain task"
-      }
-    ],
     "task_deps": [
       {
         "target": {
@@ -146,12 +133,6 @@ expression: s
       {
         "ecosystem": "docker",
         "name": "node:20-slim"
-      }
-    ],
-    "uncertainties": [
-      {
-        "kind": "computed_specifier",
-        "detail": "Dockerfile sources could not be resolved completely during context inference"
       }
     ]
   }

@@ -397,7 +397,10 @@ impl EnvBatch {
                     if self.pending_bytes.saturating_add(text.len()) > MAX_PENDING_BYTES =>
                 {
                     self.exhausted = true;
-                    dockerfile::VarValue::UnknownNonEmpty
+                    // The binding that crosses the pending cap still gets
+                    // short-value recovery, so a trailing TASK binding at the
+                    // exact boundary is not discarded.
+                    overflowed_env_value(raw, vars, escape)
                 }
                 value => {
                     if let dockerfile::VarValue::Known(text) = &value {
@@ -858,15 +861,27 @@ pub fn analyze(
         a.stages.push(st);
         cx.push_state(s);
     }
-    if inferred_uncertain && let Some(last) = a.stages.last_mut() {
-        last.spec.uncertain(
-            UncertaintyKind::ComputedSpecifier,
-            "Dockerfile sources could not be resolved completely during context inference",
-        );
-        cx.whole_context(
-            &mut last.spec,
-            "Dockerfile context inference could not resolve every source",
-        );
+    if inferred_uncertain {
+        for stage in &mut a.stages {
+            if stage.spec.memberships.is_empty() && stage.spec.uncertainties.is_empty() {
+                continue;
+            }
+            stage.spec.uncertain(
+                UncertaintyKind::ComputedSpecifier,
+                "Dockerfile sources could not be resolved completely during context inference",
+            );
+            if !stage
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.dir == ctx && m.pattern == "**")
+            {
+                cx.whole_context(
+                    &mut stage.spec,
+                    "Dockerfile context inference could not resolve every source",
+                );
+            }
+        }
     }
     a
 }
@@ -4035,6 +4050,60 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// The first binding that crosses the pending cap still gets short-value
+    /// recovery, so a `TASK` at the exact 17-binding boundary is preserved.
+    #[test]
+    fn batched_env_overflow_recovers_the_crossing_task_binding() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-env-batch-crossing-task-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let seed = "x".repeat(MAX_EXPANSION);
+        for (extra, task) in [("", "TASK=build"), ("ARG NAME=build\n", "TASK=$NAME")] {
+            let mut env = String::from("ENV ");
+            for _ in 0..17 {
+                env.push_str("A=$SEED ");
+            }
+            env.push_str(task);
+            env.push('\n');
+            let src = format!(
+                "FROM alpine\nARG SEED={seed}\n{extra}{env}COPY . /repo\nWORKDIR /repo\nRUN pnpm \
+                 run $TASK\n"
+            );
+            let a = analyze(
+                &ws,
+                &root.join("Dockerfile"),
+                Some(&src),
+                Some(&root),
+                &BuildVars::new(),
+            );
+            let deps = &a.stages[0].spec.task_deps;
+            assert!(
+                deps.iter().any(|d| match &d.target {
+                    crate::spec::TaskRef::Package { name, .. }
+                    | crate::spec::TaskRef::Local { name }
+                    | crate::spec::TaskRef::Upstream { name }
+                    | crate::spec::TaskRef::All { name } => name == "build",
+                    _ => false,
+                }),
+                "{task}: {deps:?}"
+            );
+            assert!(
+                deps.iter()
+                    .all(|d| !format!("{:?}", d.target).contains("$TASK")),
+                "{task}: {deps:?}"
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
     /// A computed FROM might select an earlier stage, so its environment and
     /// COPY inputs cannot be narrowed below the repository root.
     #[test]
@@ -4057,6 +4126,22 @@ mod tests {
         std::fs::write(&dockerfile, src).unwrap();
         let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
         assert_eq!(a.context, root);
+        // The earlier named stage carries a local COPY source and must keep
+        // conservative dependency coverage too.
+        assert!(
+            !a.stages[0].spec.uncertainties.is_empty(),
+            "{:?}",
+            a.stages[0].spec.uncertainties
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "**"),
+            "{:?}",
+            a.stages[0].spec.memberships
+        );
         assert!(
             a.stages[1]
                 .spec
