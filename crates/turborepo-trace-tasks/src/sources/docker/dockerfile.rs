@@ -638,8 +638,35 @@ fn subst_into(
                 continue;
             }
             if c == escape {
-                *nonempty = true;
                 let next = chars.get(i + 1).copied();
+                if quote == Some('"') {
+                    match next {
+                        Some(n) if n == '$' || n == '"' || n == escape => {
+                            *nonempty = true;
+                            if !out.push_char(n) {
+                                return false;
+                            }
+                            i += 2;
+                            continue;
+                        }
+                        Some('\n') => {
+                            i += 2;
+                            continue;
+                        }
+                        _ => {
+                            // Inside double quotes Docker only treats escapes
+                            // of `$`, `"`, the escape char, and newline as
+                            // special; an ordinary backslash stays literal.
+                            *nonempty = true;
+                            if !out.push_char(escape) {
+                                return false;
+                            }
+                            i += 1;
+                            continue;
+                        }
+                    }
+                }
+                *nonempty = true;
                 if !out.push_char(next.unwrap_or(escape)) {
                     return false;
                 }
@@ -1160,6 +1187,23 @@ mod tests {
         assert_eq!(ev("\\\\$APP", '\\').text, "\\web");
         // Escaped whitespace stays one value.
         assert_eq!(ev("a\\ b", '\\').text, "a b");
+    }
+
+    #[test]
+    fn arg_defaults_preserve_ordinary_double_quoted_backslashes() {
+        let v = BuildVars::new();
+        let ev = |s: &str, escape: char| substitute_arg_default(s, &v, escape);
+        let e = ev("\"a\\b\"", '\\');
+        assert!(e.known(), "{e:?}");
+        assert_eq!(e.text, "a\\b");
+        // Escaped quote, backslash and dollar still unescape normally.
+        let e = ev("\"a\\\"b\\\\c\\$D\"", '\\');
+        assert!(e.known(), "{e:?}");
+        assert_eq!(e.text, "a\"b\\c$D");
+        // Under a backtick escape directive, a backslash is ordinary.
+        let e = ev("\"C:\\temp\"", '`');
+        assert!(e.known(), "{e:?}");
+        assert_eq!(e.text, "C:\\temp");
     }
 
     #[test]

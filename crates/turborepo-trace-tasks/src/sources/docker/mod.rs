@@ -4165,6 +4165,32 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// An ordinary backslash in a double-quoted ARG default is preserved, so
+    /// the following COPY records the real literal source.
+    #[test]
+    fn double_quoted_arg_default_preserves_ordinary_backslashes() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let src = "FROM alpine\nARG P=\"a\\b\"\nCOPY $P /out\n";
+        let df = dockerfile::parse(src);
+        assert_eq!(local_sources(&df), vec!["a\\b".to_string()]);
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let spec = &a.stages[0].spec;
+        assert!(spec.uncertainties.is_empty(), "{:?}", spec.uncertainties);
+        assert!(
+            spec.memberships
+                .iter()
+                .any(|m| m.pattern == "{a\\b,a\\b/**}"),
+            "{:?}",
+            spec.memberships
+        );
+    }
+
     /// A computed FROM might select an earlier stage, so its environment and
     /// COPY inputs cannot be narrowed below the repository root.
     #[test]
