@@ -821,6 +821,25 @@ impl Registry {
                 }
             }
         }
+        // A bounded expansion may have discarded an output redirect or array
+        // alternative. Keep its known possible outputs, and fail closed to the
+        // package directory when the target paths are unknown.
+        let mut possible_unknown = real.possible_outputs_unknown;
+        for w in &real.possible_outputs {
+            if w.dynamic || w.text.is_empty() {
+                possible_unknown = true;
+            } else {
+                out.output_of_kind(real.path(&w.text), OutputKind::Generated);
+            }
+        }
+        if possible_unknown {
+            let root = if real.cwd.starts_with(cx.package_root) {
+                cx.package_root
+            } else {
+                cx.repo_root
+            };
+            out.output_of_kind(root.to_path_buf(), OutputKind::Generated);
+        }
         let program = real.program_name().map(str::to_string);
         let Some(prog) = program.clone() else {
             return CommandReport {

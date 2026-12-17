@@ -971,6 +971,8 @@ impl<'a> Gen<'a> {
                 shell_env: None,
                 shell_exports: None,
                 shell_recovery: Box::default(),
+                possible_outputs: Vec::new(),
+                possible_outputs_unknown: false,
             },
             package_root,
             mode,

@@ -76,11 +76,14 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
             assignment_value: false,
             output_option_value: false,
             unknown: Rc::new(BTreeSet::new()),
+            unset: Rc::new(BTreeSet::new()),
             shell_templates: Rc::new(BTreeMap::new()),
+            array_outputs: BTreeMap::new(),
         },
         env: env.clone(),
         exported: env.keys().cloned().collect(),
         changed_exports: BTreeSet::new(),
+        shell_env_cache: None,
         out: Vec::new(),
         cwd_unknown: false,
     };
@@ -159,9 +162,21 @@ struct Lexer {
     output_option_value: bool,
     /// Names whose current shell value came from a dynamic assignment.
     unknown: Rc<BTreeSet<String>>,
+    /// Names explicitly unset by an earlier shell command, distinct from
+    /// ambient names whose runtime value is merely unknown.
+    unset: Rc<BTreeSet<String>>,
     /// Dynamic command assignments kept as recoverable source templates for
     /// inline shell parsing, keyed by variable name.
     shell_templates: Rc<BTreeMap<String, Word>>,
+    /// Sound output-path summaries retained when exact array alternatives
+    /// overflow the alternative cap.
+    array_outputs: BTreeMap<String, ArrayOutputSummary>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ArrayOutputSummary {
+    paths: Vec<Word>,
+    unknown: bool,
 }
 
 #[derive(Debug, Default)]
@@ -552,7 +567,9 @@ impl Lexer {
             assignment_value: true,
             output_option_value: false,
             unknown: Rc::clone(&self.unknown),
+            unset: Rc::clone(&self.unset),
             shell_templates: Rc::clone(&self.shell_templates),
+            array_outputs: BTreeMap::new(),
         };
         let mut words = Vec::new();
         let mut previous_is_option = false;
@@ -571,6 +588,11 @@ impl Lexer {
                             &word.text,
                             &word.escaped_dollars,
                             &self.unknown,
+                        ));
+                        word.assignment_unset = Some(unset_snapshot_for(
+                            &word.text,
+                            &word.escaped_dollars,
+                            &self.unset,
                         ));
                         let (templates, depth) = template_dependencies(
                             &word.text,
@@ -661,11 +683,14 @@ impl Lexer {
                 assignment_value: false,
                 output_option_value: false,
                 unknown: Rc::clone(&self.unknown),
+                unset: Rc::clone(&self.unset),
                 shell_templates: Rc::clone(&self.shell_templates),
+                array_outputs: BTreeMap::new(),
             },
             env: env.clone(),
             exported: env.keys().cloned().collect(),
             changed_exports: BTreeSet::new(),
+            shell_env_cache: None,
             out: Vec::new(),
             cwd_unknown: false,
         };
@@ -772,9 +797,10 @@ impl Lexer {
                 None
             };
             let append = a >= 2 && self.s.get(a - 2) == Some(&'+');
+            let mut output_summary: Option<ArrayOutputSummary> = None;
             let known = match (opaque, self.arrays.remove(&name), words) {
                 // `NAME=( … )`: the first literal, or one more. Overflow drops
-                // array knowledge instead of keeping stale alternatives.
+                // exact array alternatives but keeps a sound output summary.
                 (false, None, Some(w)) => Some(vec![w]),
                 (false, Some(Some(mut alts)), Some(w)) => {
                     if alts.contains(&w) {
@@ -783,6 +809,15 @@ impl Lexer {
                         alts.push(w);
                         Some(alts)
                     } else {
+                        let mut summary = ArrayOutputSummary::default();
+                        for alt in &alts {
+                            collect_array_outputs(alt, &mut summary);
+                        }
+                        collect_array_outputs(&w, &mut summary);
+                        if summary.paths.is_empty() {
+                            summary.unknown = true;
+                        }
+                        output_summary = Some(summary);
                         None
                     }
                 }
@@ -801,10 +836,35 @@ impl Lexer {
                         }
                         out.push(longer);
                     }
-                    if overflow { None } else { Some(out) }
+                    if overflow {
+                        let mut summary = ArrayOutputSummary::default();
+                        for alt in &alts {
+                            collect_array_outputs(alt, &mut summary);
+                        }
+                        collect_array_outputs(&w, &mut summary);
+                        if summary.paths.is_empty() {
+                            summary.unknown = true;
+                        }
+                        output_summary = Some(summary);
+                        None
+                    } else {
+                        Some(out)
+                    }
                 }
                 _ => None,
             };
+            if let Some(summary) = output_summary {
+                self.array_outputs.insert(name.clone(), summary);
+            } else if let Some(alts) = &known {
+                let mut summary = ArrayOutputSummary::default();
+                for alt in alts {
+                    collect_array_outputs(alt, &mut summary);
+                }
+                self.array_outputs.insert(name.clone(), summary);
+            } else {
+                self.array_outputs.remove(&name);
+            }
+            Rc::make_mut(&mut self.unset).remove(&name);
             self.arrays.insert(name.clone(), known);
             let mut value = Word::lit(self.s[a..self.i].iter().collect::<String>());
             value.dynamic = true;
@@ -1038,6 +1098,7 @@ impl Lexer {
                 let name = &inner[..name_end];
                 let rest = &inner[name_end..];
                 let val = env.get(name);
+                let proven_unset = val.is_none() && self.unset.contains(name);
                 match (val, rest) {
                     (Some(v), "") => self.expand(w, v, a..self.i),
                     (Some(v), r) if r.starts_with(":-") || r.starts_with('-') => {
@@ -1046,6 +1107,15 @@ impl Lexer {
                         } else {
                             self.expand(w, v, a..self.i);
                         }
+                    }
+                    (None, "") if proven_unset => {}
+                    (None, r) if proven_unset && (r.starts_with(":-") || r.starts_with('-')) => {
+                        let default = if let Some(d) = r.strip_prefix(":-") {
+                            d
+                        } else {
+                            r.strip_prefix('-').unwrap_or(r)
+                        };
+                        w.text.push_str(default);
                     }
                     _ => {
                         self.issue(format!("unknown variable `${{{inner}}}`"));
@@ -1067,6 +1137,7 @@ impl Lexer {
                 let name: String = self.s[b..self.i].iter().collect();
                 match env.get(&name) {
                     Some(v) => self.expand(w, v, a..self.i),
+                    None if self.unset.contains(&name) => {}
                     None => {
                         self.issue(format!("unknown variable `${name}`"));
                         w.text.push('$');
@@ -1278,6 +1349,21 @@ fn unknown_snapshot_for(
     std::sync::Arc::new(names)
 }
 
+/// Explicitly unset names referenced by `text`, without copying unrelated
+/// names.
+fn unset_snapshot_for(
+    text: &str,
+    escaped_dollars: &[usize],
+    unset: &BTreeSet<String>,
+) -> std::sync::Arc<BTreeSet<String>> {
+    let names = crate::spec::env_refs(text, escaped_dollars)
+        .into_iter()
+        .filter(|name| unset.contains(*name))
+        .map(str::to_string)
+        .collect();
+    std::sync::Arc::new(names)
+}
+
 /// Recovery templates referenced by `text`, plus the bounded ownership depth
 /// of the resulting snapshot.
 fn template_dependencies(
@@ -1321,6 +1407,7 @@ fn template_dependencies(
 type ValueSnapshot = (
     std::sync::Arc<Env>,
     std::sync::Arc<BTreeSet<String>>,
+    std::sync::Arc<BTreeSet<String>>,
     Option<std::sync::Arc<BTreeMap<String, Word>>>,
     u8,
 );
@@ -1330,6 +1417,7 @@ struct Parser {
     env: Env,
     exported: BTreeSet<String>,
     changed_exports: BTreeSet<String>,
+    shell_env_cache: Option<std::sync::Arc<Env>>,
     out: Vec<Command>,
     /// The working directory is not known: a `cd` to a computed directory came
     /// before.
@@ -1347,6 +1435,61 @@ fn is_budget_diagnostic(detail: &str) -> bool {
 /// Whether a word is an option whose next argument may name an output path.
 fn is_output_option(s: &str) -> bool {
     s.starts_with("--") || s.eq_ignore_ascii_case("-o") || s.eq_ignore_ascii_case("-O")
+}
+
+fn array_ref_name(word: &Word) -> Option<&str> {
+    word.dynamic
+        .then(|| {
+            word.text
+                .strip_prefix("${")
+                .and_then(|t| t.strip_suffix("[@]}").or_else(|| t.strip_suffix("[*]}")))
+        })
+        .flatten()
+}
+
+fn is_output_path_option(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--outfile"
+            | "--out-dir"
+            | "--outdir"
+            | "--output"
+            | "--output-file"
+            | "--out"
+            | "--dest"
+            | "--destination"
+            | "-o"
+            | "-O"
+    )
+}
+
+/// Collects literal output-path words from one set of array alternatives.
+fn collect_array_outputs(words: &[Word], summary: &mut ArrayOutputSummary) {
+    let mut i = 0;
+    while i < words.len() {
+        let word = &words[i];
+        if let Some((flag, value)) = word.text.split_once('=')
+            && is_output_path_option(flag)
+        {
+            if word.dynamic || value.is_empty() {
+                summary.unknown = true;
+            } else if !summary.paths.iter().any(|p| p.text == value) {
+                summary.paths.push(Word::lit(value));
+            }
+        } else if is_output_path_option(&word.text) {
+            if let Some(next) = words.get(i + 1) {
+                if next.dynamic || next.text.is_empty() || next.text.starts_with('-') {
+                    summary.unknown = true;
+                } else if !summary.paths.iter().any(|p| p.text == next.text) {
+                    summary.paths.push(Word::lit(next.text.clone()));
+                }
+                i += 1;
+            } else {
+                summary.unknown = true;
+            }
+        }
+        i += 1;
+    }
 }
 
 const KEYWORDS_SKIP: &[&str] = &[
@@ -1474,6 +1617,18 @@ impl Parser {
                                 *p += 1;
                             }
                         }
+                        if op.contains('>')
+                            && !op.contains('<')
+                            && target.dynamic
+                            && (self.lx.budget.exhausted.get()
+                                || target.text.contains(":-")
+                                || target.text.contains("__TURBO_TRACE_UNKNOWN"))
+                        {
+                            // A capped, default-ambiguous, or explicitly
+                            // unresolved output redirect may name generated
+                            // files whose consumer links must stay conservative.
+                            cur.possible_outputs_unknown = true;
+                        }
                         cur.redirects.push(Redirect {
                             op: op.trim_end_matches('&').to_string(),
                             target,
@@ -1492,31 +1647,46 @@ impl Parser {
                     }
                     // `"${NAME[@]}"`: the words of the array, when it was assigned as a
                     // literal (`cmd=(tool --flag); "${cmd[@]}" file`).
+                    let mut array_truncated = false;
                     if assign.is_none()
-                        && let Some(mut alts) = self.array_expansion(&word)
-                        && (alts.len() == 1 || cur.argv.is_empty())
-                        && let Some(last) = alts.pop()
+                        && let Some((mut alts, truncated)) = self.array_expansion(&word)
                     {
-                        // An array given several literals, expanded as the command: the
-                        // last one takes the arguments that follow, the others run too.
-                        for argv in alts {
-                            let text = argv
-                                .iter()
-                                .map(|w| w.text.as_str())
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            self.out.push(Command {
-                                argv,
-                                cwd: cwd.clone(),
-                                cwd_computed: self.cwd_unknown,
-                                text,
-                                ..Default::default()
-                            });
+                        array_truncated = truncated;
+                        if (alts.len() == 1 || cur.argv.is_empty())
+                            && let Some(last) = alts.pop()
+                        {
+                            // An array given several literals, expanded as the command: the
+                            // last one takes the arguments that follow, the others run too.
+                            for argv in alts {
+                                let text = argv
+                                    .iter()
+                                    .map(|w| w.text.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                self.out.push(Command {
+                                    argv,
+                                    cwd: cwd.clone(),
+                                    cwd_computed: self.cwd_unknown,
+                                    text,
+                                    ..Default::default()
+                                });
+                            }
+                            start.get_or_insert(s);
+                            end = e;
+                            cur.argv.extend(last);
+                            continue;
                         }
-                        start.get_or_insert(s);
-                        end = e;
-                        cur.argv.extend(last);
-                        continue;
+                    }
+                    if assign.is_none()
+                        && let Some(name) = array_ref_name(&word)
+                        && let Some(summary) = self.lx.array_outputs.get(name).cloned()
+                    {
+                        cur.possible_outputs.extend(summary.paths);
+                        if summary.unknown || (array_truncated && cur.possible_outputs.is_empty()) {
+                            cur.possible_outputs_unknown = true;
+                        }
+                    } else if array_truncated {
+                        cur.possible_outputs_unknown = true;
                     }
                     let at_cmd_start = cur.argv.is_empty();
                     if at_cmd_start && bare {
@@ -1562,15 +1732,13 @@ impl Parser {
     }
 
     /// The literals `word` may expand to when it is exactly `${NAME[@]}` (or
-    /// `[*]`) of an array whose literals are known and not empty.
-    fn array_expansion(&mut self, word: &Word) -> Option<Vec<Vec<Word>>> {
+    /// `[*]`) of an array whose literals are known and not empty. The flag is
+    /// true when the copy budget truncated the alternatives.
+    fn array_expansion(&mut self, word: &Word) -> Option<(Vec<Vec<Word>>, bool)> {
         if !word.dynamic {
             return None;
         }
-        let name = word
-            .text
-            .strip_prefix("${")
-            .and_then(|t| t.strip_suffix("[@]}").or_else(|| t.strip_suffix("[*]}")))?;
+        let name = array_ref_name(word)?;
         let alts = self.lx.arrays.get(name)?.as_ref()?;
         if alts.is_empty() || !alts.iter().all(|a| !a.is_empty()) {
             return None;
@@ -1597,7 +1765,7 @@ impl Parser {
             self.lx.issue("shell array expansion budget exhausted");
             self.lx.budget.exhausted.set(true);
         }
-        (!out.is_empty()).then_some(out)
+        Some((out, truncated))
     }
 
     /// Snapshot only the state referenced by one dynamic value, using the
@@ -1610,62 +1778,68 @@ impl Parser {
             &self.lx.budget,
         );
         let unknown = unknown_snapshot_for(&value.text, &value.escaped_dollars, &self.lx.unknown);
+        let unset = unset_snapshot_for(&value.text, &value.escaped_dollars, &self.lx.unset);
         let (templates, depth) = template_dependencies(
             &value.text,
             &value.escaped_dollars,
             &self.lx.shell_templates,
             &self.lx.budget,
         );
-        (env, unknown, templates, depth)
+        (env, unknown, unset, templates, depth)
     }
 
     /// Keeps a dynamic assignment as a recovery template for inline shell
     /// parsing. Array literals are not command text and are skipped.
-    fn remember_template(
-        &mut self,
-        name: String,
-        value: &Word,
-        env: std::sync::Arc<Env>,
-        unknown: std::sync::Arc<BTreeSet<String>>,
-        templates: Option<std::sync::Arc<BTreeMap<String, Word>>>,
-        depth: u8,
-    ) {
+    fn remember_template(&mut self, name: String, value: &Word, snapshot: ValueSnapshot) {
         if value.text.starts_with('(') && value.text.ends_with(')') {
             Rc::make_mut(&mut self.lx.shell_templates).remove(&name);
             return;
         }
+        let (env, unknown, unset, templates, depth) = snapshot;
         let mut template = value.clone();
         template.dynamic = true;
         template.assignment_env = Some(env);
         template.assignment_unknown = Some(unknown);
+        template.assignment_unset = Some(unset);
         template.assignment_templates = templates;
         template.assignment_template_depth = depth;
         Rc::make_mut(&mut self.lx.shell_templates).insert(name, template);
     }
 
     /// Snapshot only the environment variables referenced by a command's
-    /// dynamic words, so unrelated assignments do not consume the snapshot
-    /// allowance or erase a known command value.
+    /// dynamic words. Reuses a cached sparse snapshot when all referenced
+    /// values are unchanged, so repeated commands do not re-copy or re-charge
+    /// an unchanged large command value.
     fn shell_env_snapshot(&mut self, words: &[&Word]) -> std::sync::Arc<Env> {
-        let mut snapshot = BTreeMap::new();
+        let mut names = BTreeSet::new();
         for w in words {
             for name in crate::spec::env_refs(&w.text, &w.escaped_dollars) {
-                if snapshot.contains_key(name) {
-                    continue;
-                }
-                if let Some(value) = self.env.get(name) {
-                    let bytes = name.len().saturating_add(value.len());
-                    if charge_command_snapshot(&self.lx.budget, bytes) {
-                        snapshot.insert(name.to_string(), value.clone());
-                    }
+                names.insert(name.to_string());
+            }
+        }
+        if let Some(cached) = &self.shell_env_cache
+            && names
+                .iter()
+                .all(|name| self.env.get(name) == cached.get(name))
+        {
+            return std::sync::Arc::clone(cached);
+        }
+        let mut snapshot = BTreeMap::new();
+        for name in &names {
+            if let Some(value) = self.env.get(name) {
+                let bytes = name.len().saturating_add(value.len());
+                if charge_command_snapshot(&self.lx.budget, bytes) {
+                    snapshot.insert(name.clone(), value.clone());
                 }
             }
         }
-        if snapshot.is_empty() {
+        let snapshot = if snapshot.is_empty() {
             empty_env()
         } else {
             std::sync::Arc::new(snapshot)
-        }
+        };
+        self.shell_env_cache = Some(std::sync::Arc::clone(&snapshot));
+        snapshot
     }
 
     /// Completes the current command: handles builtins that change state, or
@@ -1693,14 +1867,16 @@ impl Parser {
                     self.changed_exports.insert(k.clone());
                 }
                 if v.dynamic {
-                    if let Some((env, unknown, templates, depth)) = snapshot {
-                        self.remember_template(k.clone(), &v, env, unknown, templates, depth);
+                    if let Some(snapshot) = snapshot {
+                        self.remember_template(k.clone(), &v, snapshot);
                     }
                     self.env.remove(&k);
-                    Rc::make_mut(&mut self.lx.unknown).insert(k);
+                    Rc::make_mut(&mut self.lx.unknown).insert(k.clone());
+                    Rc::make_mut(&mut self.lx.unset).remove(&k);
                 } else {
                     Rc::make_mut(&mut self.lx.shell_templates).remove(&k);
                     Rc::make_mut(&mut self.lx.unknown).remove(&k);
+                    Rc::make_mut(&mut self.lx.unset).remove(&k);
                     self.env.insert(k, v.text);
                 }
             }
@@ -1709,6 +1885,14 @@ impl Parser {
         c.next = next;
         c.cwd_computed = self.cwd_unknown;
         c.text = start.map(|s| self.lx.text(s, end)).unwrap_or_default();
+        if self.lx.budget.exhausted.get()
+            && c.argv.iter().any(|w| w.dynamic)
+            && c.possible_outputs.is_empty()
+        {
+            // A cap prevented recovering a computed command; fail closed for
+            // consumers of files it could generate.
+            c.possible_outputs_unknown = true;
+        }
         let prog = c.program().unwrap_or("").to_string();
         let shell_prog = matches!(
             prog.rsplit('/').next().unwrap_or(""),
@@ -1719,11 +1903,15 @@ impl Parser {
                 let dynamic_words: Vec<&Word> = c.argv.iter().filter(|w| w.dynamic).collect();
                 let env = self.shell_env_snapshot(&dynamic_words);
                 let mut unknown = BTreeSet::new();
+                let mut unset = BTreeSet::new();
                 let mut templates = BTreeMap::new();
                 for w in c.argv.iter().filter(|w| w.dynamic) {
                     for name in crate::spec::env_refs(&w.text, &w.escaped_dollars) {
                         if self.lx.unknown.contains(name) {
                             unknown.insert(name.to_string());
+                        }
+                        if self.lx.unset.contains(name) {
+                            unset.insert(name.to_string());
                         }
                         if let Some(template) = self.lx.shell_templates.get(name)
                             && !templates.contains_key(name)
@@ -1734,7 +1922,11 @@ impl Parser {
                     }
                 }
                 c.shell_env = Some(env);
-                c.shell_recovery = Box::new(ShellRecovery { unknown, templates });
+                c.shell_recovery = Box::new(ShellRecovery {
+                    unknown,
+                    unset,
+                    templates,
+                });
             }
             let mut exports = BTreeMap::new();
             for name in &self.changed_exports {
@@ -1813,22 +2005,17 @@ impl Parser {
                 for (w, prep) in c.argv.iter().skip(1).zip(prepared) {
                     if let Some((k, v)) = w.text.split_once('=') {
                         if w.dynamic {
-                            if let Some((value, (env, unknown, templates, depth))) = prep {
-                                self.remember_template(
-                                    k.to_string(),
-                                    &value,
-                                    env,
-                                    unknown,
-                                    templates,
-                                    depth,
-                                );
+                            if let Some((value, snapshot)) = prep {
+                                self.remember_template(k.to_string(), &value, snapshot);
                             }
                             self.env.remove(k);
                             Rc::make_mut(&mut self.lx.unknown).insert(k.to_string());
+                            Rc::make_mut(&mut self.lx.unset).remove(k);
                         } else {
                             Rc::make_mut(&mut self.lx.shell_templates).remove(k);
                             self.env.insert(k.to_string(), v.to_string());
                             Rc::make_mut(&mut self.lx.unknown).remove(k);
+                            Rc::make_mut(&mut self.lx.unset).remove(k);
                         }
                         self.exported.insert(k.to_string());
                         self.changed_exports.insert(k.to_string());
@@ -1869,6 +2056,7 @@ impl Parser {
                         self.env.remove(&name);
                         Rc::make_mut(&mut self.lx.unknown).remove(&name);
                         Rc::make_mut(&mut self.lx.shell_templates).remove(&name);
+                        Rc::make_mut(&mut self.lx.unset).insert(name.clone());
                         if self.exported.remove(&name) {
                             self.changed_exports.insert(name);
                         }
@@ -2637,5 +2825,72 @@ mod tests {
         let env = c.shell_env.as_ref().unwrap();
         assert_eq!(env.get("CMD"), Some(&inline));
         assert!(!env.contains_key("A"));
+
+        // Repeated ignored commands reuse an unchanged large referenced value
+        // instead of charging a fresh copy each time.
+        let huge_cmd = format!("node gen.js --pad={} > dist/out.js", "x".repeat(70_000));
+        let mut src = format!("CMD='{huge_cmd}'; ");
+        for _ in 0..80 {
+            src.push_str("echo \"$CMD\"; ");
+        }
+        src.push_str("bash -c \"$CMD\"");
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert!(
+            c.shell_env
+                .as_ref()
+                .is_some_and(|env| env.get("CMD") == Some(&huge_cmd))
+        );
+
+        // Array alternative overflow keeps a sound literal output summary.
+        let r = p(
+            "cmd=(esbuild src/index.ts --outfile=dist/out.js); cmd+=(-a); cmd+=(-b); cmd+=(-c); \
+             cmd+=(-d); \"${cmd[@]}\"",
+        );
+        let c = r.commands.last().unwrap();
+        assert!(
+            c.possible_outputs.iter().any(|w| w.text == "dist/out.js"),
+            "{:?}",
+            c.possible_outputs
+        );
+
+        // Repeated identical command invocations reuse their snapshot and do
+        // not exhaust the budget for a later, different large command.
+        let noop = format!("echo {}", "x".repeat(40_960 - 5));
+        let cmd = format!(
+            "node gen.js --pad={} < ../fixtures/data.json > dist/out.js",
+            "x".repeat(60_000)
+        );
+        let mut src = format!("NOOP='{noop}'; CMD='{cmd}'; ");
+        for _ in 0..120 {
+            src.push_str("bash -c \"$NOOP\"; ");
+        }
+        src.push_str("bash -c \"$CMD\"");
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert!(
+            c.shell_env
+                .as_ref()
+                .is_some_and(|env| env.get("CMD") == Some(&cmd))
+        );
+
+        // Array-copy budget exhaustion keeps known output metadata.
+        let pad = "x".repeat(4096);
+        let mut src = format!("PAD={pad}; noise=(echo \"$PAD\"); ");
+        for _ in 0..256 {
+            src.push_str("\"${noise[@]}\"; ");
+        }
+        src.push_str(
+            "build=(esbuild src/index.js --outfile=dist/out.js \"--define:PAD=$PAD\"); \
+             \"${build[@]}\"",
+        );
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert!(
+            c.possible_outputs.iter().any(|w| w.text == "dist/out.js"),
+            "{:?}",
+            c.possible_outputs
+        );
+        assert!(!c.possible_outputs_unknown);
     }
 }

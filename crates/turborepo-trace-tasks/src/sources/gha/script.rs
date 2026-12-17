@@ -464,6 +464,11 @@ impl RecoveryWork {
     }
 }
 
+struct RecoveryVars<'a> {
+    unknown: &'a std::collections::BTreeSet<String>,
+    unset: &'a std::collections::BTreeSet<String>,
+}
+
 /// Expands known `$VAR` / `${VAR}` references in an outer inline word before
 /// the child shell parses the resulting command text. Values stay literal
 /// source, so operators inside a command variable become syntax only in the
@@ -477,18 +482,20 @@ fn outer_expand_source(
     s: &str,
     env: &Env,
     unknown: &std::collections::BTreeSet<String>,
+    unset: &std::collections::BTreeSet<String>,
     escaped: &[usize],
     child_env: Option<&Env>,
     templates: Option<&std::collections::BTreeMap<String, Word>>,
 ) -> String {
     let mut work = RecoveryWork::new();
-    outer_expand_source_at(s, env, unknown, escaped, child_env, templates, &mut work)
+    let vars = RecoveryVars { unknown, unset };
+    outer_expand_source_at(s, env, &vars, escaped, child_env, templates, &mut work)
 }
 
 fn outer_expand_source_at(
     s: &str,
     env: &Env,
-    unknown: &std::collections::BTreeSet<String>,
+    vars: &RecoveryVars<'_>,
     escaped: &[usize],
     child_env: Option<&Env>,
     templates: Option<&std::collections::BTreeMap<String, Word>>,
@@ -499,6 +506,7 @@ fn outer_expand_source_at(
     let mut out = String::with_capacity(s.len());
     let mut i = 0;
     let mut escaped_idx = 0usize;
+    let mut in_single_quote = false;
     while i < bytes.len() {
         while escaped_idx < escaped.len() && escaped[escaped_idx] < i {
             escaped_idx += 1;
@@ -562,18 +570,22 @@ fn outer_expand_source_at(
                 }
             };
             if !name.is_empty() {
-                let template = if unknown.contains(name) && work.depth < MAX_TEMPLATE_DEPTH {
+                let template = if vars.unknown.contains(name) && work.depth < MAX_TEMPLATE_DEPTH {
                     templates.and_then(|all| all.get(name))
                 } else {
                     None
                 };
                 if template.is_none()
-                    && unknown.contains(name)
+                    && vars.unknown.contains(name)
                     && child_env.is_some_and(|child| child.contains_key(name))
                 {
                     // An unknown outer value must stay unresolved even when a
                     // child-only binding defines the same name.
-                    out.push_str(&format!("${{__TURBO_TRACE_UNKNOWN_{name}}}"));
+                    if in_single_quote {
+                        out.push_str("'$__TURBO_TRACE_UNKNOWN'");
+                    } else {
+                        out.push_str(&format!("${{__TURBO_TRACE_UNKNOWN_{name}}}"));
+                    }
                     i = end;
                     continue;
                 }
@@ -589,13 +601,20 @@ fn outer_expand_source_at(
                     work.visits_left -= 1;
                     let text = blank_odd_whitespace(&template.text);
                     let template_env = template.assignment_env.as_deref().unwrap_or(env);
-                    let template_unknown =
-                        template.assignment_unknown.as_deref().unwrap_or(unknown);
+                    let template_unknown = template
+                        .assignment_unknown
+                        .as_deref()
+                        .unwrap_or(vars.unknown);
+                    let template_unset = template.assignment_unset.as_deref().unwrap_or(vars.unset);
+                    let template_vars = RecoveryVars {
+                        unknown: template_unknown,
+                        unset: template_unset,
+                    };
                     work.depth += 1;
                     let recovered = outer_expand_source_at(
                         &text,
                         template_env,
-                        template_unknown,
+                        &template_vars,
                         &template.escaped_dollars,
                         child_env,
                         template.assignment_templates.as_deref(),
@@ -614,7 +633,7 @@ fn outer_expand_source_at(
                 });
                 let value = if recovered_template.is_some() {
                     recovered_template.as_deref()
-                } else if unknown.contains(name) {
+                } else if vars.unknown.contains(name) {
                     // A dynamic assignment may hold anything, including the
                     // empty string or a value the default would change.
                     None
@@ -622,16 +641,28 @@ fn outer_expand_source_at(
                     match (env.get(name), default_value) {
                         (Some(v), Some((d, true))) if v.is_empty() => Some(d),
                         (Some(v), _) => Some(v.as_str()),
-                        // An absent outer name is not proven unset: the runtime
-                        // environment may define it. Keep the parameter source
-                        // for the child parser instead of recording the default.
+                        // An explicitly unset variable uses the default for both
+                        // `:-` and `-`; an absent ambient name is unknown.
+                        (None, Some((d, _))) if vars.unset.contains(name) => Some(d),
+                        (None, _) if vars.unset.contains(name) => Some(""),
                         (None, _) => None,
                     }
                 };
                 if let Some(value) = value
                     && out.len().saturating_add(value.len()) <= CAP
                 {
-                    out.push_str(value);
+                    if in_single_quote && has_unresolved_recovery(value) {
+                        // Unresolved substitutions inside child single quotes
+                        // would otherwise become static literal paths.
+                        out.push_str("'$__TURBO_TRACE_UNKNOWN'");
+                    } else {
+                        out.push_str(value);
+                    }
+                    i = end;
+                    continue;
+                }
+                if in_single_quote {
+                    out.push_str("'$__TURBO_TRACE_UNKNOWN'");
                     i = end;
                     continue;
                 }
@@ -647,7 +678,7 @@ fn outer_expand_source_at(
                     }
                 }
                 if default_value.is_none()
-                    && !unknown.contains(name)
+                    && !vars.unknown.contains(name)
                     && let Some(child) = child_env
                     && !env.contains_key(name)
                     && child.contains_key(name)
@@ -660,10 +691,28 @@ fn outer_expand_source_at(
         let Some(c) = s[i..].chars().next() else {
             break;
         };
+        if c == '\'' {
+            in_single_quote = !in_single_quote;
+        }
         out.push(c);
         i += c.len_utf8();
     }
     out
+}
+
+/// Whether recovered text still contains an unresolved shell expansion.
+fn has_unresolved_recovery(s: &str) -> bool {
+    let b = s.as_bytes();
+    s.contains('`')
+        || b.iter().enumerate().any(|(i, &c)| {
+            c == b'$'
+                && b.get(i + 1).is_some_and(|n| {
+                    matches!(n, b'(' | b'{')
+                        || n.is_ascii_alphabetic()
+                        || n.is_ascii_digit()
+                        || matches!(n, b'_' | b'@' | b'*' | b'#' | b'?' | b'$' | b'!' | b'-')
+                })
+        })
 }
 
 /// Source of a dynamic inline command word, recovered for reparsing: known
@@ -672,16 +721,19 @@ pub(crate) fn recover_word_source_unknown(
     w: &Word,
     outer_env: &Env,
     unknown: &std::collections::BTreeSet<String>,
+    unset: &std::collections::BTreeSet<String>,
     child_env: Option<&Env>,
     templates: &std::collections::BTreeMap<String, Word>,
 ) -> String {
     let text = blank_odd_whitespace(&w.text);
     let outer_env = w.assignment_env.as_deref().unwrap_or(outer_env);
+    let unset = w.assignment_unset.as_deref().unwrap_or(unset);
     let templates = w.assignment_templates.as_deref().unwrap_or(templates);
     outer_expand_source(
         &text,
         outer_env,
         unknown,
+        unset,
         &w.escaped_dollars,
         child_env,
         Some(templates),
@@ -911,6 +963,9 @@ impl Recognizer for ShellScript {
                             w.assignment_unknown
                                 .as_deref()
                                 .unwrap_or(&cmd.shell_recovery.unknown),
+                            w.assignment_unset
+                                .as_deref()
+                                .unwrap_or(&cmd.shell_recovery.unset),
                             Some(&child_env),
                             &cmd.shell_recovery.templates,
                         ))
@@ -1378,6 +1433,107 @@ mod tests {
         }
         script.push_str("bash -c \"$CMD\"");
         let out = run(&script);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        // Repeated ignored commands must not exhaust snapshots for an
+        // unchanged large command value.
+        let huge_cmd = format!(
+            "node gen.js --pad={} < ../fixtures/data.json > dist/out.js",
+            "x".repeat(70_000)
+        );
+        let mut script = format!("CMD='{huge_cmd}'; ");
+        for _ in 0..80 {
+            script.push_str("echo \"$CMD\"; ");
+        }
+        script.push_str("bash -c \"$CMD\"");
+        let out = run(&script);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        // An explicitly unset variable is proven unset, so its default applies.
+        let out = run(r#"unset OUT; sh -c "node gen.js > ${OUT:-dist}/out.js""#);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(r#"unset OUT; node gen.js > ${OUT:-dist}/out.js"#);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        // An overflowing command array keeps its literal output option.
+        let out = run(
+            "cmd=(esbuild src/index.ts --outfile=dist/out.js); cmd+=(-a); cmd+=(-b); cmd+=(-c); \
+             cmd+=(-d); \"${cmd[@]}\"",
+        );
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        // An unresolved substitution spliced into child single quotes stays
+        // dynamic instead of becoming a static literal filename.
+        let out = run(r#"OUT=$(mktemp); bash -c "node gen.js > '$OUT'""#);
+        assert!(
+            !out.outputs.iter().any(|o| o.path == root.join("$(mktemp)")),
+            "{:?}",
+            out.outputs
+        );
+
+        // The array-copy budget expiring before the build array is expanded
+        // still retains its literal output option.
+        let pad = "x".repeat(4096);
+        let mut noise = format!("PAD={pad}; noise=(echo \"$PAD\"); ");
+        for _ in 0..256 {
+            noise.push_str("\"${noise[@]}\"; ");
+        }
+        noise.push_str(
+            "build=(esbuild src/index.js --outfile=dist/out.js \"--define:PAD=$PAD\"); \
+             \"${build[@]}\"",
+        );
+        let out = run(&noise);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        // Repeated identical large command invocations reuse a cached snapshot
+        // so a later different command still recovers its redirect.
+        let noop = format!("echo {}", "x".repeat(40_960 - 5));
+        let command = format!(
+            "node gen.js --pad={} < ../fixtures/data.json > dist/out.js",
+            "x".repeat(60_000)
+        );
+        let mut repeated = format!("NOOP='{noop}'; CMD='{command}'; ");
+        for _ in 0..120 {
+            repeated.push_str("bash -c \"$NOOP\"; ");
+        }
+        repeated.push_str("bash -c \"$CMD\"");
+        let out = run(&repeated);
         assert!(
             out.outputs
                 .iter()
@@ -1894,12 +2050,13 @@ mod tests {
         let mut vars = std::collections::BTreeMap::new();
         vars.insert("X".to_string(), "expanded".to_string());
         let unknown = std::collections::BTreeSet::new();
+        let unset = std::collections::BTreeSet::new();
         let unmatched = format!("{}$X", "${A:-".repeat(10_000));
-        let out = outer_expand_source(&unmatched, &vars, &unknown, &[], None, None);
+        let out = outer_expand_source(&unmatched, &vars, &unknown, &unset, &[], None, None);
         assert_eq!(out, unmatched);
         let escaped: Vec<usize> = (0..20_000).collect();
         let dollars = format!("{}$UNKNOWN", "$".repeat(20_000));
-        let out = outer_expand_source(&dollars, &vars, &unknown, &escaped, None, None);
+        let out = outer_expand_source(&dollars, &vars, &unknown, &unset, &escaped, None, None);
         assert_eq!(out, dollars);
     }
 

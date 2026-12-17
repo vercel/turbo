@@ -380,6 +380,10 @@ fn a_rejected_command_assignment_keeps_its_output_redirect() {
 }
 
 fn assert_generated_output_links_consumer(label: &str, script: &str) {
+    assert_generated_output_links_consumer_changed(label, script, "packages/fixtures/data.json");
+}
+
+fn assert_generated_output_links_consumer_changed(label: &str, script: &str, changed: &str) {
     let d = tempfile::tempdir().unwrap();
     let r = d.path();
     write(
@@ -404,6 +408,7 @@ fn assert_generated_output_links_consumer(label: &str, script: &str) {
         "packages/app/package.json",
         &serde_json::to_string(&package).unwrap(),
     );
+    write(r, "packages/app/src/index.js", "export const value = 1;\n");
     write(
         r,
         "packages/app/gen.js",
@@ -433,7 +438,7 @@ fn assert_generated_output_links_consumer(label: &str, script: &str) {
          --filter @acme/app generate\n      - run: pnpm --filter web test\n",
     );
     assert_eq!(
-        selected(r, "packages/fixtures/data.json"),
+        selected(r, changed),
         ["apps/web/lib/entry.test.js"],
         "{label}"
     );
@@ -491,10 +496,96 @@ fn unset_function_cleanup_preserves_output_variable_links() {
 #[test]
 fn exhausted_argument_budget_keeps_short_output_redirect_links() {
     let pad = "x".repeat(4096);
+    for suffix in ["O=dist/out.js;", "D=dist; O=$D/out.js;"] {
+        let mut script = format!("A={pad}; ");
+        for _ in 0..144 {
+            script.push_str("B=$A; ");
+        }
+        script.push_str(&format!(
+            "{suffix} node gen.js < ../fixtures/data.json > $O"
+        ));
+        assert_generated_output_links_consumer("exhausted argument budget output", &script);
+    }
+}
+
+#[test]
+fn repeated_ignored_commands_keep_large_command_output_links() {
+    let command = format!(
+        "node gen.js --pad={} < ../fixtures/data.json > dist/out.js",
+        "x".repeat(70_000)
+    );
+    let mut script = format!("CMD='{command}'; ");
+    for _ in 0..80 {
+        script.push_str("echo \"$CMD\"; ");
+    }
+    script.push_str("bash -c \"$CMD\"");
+    assert_generated_output_links_consumer("repeated ignored command snapshots", &script);
+}
+
+#[test]
+fn explicit_unset_default_keeps_output_links() {
+    assert_generated_output_links_consumer(
+        "explicit unset default",
+        r#"unset OUT; sh -c "node gen.js < ../fixtures/data.json > ${OUT:-dist}/out.js""#,
+    );
+}
+
+#[test]
+fn array_overflow_keeps_literal_output_links() {
+    assert_generated_output_links_consumer(
+        "array overflow output summary",
+        "cmd=(node gen.js --outfile=dist/out.js); cmd+=(-a); cmd+=(-b); cmd+=(-c); cmd+=(-d); \
+         \"${cmd[@]}\" < ../fixtures/data.json",
+    );
+}
+
+#[test]
+fn output_recovery_budget_exhaustion_still_selects_consumers() {
+    let pad = "x".repeat(4096);
     let mut script = format!("A={pad}; ");
-    for _ in 0..144 {
+    for _ in 0..209 {
         script.push_str("B=$A; ");
     }
     script.push_str("O=dist/out.js; node gen.js < ../fixtures/data.json > $O");
-    assert_generated_output_links_consumer("exhausted argument budget output", &script);
+    assert_generated_output_links_consumer("output recovery fallback", &script);
+}
+
+#[test]
+fn repeated_command_snapshot_reuse_keeps_output_links() {
+    let noop = format!("echo {}", "x".repeat(40_960 - 5));
+    let command = format!(
+        "node gen.js --pad={} < ../fixtures/data.json > dist/out.js",
+        "x".repeat(60_000)
+    );
+    let mut script = format!("NOOP='{noop}'; CMD='{command}'; ");
+    for _ in 0..120 {
+        script.push_str("bash -c \"$NOOP\"; ");
+    }
+    script.push_str("bash -c \"$CMD\"");
+    assert_generated_output_links_consumer("snapshot reuse", &script);
+}
+
+#[test]
+fn array_copy_budget_exhaustion_keeps_output_links() {
+    let pad = "x".repeat(4096);
+    let mut script = format!("PAD={pad}; noise=(echo \"$PAD\"); ");
+    for _ in 0..256 {
+        script.push_str("\"${noise[@]}\"; ");
+    }
+    script.push_str(
+        "build=(esbuild src/index.js --outfile=dist/out.js \"--define:PAD=$PAD\"); \"${build[@]}\"",
+    );
+    assert_generated_output_links_consumer_changed(
+        "array copy budget output",
+        &script,
+        "packages/app/src/index.js",
+    );
+}
+
+#[test]
+fn single_quoted_unresolved_substitution_stays_dynamic() {
+    assert_generated_output_links_consumer(
+        "single-quoted substitution",
+        r#"OUT=$(mktemp); bash -c "node gen.js < ../fixtures/data.json > '$OUT'""#,
+    );
 }

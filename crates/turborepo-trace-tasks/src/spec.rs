@@ -1240,6 +1240,10 @@ pub struct Word {
     /// assigned, alongside [`Word::assignment_env`].
     #[serde(skip)]
     pub assignment_unknown: Option<std::sync::Arc<std::collections::BTreeSet<String>>>,
+    /// Shell variables explicitly unset when the word or template was
+    /// assigned, so parameter defaults can resolve for proven-unset names.
+    #[serde(skip)]
+    pub assignment_unset: Option<std::sync::Arc<std::collections::BTreeSet<String>>>,
     /// Recovery templates of dynamic variables referenced by an assignment
     /// template, snapshotted when it was assigned.
     #[serde(skip)]
@@ -1290,6 +1294,7 @@ fn word_eq(a: &Word, b: &Word, work: &mut WordEqWork) -> bool {
             result = false;
         } else if same_snapshot(&a.assignment_env, &b.assignment_env)
             && same_snapshot(&a.assignment_unknown, &b.assignment_unknown)
+            && same_snapshot(&a.assignment_unset, &b.assignment_unset)
             && same_snapshot(&a.assignment_templates, &b.assignment_templates)
         {
             // Identical shared snapshots (including both absent) need no
@@ -1300,6 +1305,8 @@ fn word_eq(a: &Word, b: &Word, work: &mut WordEqWork) -> bool {
             let eb = b.assignment_env.as_deref();
             let ua = a.assignment_unknown.as_deref();
             let ub = b.assignment_unknown.as_deref();
+            let sa = a.assignment_unset.as_deref();
+            let sb = b.assignment_unset.as_deref();
             let ta = a.assignment_templates.as_deref();
             let tb = b.assignment_templates.as_deref();
             for name in env_refs(&a.text, &a.escaped_dollars) {
@@ -1307,7 +1314,9 @@ fn word_eq(a: &Word, b: &Word, work: &mut WordEqWork) -> bool {
                 let vb = eb.and_then(|e| e.get(name));
                 let ka = va.is_none() && ua.is_some_and(|u| u.contains(name));
                 let kb = vb.is_none() && ub.is_some_and(|u| u.contains(name));
-                if va != vb || ka != kb {
+                let ua_unset = sa.is_some_and(|s| s.contains(name));
+                let ub_unset = sb.is_some_and(|s| s.contains(name));
+                if va != vb || ka != kb || ua_unset != ub_unset {
                     result = false;
                     break;
                 }
@@ -1461,6 +1470,7 @@ impl Word {
             escaped_dollars: Vec::new(),
             assignment_env: None,
             assignment_unknown: None,
+            assignment_unset: None,
             assignment_templates: None,
             assignment_template_depth: 0,
         }
@@ -1514,6 +1524,9 @@ pub struct ShellRecovery {
     /// Names assigned a dynamic value (and not since reassigned a known one),
     /// so recovery does not treat their absence from `shell_env` as unset.
     pub unknown: BTreeSet<String>,
+    /// Names explicitly unset by the outer shell, so parameter defaults can
+    /// resolve for proven-unset variables.
+    pub unset: BTreeSet<String>,
     /// Source templates of variables assigned dynamic values, so inline-shell
     /// recovery can still find their literal paths (such as output redirects)
     /// after a rejected expansion. Each template snapshots the environment and
@@ -1557,6 +1570,14 @@ pub struct Command {
     /// Dynamic shell variables and their recovery templates.
     #[serde(skip)]
     pub shell_recovery: Box<ShellRecovery>,
+    /// Literal output paths recovered from an array summary when exact command
+    /// alternatives overflowed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub possible_outputs: Vec<Word>,
+    /// A bounded expansion discarded a write target: the command may produce
+    /// files whose names are not known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub possible_outputs_unknown: bool,
 }
 
 impl Command {
