@@ -864,7 +864,7 @@ impl DiscoveryMatcher<'_> {
                     (true, Some(r)) => r.as_str(),
                     _ => abs.as_str(),
                 };
-                regex_prefix_rank(re.source(), subject)?
+                regex_prefix_rank(re.source(), re.flags(), subject)?
             }
         };
         let excluded = self.d.exclude.iter().zip(&self.exclude).any(|(raw, p)| {
@@ -983,11 +983,21 @@ impl DiscoveryMatcher<'_> {
 
 /// Longest literal path prefix of a regex, used to rank fallback directory
 /// routes when the include is a regex rather than a glob.
-fn regex_prefix_rank(source: &str, subject: &str) -> Option<usize> {
-    let (anchored, literals) = regex_literal_segments(source);
+fn regex_prefix_rank(source: &str, flags: &str, subject: &str) -> Option<usize> {
+    let (anchored, mut literals) = regex_literal_segments(source);
     if literals.is_empty() {
         return Some(0);
     }
+    let lower_subject;
+    let subject = if flags.contains('i') {
+        for literal in &mut literals {
+            *literal = literal.to_lowercase();
+        }
+        lower_subject = subject.to_lowercase();
+        lower_subject.as_str()
+    } else {
+        subject
+    };
     let body = literals.join("/");
     let pattern = if anchored {
         format!("{body}/**")
@@ -1421,6 +1431,48 @@ mod tests {
             include: vec![TestPattern::Glob(
                 "**/{a/third/**/*.test.js,b/third/**/*.test.ts}".into(),
             )],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    #[test]
+    fn enumerate_keeps_ignore_case_regex_include_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Regex(JsRegex::new(
+                r"b/THIRD/.*\.test\.ts$",
+                "i",
+            ))],
             ..TestDiscovery::default()
         };
         let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());

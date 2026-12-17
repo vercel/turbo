@@ -388,71 +388,77 @@ impl Workspace {
             // excluded prefixes, so the workspace patterns still select
             // alias-only packages without admitting excluded fixtures.
             for pat in &include {
-                let (prefix, _) = crate::glob::split_static_prefix(pat);
-                let base = if prefix.is_empty() {
-                    root.to_path_buf()
-                } else {
-                    root.join(prefix)
-                };
-                let mut visit = |d: &Path| {
-                    let Ok(rel) = d.strip_prefix(root) else {
-                        return;
+                for expanded in crate::glob::expand_braces(pat) {
+                    let pat = expanded.as_str();
+                    let (prefix, _) = crate::glob::split_static_prefix(pat);
+                    let base = if prefix.is_empty() {
+                        root.to_path_buf()
+                    } else {
+                        root.join(prefix)
                     };
-                    let rel = rel.to_string_lossy().replace('\\', "/");
-                    if rel.is_empty()
-                        || !crate::glob::matches(pat, &rel)
-                        || exclude.iter().any(|e| crate::glob::matches(e, &rel))
-                    {
-                        return;
-                    }
-                    if fsx::is_file(&d.join("package.json")) {
-                        rels.push(rel);
-                    }
-                };
-                let mut prune = |d: &Path| {
-                    let Ok(rel) = d.strip_prefix(root) else {
-                        return false;
+                    let mut visit = |d: &Path| {
+                        let Ok(rel) = d.strip_prefix(root) else {
+                            return;
+                        };
+                        let rel = rel.to_string_lossy().replace('\\', "/");
+                        if rel.is_empty()
+                            || !crate::glob::matches(pat, &rel)
+                            || exclude.iter().any(|e| crate::glob::matches(e, &rel))
+                        {
+                            return;
+                        }
+                        if fsx::is_file(&d.join("package.json")) {
+                            rels.push(rel);
+                        }
                     };
-                    let rel = rel.to_string_lossy().replace('\\', "/");
-                    if rel.is_empty() {
-                        return false;
-                    }
-                    let probe = format!("{rel}/x");
-                    exclude.iter().any(|e| {
-                        (e == "**" || e.ends_with("/**")) && crate::glob::matches(e, &probe)
-                    })
-                };
-                let mut rank = |d: &Path| {
-                    let Ok(rel) = d.strip_prefix(root) else {
-                        return Some(0);
+                    let mut prune = |d: &Path| {
+                        let Ok(rel) = d.strip_prefix(root) else {
+                            return false;
+                        };
+                        let rel = rel.to_string_lossy().replace('\\', "/");
+                        if rel.is_empty() {
+                            return false;
+                        }
+                        let probe = format!("{rel}/x");
+                        exclude.iter().any(|e| {
+                            (e == "**" || e.ends_with("/**")) && crate::glob::matches(e, &probe)
+                        })
                     };
-                    let rel = rel.to_string_lossy().replace('\\', "/");
-                    crate::glob::prefix_rank(pat, &rel).map(|rank| {
-                        let partial_exclude = exclude.iter().any(|e| {
-                            let segs: Vec<&str> = e.split('/').collect();
-                            let end = segs.iter().position(|&s| s == "**").unwrap_or(segs.len());
-                            if end == 0 {
-                                return false;
-                            }
-                            let prefix = segs[..end].join("/");
-                            let mut cum = String::new();
-                            for (i, seg) in rel.split('/').enumerate() {
-                                if i > 0 {
-                                    cum.push('/');
+                    let mut rank = |d: &Path| {
+                        let Ok(rel) = d.strip_prefix(root) else {
+                            return Some(0);
+                        };
+                        let rel = rel.to_string_lossy().replace('\\', "/");
+                        crate::glob::prefix_rank(pat, &rel).map(|rank| {
+                            let partial_exclude = exclude.iter().any(|e| {
+                                let segs: Vec<&str> = e.split('/').collect();
+                                let end =
+                                    segs.iter().position(|&s| s == "**").unwrap_or(segs.len());
+                                if end == 0 {
+                                    return false;
                                 }
-                                cum.push_str(seg);
-                                if !seg.is_empty() && crate::glob::matches(&prefix, &cum) {
-                                    return true;
+                                let prefix = segs[..end].join("/");
+                                let mut cum = String::new();
+                                for (i, seg) in rel.split('/').enumerate() {
+                                    if i > 0 {
+                                        cum.push('/');
+                                    }
+                                    cum.push_str(seg);
+                                    if !seg.is_empty() && crate::glob::matches(&prefix, &cum) {
+                                        return true;
+                                    }
                                 }
-                            }
-                            false
-                        });
-                        rank.saturating_mul(2) + usize::from(!partial_exclude)
-                    })
-                };
-                fsx::walk_dirs_dedup(&base, &mut prune, &mut rank, &mut visit);
+                                false
+                            });
+                            rank.saturating_mul(2) + usize::from(!partial_exclude)
+                        })
+                    };
+                    fsx::walk_dirs_dedup(&base, &mut prune, &mut rank, &mut visit);
+                }
             }
         }
+        rels.sort();
+        rels.dedup();
         Workspace::from_roots(root, rels)
     }
 

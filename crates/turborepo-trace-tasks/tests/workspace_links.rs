@@ -650,3 +650,41 @@ fn discover_keeps_accepted_alias_past_wildcard_partial_exclusion() {
     let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
     assert!(ws.package("wildcard-exclude-alias").is_some(), "{found:?}");
 }
+
+#[test]
+fn discover_keeps_alias_package_with_brace_workspace_alternatives() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().canonicalize().unwrap();
+    write(
+        &root,
+        "package.json",
+        r#"{"workspaces":["packages/{a/third/**/missing,b/third/**}"]}"#,
+    );
+    for d in ["shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    write(
+        &root,
+        "d5/package.json",
+        r#"{"name":"brace-workspace-alias","version":"1.0.0"}"#,
+    );
+    for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+        turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+    }
+    for i in 0..5 {
+        turborepo_trace_core::os::symlink(
+            format!("../d{}", i + 1),
+            root.join(format!("d{i}/next")),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(root.join("packages")).unwrap();
+    for alias in ["a", "b"] {
+        turborepo_trace_core::os::symlink("../shared", root.join(format!("packages/{alias}")))
+            .unwrap();
+    }
+
+    let ws = discover(&root);
+    let found: Vec<&str> = ws.packages.iter().map(|p| p.rel.as_str()).collect();
+    assert!(ws.package("brace-workspace-alias").is_some(), "{found:?}");
+}
