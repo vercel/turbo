@@ -67,17 +67,39 @@ fn go_work_above(dir: &Path) -> Option<PathBuf> {
         .find(|w| w.fx_is_file())
 }
 
+/// The most nested-module directories collected for one module. Past it the
+/// listing is incomplete: excludes are not treated as the full set, and the
+/// load reports an uncertainty so selection does not skip the module's tests.
+const MAX_NESTED_MODULES: usize = 8_192;
+
 /// Directories of nested modules below `root` (not `root` itself), for
 /// discovery excludes: the ones `./...` would reach (not below a skipped
-/// directory), outermost only.
+/// directory), outermost only. The second value is set when the walk hit
+/// [`MAX_NESTED_MODULES`] and stopped collecting.
 ///
 /// The `go.mod` files below the root say which they are, and the walk asks for
 /// those alone ([`fsx::walk_files_matching`]): a caller that keeps the result
 /// (the load of the module, for every Go file below it) depends on that
 /// listing, not on the entries of every directory of the module.
-fn nested_modules(root: &Path) -> Vec<PathBuf> {
+///
+/// Outermost directories are the ones no earlier path in sorted order prefixes.
+/// After sorting, the last kept path is the only one that can still prefix the
+/// next, so nested paths drop in one pass and sibling modules stay.
+fn nested_modules(root: &Path) -> (Vec<PathBuf>, bool) {
+    nested_modules_limited(root, MAX_NESTED_MODULES)
+}
+
+fn nested_modules_limited(root: &Path, limit: usize) -> (Vec<PathBuf>, bool) {
     let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut truncated = false;
     fsx::walk_files_matching(root, "**/go.mod", &mut |p| {
+        if truncated {
+            return;
+        }
+        if dirs.len() >= limit {
+            truncated = true;
+            return;
+        }
         let Some(dir) = p.parent().filter(|d| *d != root) else {
             return;
         };
@@ -89,10 +111,23 @@ fn nested_modules(root: &Path) -> Vec<PathBuf> {
             dirs.push(dir.to_path_buf());
         }
     });
+    (outermost_dirs(dirs), truncated)
+}
+
+/// The outermost directories of `dirs`: a path nested under an earlier one is
+/// dropped. `dirs` need not be sorted.
+fn outermost_dirs(mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     dirs.sort();
-    let all = dirs.clone();
-    dirs.retain(|d| !all.iter().any(|o| o != d && d.starts_with(o)));
-    dirs
+    dirs.dedup();
+    let mut kept: Vec<PathBuf> = Vec::new();
+    for d in dirs {
+        // Do not pop a sibling. `/mod/a` is outermost even when `/mod/c` follows.
+        if kept.last().is_some_and(|top| d.starts_with(top)) {
+            continue;
+        }
+        kept.push(d);
+    }
+    kept
 }
 
 /// Walks directories below `root` as `./...` does; `f` returns whether to
@@ -207,7 +242,21 @@ impl Framework for GoTest {
             TestPattern::Glob("**/.*/**".into()),
             TestPattern::Glob("**/_*/**".into()),
         ];
-        for n in nested_modules(&root) {
+        let (nested, nested_truncated) = nested_modules(&root);
+        if nested_truncated {
+            uncertainties.push(FrameworkUncertainty {
+                kind: UncertaintyKind::PatternTooBroad,
+                file: config.to_path_buf(),
+                line: 0,
+                field: Some("nested modules".into()),
+                detail: format!(
+                    "more than {MAX_NESTED_MODULES} nested modules under {}; discovery excludes \
+                     are incomplete, so this module's tests are not skipped",
+                    root.display()
+                ),
+            });
+        }
+        for n in nested {
             if let Ok(rel) = n.strip_prefix(&root) {
                 exclude.push(TestPattern::Glob(format!("{}/**", rel.display())));
             }
@@ -287,7 +336,11 @@ impl Framework for GoTest {
         if td.fx_is_dir() {
             let mut n = 0usize;
             let mut truncated = false;
-            fsx::walk_files(&td, &mut |p| {
+            let mut seen = std::collections::HashSet::new();
+            let mut visit = |p: &Path| {
+                if !seen.insert(p.to_path_buf()) {
+                    return;
+                }
                 if n < MAX_TESTDATA {
                     out.entries.push(InputRef {
                         role: InputRole::TestData,
@@ -297,7 +350,11 @@ impl Framework for GoTest {
                     truncated = true;
                 }
                 n += 1;
-            });
+            };
+            if !fsx::walk_files(&td, &mut visit) {
+                fsx::walk_real_files(&td, &mut visit);
+                truncated = true;
+            }
             if truncated {
                 out.uncertainties.push(FrameworkUncertainty {
                     kind: UncertaintyKind::PatternTooBroad,
@@ -469,5 +526,61 @@ mod tests {
     #[test]
     fn registered() {
         assert!(crate::framework("gotest").is_some());
+    }
+
+    #[test]
+    fn nested_module_excludes_keep_outermost_only() {
+        let root = PathBuf::from("/mod");
+        let dirs = outermost_dirs(vec![
+            root.join("a"),
+            root.join("a/b"),
+            root.join("c"),
+            root.join("c/d/e"),
+            root.join("a"),
+        ]);
+        assert_eq!(dirs, [root.join("a"), root.join("c")]);
+    }
+
+    #[test]
+    #[allow(clippy::expect_used, clippy::unwrap_used)]
+    fn nested_module_budget_is_an_uncertainty() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        std::fs::write(root.join("go.mod"), "module example.com/root\n").unwrap();
+        for i in 0..3 {
+            let dir = root.join(format!("m{i}"));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("go.mod"), format!("module example.com/m{i}\n")).unwrap();
+        }
+        let inputs = GoTest.load(&root.join("go.mod"));
+        assert!(
+            inputs.uncertainties.is_empty(),
+            "{:?}",
+            inputs.uncertainties
+        );
+        let excludes: Vec<&str> = inputs.projects[0]
+            .discovery
+            .exclude
+            .iter()
+            .filter_map(|p| match p {
+                TestPattern::Glob(g) => Some(g.as_str()),
+                TestPattern::Regex(_) => None,
+            })
+            .collect();
+        assert!(
+            excludes.iter().any(|g| g.starts_with("m0/")),
+            "{excludes:?}"
+        );
+        assert!(
+            excludes.iter().any(|g| g.starts_with("m1/")),
+            "{excludes:?}"
+        );
+        assert!(
+            excludes.iter().any(|g| g.starts_with("m2/")),
+            "{excludes:?}"
+        );
+        let (kept, truncated) = nested_modules_limited(root, 1);
+        assert!(truncated);
+        assert!(kept.len() <= 1, "{kept:?}");
     }
 }

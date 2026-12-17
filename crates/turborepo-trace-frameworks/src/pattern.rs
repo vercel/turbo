@@ -316,22 +316,34 @@ fn translate(src: &str, flags: &str) -> String {
 /// A glob compiled to a regex. Returns the regex source (anchored) and whether
 /// the translation over-approximates (`!(...)`).
 pub fn glob_to_regex(glob: &str) -> (String, bool) {
+    if glob.chars().count() > MAX_GLOB_CHARS {
+        return ("^.*$".to_owned(), true);
+    }
     let g = glob.strip_prefix("./").unwrap_or(glob);
     let mut approx = false;
-    let body = glob_body(g, &mut approx, 0);
+    let mut work = 0usize;
+    let body = glob_body(g, &mut approx, 0, &mut work);
+    if work > MAX_GLOB_WORK {
+        return ("^.*$".to_owned(), true);
+    }
     (format!("^{body}$"), approx)
 }
 
 /// How deep groups (`(…)`, `{…}`, extglobs) of a glob may nest. A part nested
 /// deeper is translated as "anything", an over-approximation.
 const MAX_GLOB_NESTING: usize = 32;
+/// Patterns longer than this are not translated: the result is "anything".
+const MAX_GLOB_CHARS: usize = 4_096;
+/// Characters visited, plus characters written, across one translation.
+const MAX_GLOB_WORK: usize = 200_000;
 
-fn glob_body(g: &str, approx: &mut bool, depth: usize) -> String {
-    if depth > MAX_GLOB_NESTING {
+fn glob_body(g: &str, approx: &mut bool, depth: usize, work: &mut usize) -> String {
+    if depth > MAX_GLOB_NESTING || !charge_glob(work, g.chars().count(), approx) {
         *approx = true;
         return ".*".to_owned();
     }
     let b: Vec<char> = g.chars().collect();
+    let closes = delimiter_closes(&b);
     let mut out = String::new();
     let mut i = 0;
     while i < b.len() {
@@ -339,12 +351,12 @@ fn glob_body(g: &str, approx: &mut bool, depth: usize) -> String {
         // Extglobs.
         if matches!(c, '?' | '*' | '+' | '@' | '!')
             && b.get(i + 1) == Some(&'(')
-            && let Some(close) = find_close(&b, i + 1, '(', ')')
+            && let Some(close) = close_of(&closes, i + 1)
         {
             let inner: String = b[i + 2..close].iter().collect();
             let alts: Vec<String> = split_top(&inner, '|')
                 .iter()
-                .map(|a| glob_body(a, approx, depth + 1))
+                .map(|a| glob_body(a, approx, depth + 1, work))
                 .collect();
             let group = format!("(?:{})", alts.join("|"));
             match c {
@@ -383,7 +395,7 @@ fn glob_body(g: &str, approx: &mut bool, depth: usize) -> String {
                 out.push_str("[^/]*");
             }
             '?' => out.push_str("[^/]"),
-            '[' => match find_close(&b, i, '[', ']') {
+            '[' => match close_of(&closes, i) {
                 Some(close) if close > i + 1 => {
                     let mut cls: String = b[i + 1..close].iter().collect();
                     if let Some(rest) = cls.strip_prefix('!') {
@@ -397,14 +409,14 @@ fn glob_body(g: &str, approx: &mut bool, depth: usize) -> String {
                 }
                 _ => out.push_str("\\["),
             },
-            '{' => match find_close(&b, i, '{', '}') {
+            '{' => match close_of(&closes, i) {
                 Some(close) => {
                     let inner: String = b[i + 1..close].iter().collect();
                     let parts = split_top(&inner, ',');
                     if parts.len() > 1 {
                         let alts: Vec<String> = parts
                             .iter()
-                            .map(|a| glob_body(a, approx, depth + 1))
+                            .map(|a| glob_body(a, approx, depth + 1, work))
                             .collect();
                         out.push_str(&format!("(?:{})", alts.join("|")));
                     } else {
@@ -417,12 +429,12 @@ fn glob_body(g: &str, approx: &mut bool, depth: usize) -> String {
             },
             // A plain group: picomatch keeps parentheses as a regex group, with `|`
             // alternatives (`*.(test|spec).ts`).
-            '(' => match find_close(&b, i, '(', ')') {
+            '(' => match close_of(&closes, i) {
                 Some(close) => {
                     let inner: String = b[i + 1..close].iter().collect();
                     let alts: Vec<String> = split_top(&inner, '|')
                         .iter()
-                        .map(|a| glob_body(a, approx, depth + 1))
+                        .map(|a| glob_body(a, approx, depth + 1, work))
                         .collect();
                     out.push_str(&format!("(?:{})", alts.join("|")));
                     i = close + 1;
@@ -439,28 +451,62 @@ fn glob_body(g: &str, approx: &mut bool, depth: usize) -> String {
         }
         i += 1;
     }
+    if !charge_glob(work, out.len(), approx) {
+        return ".*".to_owned();
+    }
     out
 }
 
-fn find_close(b: &[char], open_at: usize, open: char, close: char) -> Option<usize> {
-    let mut depth = 0;
-    let mut i = open_at;
+/// Matching closer for each opener, from one left-to-right pass. `()`, `{}` and
+/// `[]` are counted apart, as [`glob_body`] looks up one kind at a time. An
+/// opener with no closer is `None` (no second scan of the failed suffix).
+fn delimiter_closes(b: &[char]) -> Vec<Option<usize>> {
+    let mut close_at = vec![None; b.len()];
+    let (mut paren, mut brace, mut bracket) = (Vec::new(), Vec::new(), Vec::new());
+    let mut i = 0;
     while i < b.len() {
         if b[i] == '\\' {
             i += 2;
             continue;
         }
-        if b[i] == open {
-            depth += 1;
-        } else if b[i] == close {
-            depth -= 1;
-            if depth == 0 {
-                return Some(i);
+        match b[i] {
+            '(' => paren.push(i),
+            '{' => brace.push(i),
+            '[' => bracket.push(i),
+            ')' => {
+                if let Some(open) = paren.pop() {
+                    close_at[open] = Some(i);
+                }
             }
+            '}' => {
+                if let Some(open) = brace.pop() {
+                    close_at[open] = Some(i);
+                }
+            }
+            ']' => {
+                if let Some(open) = bracket.pop() {
+                    close_at[open] = Some(i);
+                }
+            }
+            _ => {}
         }
         i += 1;
     }
-    None
+    close_at
+}
+
+fn close_of(closes: &[Option<usize>], open_at: usize) -> Option<usize> {
+    closes.get(open_at).copied().flatten()
+}
+
+fn charge_glob(work: &mut usize, n: usize, approx: &mut bool) -> bool {
+    *work = work.saturating_add(n);
+    if *work > MAX_GLOB_WORK {
+        *approx = true;
+        false
+    } else {
+        true
+    }
 }
 
 /// Splits on `sep` outside `{}`, `()` and `[]`.
@@ -502,11 +548,12 @@ pub fn glob_is_exact(glob: &str) -> bool {
         return false;
     }
     let b: Vec<char> = glob.chars().collect();
+    let closes = delimiter_closes(&b);
     let mut i = 0;
     while i < b.len() {
         match b[i] {
             '\\' => i += 1,
-            '{' => match find_close(&b, i, '{', '}') {
+            '{' => match close_of(&closes, i) {
                 Some(close) => {
                     let inner: String = b[i + 1..close].iter().collect();
                     if inner.contains("..") {
@@ -515,8 +562,8 @@ pub fn glob_is_exact(glob: &str) -> bool {
                 }
                 None => return false,
             },
-            '(' if find_close(&b, i, '(', ')').is_none() => return false,
-            '[' if find_close(&b, i, '[', ']').is_none() => return false,
+            '(' if close_of(&closes, i).is_none() => return false,
+            '[' if close_of(&closes, i).is_none() => return false,
             _ => {}
         }
         i += 1;
@@ -579,6 +626,101 @@ pub(crate) fn automaton_text(p: &TestPattern) -> String {
 /// Matches a glob against a path (convenience for tests and callers).
 pub fn glob_matches(glob: &str, path: &str) -> bool {
     Regex::new(&glob_to_regex(glob).0).is_ok_and(|r| r.is_match(path))
+}
+
+/// How many leading segments of `pattern` can be matched by `rel` as a prefix
+/// of some descendant path (higher is more specific). `None` when `rel` is
+/// incompatible with the pattern's anchored prefix.
+pub fn prefix_rank(pattern: &str, rel: &str) -> Option<usize> {
+    expand_braces(pattern)
+        .iter()
+        .filter_map(|pat| prefix_rank_one(pat.strip_prefix("./").unwrap_or(pat), rel))
+        .max()
+}
+
+pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
+    let b = pattern.as_bytes();
+    let Some(open) = b.iter().position(|&c| c == b'{') else {
+        return vec![pattern.to_string()];
+    };
+    let mut depth = 0;
+    let mut close = None;
+    let mut commas = Vec::new();
+    for (i, &c) in b.iter().enumerate().skip(open) {
+        match c {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            b',' if depth == 1 => commas.push(i),
+            _ => {}
+        }
+    }
+    let Some(close) = close else {
+        return vec![pattern.to_string()];
+    };
+    if commas.is_empty() {
+        return vec![pattern.to_string()];
+    }
+    let mut starts = Vec::with_capacity(commas.len() + 1);
+    starts.push(open + 1);
+    starts.extend(commas.iter().map(|c| c + 1));
+    let mut ends = commas;
+    ends.push(close);
+    let prefix = &pattern[..open];
+    let suffix = &pattern[close + 1..];
+    let mut out = Vec::new();
+    for (start, end) in starts.iter().zip(&ends) {
+        if out.len() >= 256 {
+            break;
+        }
+        let alt = &pattern[*start..*end];
+        for expanded in expand_braces(&format!("{prefix}{alt}{suffix}")) {
+            if out.len() >= 256 {
+                break;
+            }
+            out.push(expanded);
+        }
+    }
+    out
+}
+
+fn prefix_rank_one(pattern: &str, rel: &str) -> Option<usize> {
+    let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let rel: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    let n = pat.len();
+    let mut states = vec![false; n + 1];
+    states[0] = true;
+    let close = |states: &mut Vec<bool>| {
+        let mut i = 0;
+        while i < n {
+            if states[i] && pat[i] == "**" {
+                states[i + 1] = true;
+            }
+            i += 1;
+        }
+    };
+    close(&mut states);
+    for seg in rel {
+        let mut next = vec![false; n + 1];
+        for j in 0..=n {
+            if !states[j] {
+                continue;
+            }
+            if j < n && pat[j] == "**" {
+                next[j] = true;
+            } else if j < n && glob_matches(pat[j], seg) {
+                next[j + 1] = true;
+            }
+        }
+        close(&mut next);
+        states = next;
+    }
+    states.iter().rposition(|&x| x)
 }
 
 #[cfg(test)]
@@ -660,6 +802,22 @@ mod tests {
         ] {
             assert!(!glob_is_exact(inexact), "{inexact}");
         }
+    }
+
+    /// An unmatched group is a literal parenthesis, found in one pass. A
+    /// pattern over the length budget is "anything", not a translation of
+    /// the suffix.
+    #[test]
+    fn unmatched_groups_and_length_budget() {
+        assert!(glob_matches("app/(auth/*.ts", "app/(auth/a.ts"));
+        assert!(!glob_matches("app/(auth/*.ts", "app/auth/a.ts"));
+        assert!(!glob_is_exact("app/(auth/*.ts"));
+        assert!(glob_matches("a{b.ts", "a{b.ts"));
+        let long = "a".repeat(MAX_GLOB_CHARS + 8);
+        let (re, approx) = glob_to_regex(&long);
+        assert!(approx);
+        assert_eq!(re, "^.*$");
+        assert!(!glob_is_exact(&long));
     }
 
     #[test]
