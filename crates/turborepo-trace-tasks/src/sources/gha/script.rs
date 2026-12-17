@@ -622,8 +622,10 @@ fn outer_expand_source_at(
                     match (env.get(name), default_value) {
                         (Some(v), Some((d, true))) if v.is_empty() => Some(d),
                         (Some(v), _) => Some(v.as_str()),
-                        (None, Some((d, _))) => Some(d),
-                        (None, None) => None,
+                        // An absent outer name is not proven unset: the runtime
+                        // environment may define it. Keep the parameter source
+                        // for the child parser instead of recording the default.
+                        (None, _) => None,
                     }
                 };
                 if let Some(value) = value
@@ -1306,6 +1308,25 @@ mod tests {
             out.outputs
         );
 
+        // A name never assigned in the script is not proven unset at runtime;
+        // recovery must not record the default path as definite.
+        let out = run(r#"sh -c "node gen.js > ${OUT:-dist}/out.js""#);
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+        let out = run(r#"concurrently "node gen.js > ${OUT:-dist}/out.js""#);
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
         let out = run(r#"OUT=$(printf generated); OUT=child sh -c "node gen.js > dist/$OUT.js""#);
         assert!(
             !out.outputs
@@ -1330,6 +1351,37 @@ mod tests {
             out.outputs
                 .iter()
                 .any(|o| o.path == root.join("old/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        let out =
+            run(r#"export OUT=old; unset OUT; OUT=dist; sh -c 'node gen.js > "$OUT/out.js"'"#);
+        assert!(
+            !out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js") || o.path == root.join("old/out.js")),
+            "{:?}",
+            out.outputs
+        );
+
+        // Unrelated snapshot pressure must not erase a referenced command
+        // value that carries the output redirect.
+        let huge = "x".repeat(40_960);
+        let inline = format!(
+            "node gen.js --pad={} < ../fixtures/data.json > dist/out.js",
+            "x".repeat(4_200)
+        );
+        let mut script = format!("A={huge}; CMD='{inline}'; ");
+        for i in 0..110 {
+            script.push_str(&format!("I={i}; echo $MISSING; "));
+        }
+        script.push_str("bash -c \"$CMD\"");
+        let out = run(&script);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
             "{:?}",
             out.outputs
         );
@@ -1821,6 +1873,23 @@ mod tests {
         }
         doubling.push_str("bash -c \"$A\"");
         let _ = run(&doubling);
+
+        let mut duplicated = String::from("A=$MISSING; ");
+        for _ in 0..31 {
+            duplicated.push_str("A=$A$A; ");
+        }
+        duplicated.push_str(
+            "cmd=(esbuild src/index.ts --outfile=dist/out.js \"$A\"); cmd=(esbuild src/index.ts \
+             --outfile=dist/out.js \"$A\"); \"${cmd[@]}\"",
+        );
+        let out = run(&duplicated);
+        assert!(
+            out.outputs
+                .iter()
+                .any(|o| o.path == root.join("dist/out.js")),
+            "{:?}",
+            out.outputs
+        );
 
         let mut vars = std::collections::BTreeMap::new();
         vars.insert("X".to_string(), "expanded".to_string());

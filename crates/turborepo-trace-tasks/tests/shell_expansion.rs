@@ -11,7 +11,10 @@ use std::{
     alloc::{GlobalAlloc, Layout, System},
     collections::BTreeMap,
     path::Path,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use turborepo_trace_tasks::shell;
@@ -31,6 +34,7 @@ struct Counted;
 
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+static MEASUREMENT: Mutex<()> = Mutex::new(());
 
 impl Counted {
     fn add(n: usize) {
@@ -86,6 +90,7 @@ fn doubling_script(doublings: usize) -> String {
 
 #[test]
 fn a_doubling_script_stays_within_the_expansion_budget() {
+    let _measurement = MEASUREMENT.lock().unwrap();
     let script = doubling_script(DOUBLINGS);
     let env = BTreeMap::new();
     let before = LIVE.load(Ordering::Relaxed);
@@ -116,6 +121,7 @@ fn parse_peak(script: &str) -> usize {
 /// classification, and array/snapshot attacks stay within the parse budget.
 #[test]
 fn snapshot_and_expansion_amplification_stay_bounded() {
+    let _measurement = MEASUREMENT.lock().unwrap();
     let mut amplified = format!("A={}\n", "x".repeat(4096));
     for _ in 0..17 {
         amplified.push_str("echo $A\n");

@@ -1251,46 +1251,93 @@ pub struct Word {
     pub assignment_template_depth: u8,
 }
 
-impl PartialEq for Word {
-    fn eq(&self, other: &Self) -> bool {
-        if self.text != other.text
-            || self.glob != other.glob
-            || self.dynamic != other.dynamic
-            || self.explicit != other.explicit
-            || self.escaped_dollars != other.escaped_dollars
+const MAX_WORD_EQ_STEPS: usize = 4096;
+
+struct WordEqWork {
+    seen: std::collections::BTreeMap<(usize, usize), bool>,
+    steps: usize,
+}
+
+fn same_snapshot<T>(a: &Option<std::sync::Arc<T>>, b: &Option<std::sync::Arc<T>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+fn word_eq(a: &Word, b: &Word, work: &mut WordEqWork) -> bool {
+    if std::ptr::eq(a, b) {
+        return true;
+    }
+    let pa = a as *const Word as usize;
+    let pb = b as *const Word as usize;
+    let key = if pa <= pb { (pa, pb) } else { (pb, pa) };
+    if let Some(&result) = work.seen.get(&key) {
+        return result;
+    }
+    let mut result = true;
+    if work.steps == 0 {
+        result = false;
+    } else {
+        work.steps -= 1;
+        if a.text != b.text
+            || a.glob != b.glob
+            || a.dynamic != b.dynamic
+            || a.explicit != b.explicit
+            || a.escaped_dollars != b.escaped_dollars
         {
-            return false;
-        }
-        // An array element's recovery reads the assignment environment only for
-        // variables its dynamic source still references. Bindings it never
-        // reads (a loop counter, an unrelated command) do not make otherwise
-        // identical literals distinct.
-        let ea = self.assignment_env.as_deref();
-        let eb = other.assignment_env.as_deref();
-        let ua = self.assignment_unknown.as_deref();
-        let ub = other.assignment_unknown.as_deref();
-        let ta = self.assignment_templates.as_deref();
-        let tb = other.assignment_templates.as_deref();
-        if ea.is_none()
-            && eb.is_none()
-            && ua.is_none()
-            && ub.is_none()
-            && ta.is_none()
-            && tb.is_none()
+            result = false;
+        } else if same_snapshot(&a.assignment_env, &b.assignment_env)
+            && same_snapshot(&a.assignment_unknown, &b.assignment_unknown)
+            && same_snapshot(&a.assignment_templates, &b.assignment_templates)
         {
-            return true;
-        }
-        for name in env_refs(&self.text, &self.escaped_dollars) {
-            let va = ea.and_then(|e| e.get(name));
-            let vb = eb.and_then(|e| e.get(name));
-            let ka = va.is_none() && ua.is_some_and(|u| u.contains(name));
-            let kb = vb.is_none() && ub.is_some_and(|u| u.contains(name));
-            if va != vb || ka != kb || ta.and_then(|t| t.get(name)) != tb.and_then(|t| t.get(name))
-            {
-                return false;
+            // Identical shared snapshots (including both absent) need no
+            // recursive reference walk.
+            result = true;
+        } else {
+            let ea = a.assignment_env.as_deref();
+            let eb = b.assignment_env.as_deref();
+            let ua = a.assignment_unknown.as_deref();
+            let ub = b.assignment_unknown.as_deref();
+            let ta = a.assignment_templates.as_deref();
+            let tb = b.assignment_templates.as_deref();
+            for name in env_refs(&a.text, &a.escaped_dollars) {
+                let va = ea.and_then(|e| e.get(name));
+                let vb = eb.and_then(|e| e.get(name));
+                let ka = va.is_none() && ua.is_some_and(|u| u.contains(name));
+                let kb = vb.is_none() && ub.is_some_and(|u| u.contains(name));
+                if va != vb || ka != kb {
+                    result = false;
+                    break;
+                }
+                match (ta.and_then(|t| t.get(name)), tb.and_then(|t| t.get(name))) {
+                    (Some(x), Some(y)) if !std::ptr::eq(x, y) => {
+                        if !word_eq(x, y, work) {
+                            result = false;
+                            break;
+                        }
+                    }
+                    (Some(_), Some(_)) | (None, None) => {}
+                    _ => {
+                        result = false;
+                        break;
+                    }
+                }
             }
         }
-        true
+    }
+    work.seen.insert(key, result);
+    result
+}
+
+impl PartialEq for Word {
+    fn eq(&self, other: &Self) -> bool {
+        let mut work = WordEqWork {
+            seen: Default::default(),
+            steps: MAX_WORD_EQ_STEPS,
+        };
+        word_eq(self, other, &mut work)
     }
 }
 

@@ -487,3 +487,14 @@ fn unset_function_cleanup_preserves_output_variable_links() {
         "OUT=dist/out.js; unset -f OUT; node gen.js < ../fixtures/data.json > $OUT",
     );
 }
+
+#[test]
+fn exhausted_argument_budget_keeps_short_output_redirect_links() {
+    let pad = "x".repeat(4096);
+    let mut script = format!("A={pad}; ");
+    for _ in 0..144 {
+        script.push_str("B=$A; ");
+    }
+    script.push_str("O=dist/out.js; node gen.js < ../fixtures/data.json > $O");
+    assert_generated_output_links_consumer("exhausted argument budget output", &script);
+}

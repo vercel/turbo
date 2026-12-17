@@ -81,7 +81,6 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
         env: env.clone(),
         exported: env.keys().cloned().collect(),
         changed_exports: BTreeSet::new(),
-        env_snapshot: None,
         out: Vec::new(),
         cwd_unknown: false,
     };
@@ -178,6 +177,12 @@ struct ExpansionBudget {
     snapshot_used: Cell<usize>,
     /// Bytes scanned while classifying path-like expanded values.
     classification_used: Cell<usize>,
+    /// Bytes of bounded output-path values retained after the main post-budget
+    /// allowance is spent.
+    output_used: Cell<usize>,
+    /// Reserved bytes of referenced command-environment snapshots kept after
+    /// the general snapshot allowance is spent.
+    command_snapshot_used: Cell<usize>,
     /// Whether any expansion limit was reached.
     exhausted: Cell<bool>,
 }
@@ -213,8 +218,14 @@ const MAX_POST_BUDGET_VALUE: usize = 256;
 /// Bounds repeated short post-budget expansions so they cannot amplify into an
 /// oversized array or command argument.
 const MAX_POST_BUDGET_TOTAL: usize = 512 * 1024;
+/// Separate bounded allowance for known output-path values, so exhausting the
+/// argument budget cannot turn a later known output redirect dynamic.
+const MAX_OUTPUT_RECOVERY_TOTAL: usize = 256 * 1024;
 /// Total bytes one parse may retain in environment and recovery snapshots.
 const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+/// Reserved snapshot allowance for variables referenced by dynamic commands,
+/// so unrelated snapshots cannot erase a known command value and its redirect.
+const MAX_COMMAND_SNAPSHOT_BYTES: usize = 512 * 1024;
 /// Total bytes copied by repeated `${NAME[@]}` array expansions in one parse.
 const MAX_ARRAY_EXPANSION_BYTES: usize = 1024 * 1024;
 /// Total bytes scanned by path-like value classification in one parse.
@@ -655,7 +666,6 @@ impl Lexer {
             env: env.clone(),
             exported: env.keys().cloned().collect(),
             changed_exports: BTreeSet::new(),
-            env_snapshot: None,
             out: Vec::new(),
             cwd_unknown: false,
         };
@@ -763,30 +773,35 @@ impl Lexer {
             };
             let append = a >= 2 && self.s.get(a - 2) == Some(&'+');
             let known = match (opaque, self.arrays.remove(&name), words) {
-                // `NAME=( … )`: the first literal, or one more.
+                // `NAME=( … )`: the first literal, or one more. Overflow drops
+                // array knowledge instead of keeping stale alternatives.
                 (false, None, Some(w)) => Some(vec![w]),
                 (false, Some(Some(mut alts)), Some(w)) => {
-                    if alts.len() < MAX_ARRAY_LITERALS && !alts.contains(&w) {
+                    if alts.contains(&w) {
+                        Some(alts)
+                    } else if alts.len() < MAX_ARRAY_LITERALS {
                         alts.push(w);
+                        Some(alts)
+                    } else {
+                        None
                     }
-                    Some(alts)
                 }
                 // `NAME+=( … )` to an array whose words are known: with and without it.
-                (true, Some(Some(mut alts)), Some(w)) if append => {
-                    let longer: Vec<Vec<Word>> = alts
-                        .iter()
-                        .filter(|_| alts.len() < MAX_ARRAY_LITERALS)
-                        .map(|a| a.iter().chain(&w).cloned().collect())
-                        .collect();
-                    for l in longer {
-                        if alts.len() >= MAX_ARRAY_LITERALS {
+                (true, Some(Some(alts)), Some(w)) if append => {
+                    let mut out = alts.clone();
+                    let mut overflow = false;
+                    for a in &alts {
+                        let longer: Vec<Word> = a.iter().chain(&w).cloned().collect();
+                        if out.contains(&longer) {
+                            continue;
+                        }
+                        if out.len() >= MAX_ARRAY_LITERALS {
+                            overflow = true;
                             break;
                         }
-                        if !alts.contains(&l) {
-                            alts.push(l);
-                        }
+                        out.push(longer);
                     }
-                    Some(alts)
+                    if overflow { None } else { Some(out) }
                 }
                 _ => None,
             };
@@ -1140,12 +1155,22 @@ impl Lexer {
             || is_plain_path;
         let fits_allowed_word = fits_word || (preserves_output && fits_recovery_word);
         let post_budget_limit = limit.saturating_add(MAX_POST_BUDGET_TOTAL);
+        let post_budget_ok = used_bytes.saturating_add(v.len()) <= post_budget_limit;
+        let output_bytes = self.budget.output_used.get();
+        let output_budget_ok =
+            preserves_output && output_bytes.saturating_add(v.len()) <= MAX_OUTPUT_RECOVERY_TOTAL;
         if fits_allowed_word
             && (preserves_output || v.len() <= MAX_POST_BUDGET_VALUE)
-            && used_bytes.saturating_add(v.len()) <= post_budget_limit
+            && (post_budget_ok || output_budget_ok)
         {
             self.budget.exhausted.set(true);
-            used.set(used_bytes.saturating_add(v.len()));
+            if post_budget_ok {
+                used.set(used_bytes.saturating_add(v.len()));
+            } else {
+                self.budget
+                    .output_used
+                    .set(output_bytes.saturating_add(v.len()));
+            }
             if used_bytes.saturating_add(v.len()) > limit {
                 self.issue(format!(
                     "expanded values past {limit} bytes in one command line"
@@ -1191,6 +1216,28 @@ fn charge_snapshot(budget: &ExpansionBudget, bytes: usize) -> bool {
     }
     budget.snapshot_used.set(used.saturating_add(bytes));
     true
+}
+
+fn charge_command_snapshot(budget: &ExpansionBudget, bytes: usize) -> bool {
+    let used = budget.snapshot_used.get();
+    if used.saturating_add(bytes) <= MAX_SNAPSHOT_BYTES {
+        budget.snapshot_used.set(used.saturating_add(bytes));
+        return true;
+    }
+    let reserved = budget.command_snapshot_used.get();
+    if reserved.saturating_add(bytes) <= MAX_COMMAND_SNAPSHOT_BYTES {
+        budget
+            .command_snapshot_used
+            .set(reserved.saturating_add(bytes));
+        return true;
+    }
+    budget.exhausted.set(true);
+    false
+}
+
+fn empty_env() -> std::sync::Arc<Env> {
+    static EMPTY: std::sync::OnceLock<std::sync::Arc<Env>> = std::sync::OnceLock::new();
+    std::sync::Arc::clone(EMPTY.get_or_init(|| std::sync::Arc::new(BTreeMap::new())))
 }
 
 /// Environment values referenced by `text`, without copying unrelated
@@ -1283,9 +1330,6 @@ struct Parser {
     env: Env,
     exported: BTreeSet<String>,
     changed_exports: BTreeSet<String>,
-    /// Cached immutable snapshot of `env` shared by commands until the
-    /// environment changes.
-    env_snapshot: Option<std::sync::Arc<Env>>,
     out: Vec<Command>,
     /// The working directory is not known: a `cd` to a computed directory came
     /// before.
@@ -1599,24 +1643,29 @@ impl Parser {
         Rc::make_mut(&mut self.lx.shell_templates).insert(name, template);
     }
 
-    /// Shared immutable environment snapshot for commands, invalidated whenever
-    /// the environment changes.
-    fn shell_env_snapshot(&mut self) -> std::sync::Arc<Env> {
-        if let Some(snapshot) = &self.env_snapshot {
-            return std::sync::Arc::clone(snapshot);
+    /// Snapshot only the environment variables referenced by a command's
+    /// dynamic words, so unrelated assignments do not consume the snapshot
+    /// allowance or erase a known command value.
+    fn shell_env_snapshot(&mut self, words: &[&Word]) -> std::sync::Arc<Env> {
+        let mut snapshot = BTreeMap::new();
+        for w in words {
+            for name in crate::spec::env_refs(&w.text, &w.escaped_dollars) {
+                if snapshot.contains_key(name) {
+                    continue;
+                }
+                if let Some(value) = self.env.get(name) {
+                    let bytes = name.len().saturating_add(value.len());
+                    if charge_command_snapshot(&self.lx.budget, bytes) {
+                        snapshot.insert(name.to_string(), value.clone());
+                    }
+                }
+            }
         }
-        let bytes = self
-            .env
-            .iter()
-            .map(|(k, v)| k.len().saturating_add(v.len()))
-            .fold(0usize, usize::saturating_add);
-        let snapshot = if charge_snapshot(&self.lx.budget, bytes) {
-            std::sync::Arc::new(self.env.clone())
+        if snapshot.is_empty() {
+            empty_env()
         } else {
-            std::sync::Arc::new(BTreeMap::new())
-        };
-        self.env_snapshot = Some(std::sync::Arc::clone(&snapshot));
-        snapshot
+            std::sync::Arc::new(snapshot)
+        }
     }
 
     /// Completes the current command: handles builtins that change state, or
@@ -1649,12 +1698,10 @@ impl Parser {
                     }
                     self.env.remove(&k);
                     Rc::make_mut(&mut self.lx.unknown).insert(k);
-                    self.env_snapshot = None;
                 } else {
                     Rc::make_mut(&mut self.lx.shell_templates).remove(&k);
                     Rc::make_mut(&mut self.lx.unknown).remove(&k);
                     self.env.insert(k, v.text);
-                    self.env_snapshot = None;
                 }
             }
             return;
@@ -1669,7 +1716,8 @@ impl Parser {
         );
         if c.argv.iter().any(|w| w.dynamic) || shell_prog {
             if c.argv.iter().any(|w| w.dynamic) {
-                let env = self.shell_env_snapshot();
+                let dynamic_words: Vec<&Word> = c.argv.iter().filter(|w| w.dynamic).collect();
+                let env = self.shell_env_snapshot(&dynamic_words);
                 let mut unknown = BTreeSet::new();
                 let mut templates = BTreeMap::new();
                 for w in c.argv.iter().filter(|w| w.dynamic) {
@@ -1690,6 +1738,12 @@ impl Parser {
             }
             let mut exports = BTreeMap::new();
             for name in &self.changed_exports {
+                if !self.exported.contains(name) {
+                    // A name unset or reassigned without `export` must not leak
+                    // its later local value into the child environment.
+                    exports.insert(name.clone(), None);
+                    continue;
+                }
                 let value = self.env.get(name).cloned();
                 if let Some(value) = &value
                     && !charge_snapshot(&self.lx.budget, value.len())
@@ -1771,12 +1825,10 @@ impl Parser {
                             }
                             self.env.remove(k);
                             Rc::make_mut(&mut self.lx.unknown).insert(k.to_string());
-                            self.env_snapshot = None;
                         } else {
                             Rc::make_mut(&mut self.lx.shell_templates).remove(k);
                             self.env.insert(k.to_string(), v.to_string());
                             Rc::make_mut(&mut self.lx.unknown).remove(k);
-                            self.env_snapshot = None;
                         }
                         self.exported.insert(k.to_string());
                         self.changed_exports.insert(k.to_string());
@@ -1814,9 +1866,7 @@ impl Parser {
                 }
                 if vars || !funcs {
                     for name in names {
-                        if self.env.remove(&name).is_some() {
-                            self.env_snapshot = None;
-                        }
+                        self.env.remove(&name);
                         Rc::make_mut(&mut self.lx.unknown).remove(&name);
                         Rc::make_mut(&mut self.lx.shell_templates).remove(&name);
                         if self.exported.remove(&name) {
@@ -2543,5 +2593,49 @@ mod tests {
         let c = r.commands.last().unwrap();
         assert_eq!(c.argv[2].text, long);
         assert!(!c.argv[2].dynamic);
+
+        // Exhausting the post-budget argument allowance must not turn a later
+        // short output redirect dynamic.
+        let mut src = format!("A={}", "x".repeat(4096));
+        for _ in 0..144 {
+            src.push_str("; B=$A");
+        }
+        src.push_str("; O=dist/out.js; node gen.js > $O");
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.redirects[0].target.text, "dist/out.js");
+        assert!(!c.redirects[0].target.dynamic);
+
+        // Array overflow invalidates array knowledge instead of keeping stale
+        // alternatives that omit later appends or assignments.
+        let r = p("cmd=(cat); cmd+=(a); cmd+=(b); cmd+=(c); cmd+=(d); \"${cmd[@]}\"");
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.argv[0].text, "${cmd[@]}");
+        assert!(c.argv[0].dynamic);
+        let r = p(
+            "cmd=(a); cmd=(b); cmd=(c); cmd=(d); cmd=(e); cmd=(f); cmd=(g); cmd=(h); cmd=(i); \
+             \"${cmd[@]}\"",
+        );
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.argv[0].text, "${cmd[@]}");
+        assert!(c.argv[0].dynamic);
+
+        // Referenced command values survive unrelated snapshot pressure.
+        let huge = "x".repeat(40_960);
+        let inline = format!(
+            "node gen.js --pad={} < ../fixtures/data.json > dist/out.js",
+            "x".repeat(4_200)
+        );
+        let mut src = format!("A={huge}; CMD=\"{inline}\"; ");
+        for i in 0..110 {
+            src.push_str(&format!("I={i}; echo $MISSING; "));
+        }
+        src.push_str("bash -c \"$CMD\"");
+        let r = p(&src);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.program(), Some("bash"));
+        let env = c.shell_env.as_ref().unwrap();
+        assert_eq!(env.get("CMD"), Some(&inline));
+        assert!(!env.contains_key("A"));
     }
 }
