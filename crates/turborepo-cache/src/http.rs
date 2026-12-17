@@ -189,6 +189,11 @@ struct DownloadedArtifact {
 
 type DownloadResult = Result<Option<DownloadedArtifact>, Error>;
 
+/// The largest compressed artifact body a download stores. Bodies arrive
+/// unverified, so this bounds how much temporary storage a cache responder can
+/// consume. Past the limit the download is a cache miss.
+const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// A download queued ahead of the task that will restore it.
 struct PrefetchSlot {
     // Claimed by whichever side starts the download first: the prefetcher or
@@ -841,7 +846,7 @@ impl HTTPCache {
                 }
                 let cache = cache.clone();
                 tokio::spawn(async move {
-                    let downloaded = cache.download(&hash).await;
+                    let downloaded = cache.download(&hash, MAX_ARTIFACT_BYTES).await;
                     drop(in_flight_permit);
                     let _ = sender.send((downloaded, permit));
                 });
@@ -865,13 +870,14 @@ impl HTTPCache {
         }
         // Boxed so this doesn't deepen the (already deep) future type of the
         // task executor that awaits it.
-        Box::pin(self.download(hash)).await
+        Box::pin(self.download(hash, MAX_ARTIFACT_BYTES)).await
     }
 
     /// Downloads an artifact into a spool and verifies its signature, without
-    /// restoring it. Returns `Ok(None)` when the remote cache doesn't have it.
+    /// restoring it. Returns `Ok(None)` when the remote cache doesn't have it,
+    /// or when the body is larger than `max_artifact_bytes`.
     #[tracing::instrument(skip_all)]
-    async fn download(&self, hash: &str) -> DownloadResult {
+    async fn download(&self, hash: &str, max_artifact_bytes: u64) -> DownloadResult {
         let response = self
             .execute_with_token_refresh(RemoteAccess::Read, hash, |api_auth| {
                 let client = &self.client;
@@ -916,7 +922,13 @@ impl HTTPCache {
         // an anonymous temporary file that is cleaned up on drop. When the
         // Content-Length is known (the common case) the signature is computed
         // incrementally as chunks arrive.
-        let mut streaming_tag = match (&self.signer_verifier, response.content_length()) {
+        let declared_len = response.content_length();
+        if let Some(len) = declared_len
+            && len > max_artifact_bytes
+        {
+            return Self::oversized_artifact_miss(hash, max_artifact_bytes);
+        }
+        let mut streaming_tag = match (&self.signer_verifier, declared_len) {
             (Some(signer), Some(len)) => Some(signer.start_streaming_tag(hash.as_bytes(), len)?),
             _ => None,
         };
@@ -932,11 +944,14 @@ impl HTTPCache {
                         Backtrace::capture(),
                     )
                 })?;
+                body_len = body_len.saturating_add(chunk.len() as u64);
+                if body_len > max_artifact_bytes {
+                    return Self::oversized_artifact_miss(hash, max_artifact_bytes);
+                }
                 if let Some(tag) = &mut streaming_tag {
                     tag.update(&chunk);
                 }
                 spool.write_all(&chunk)?;
-                body_len += chunk.len() as u64;
             }
         }
 
@@ -972,6 +987,18 @@ impl HTTPCache {
             dirty_hash,
             body,
         }))
+    }
+
+    fn oversized_artifact_miss(hash: &str, max_artifact_bytes: u64) -> DownloadResult {
+        turborepo_log::warn(
+            turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache),
+            format!(
+                "Remote cache offered an artifact over the {max_artifact_bytes} byte limit for \
+                 {hash}; treating it as a cache miss"
+            ),
+        )
+        .emit();
+        Ok(None)
     }
 
     pub fn requests(&self) -> Arc<Mutex<UploadMap>> {
@@ -1150,6 +1177,108 @@ mod test {
             writer.finish()?;
         }
         Ok(bytes)
+    }
+
+    fn cache_at(base_url: &str) -> HTTPCache {
+        let opts = CacheOpts {
+            cache_dir: ".turbo/cache".into(),
+            cache: Default::default(),
+            workers: 0,
+            remote_cache_opts: None,
+            cache_max_age: None,
+            cache_max_size: None,
+        };
+        let api_auth = APIAuth {
+            team_id: Some("my-team".to_string()),
+            token: Credential::from("my-token".to_string()),
+            team_slug: None,
+        };
+        HTTPCache::new(
+            APIClient::new(base_url, None, None, "2.0.0", false).unwrap(),
+            &opts,
+            api_auth,
+            None,
+            LazyScmState::resolved(None),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn download_refuses_a_declared_body_over_the_limit() -> Result<()> {
+        let server = httpmock::MockServer::start_async().await;
+        let artifact = archive_bytes("out.txt", "small")?;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/v8/artifacts/small");
+                then.status(200).body(artifact.clone());
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/v8/artifacts/huge");
+                then.status(200).body(vec![0x5a; 4096]);
+            })
+            .await;
+
+        let cache = cache_at(&server.base_url());
+        let limit = 1024;
+
+        let small = cache
+            .download("small", limit)
+            .await?
+            .expect("an artifact under the limit downloads");
+        assert_eq!(small.body.len(), artifact.len());
+        assert!(
+            cache.download("huge", limit).await?.is_none(),
+            "an artifact over the limit is a miss"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn download_stops_a_chunked_body_at_the_limit() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let base_url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                assert_ne!(socket.read(&mut byte).await.unwrap(), 0);
+                request.push(byte[0]);
+                assert!(request.len() < 8192);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                .await
+                .unwrap();
+            // The client hangs up once it rejects the body, so a failed write
+            // just ends this server.
+            let chunk = [0x5au8; 512];
+            for _ in 0..64 {
+                let header = format!("{:x}\r\n", chunk.len());
+                if socket.write_all(header.as_bytes()).await.is_err()
+                    || socket.write_all(&chunk).await.is_err()
+                    || socket.write_all(b"\r\n").await.is_err()
+                {
+                    return;
+                }
+            }
+            let _ = socket.write_all(b"0\r\n\r\n").await;
+            let _ = socket.shutdown().await;
+        });
+
+        let cache = cache_at(&base_url);
+        assert!(
+            cache.download("chunked", 1024).await?.is_none(),
+            "a chunked body over the limit is a miss"
+        );
+        server.await?;
+        Ok(())
     }
 
     enum PrefetchAccess {
