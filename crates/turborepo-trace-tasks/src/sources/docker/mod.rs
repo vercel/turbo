@@ -340,6 +340,17 @@ impl ScanBudget {
         self.keys += key.len();
         true
     }
+
+    /// Refunds the budget of a map the scan no longer retains.
+    fn release(&mut self, vars: &BuildVars) {
+        for (key, value) in vars {
+            self.entries = self.entries.saturating_sub(1);
+            self.keys = self.keys.saturating_sub(key.len());
+            if let dockerfile::VarValue::Known(v) = value {
+                self.values.refund(v.len());
+            }
+        }
+    }
 }
 
 /// The local sources and `--from` of each `COPY`/`ADD`, with global `ARG`
@@ -366,6 +377,7 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
                         }
                         stages.push((Some(alias), std::mem::take(&mut vars)));
                     } else {
+                        budget.release(&vars);
                         vars.clear();
                     }
                 }
@@ -399,10 +411,12 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
                 in_stage = true;
             }
             "ARG" => {
-                for (k, default) in dockerfile::arg_pairs(&ins.args) {
+                for (k, default) in dockerfile::arg_pairs(&ins.args, df.escape) {
                     let value = if in_stage {
                         match default {
-                            Some(d) => var_value(substitute(&d, &vars, df.escape)),
+                            Some(d) => {
+                                var_value(dockerfile::substitute_arg_default(&d, &vars, df.escape))
+                            }
                             None => vars
                                 .get(&k)
                                 .cloned()
@@ -411,7 +425,9 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
                         }
                     } else {
                         match default {
-                            Some(d) => var_value(substitute(&d, &global, df.escape)),
+                            Some(d) => var_value(dockerfile::substitute_arg_default(
+                                &d, &global, df.escape,
+                            )),
                             None => dockerfile::VarValue::Unset,
                         }
                     };
@@ -432,7 +448,11 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
                     let mut exhausted = false;
                     for (k, v) in dockerfile::env_pairs(s) {
                         let value = if exhausted {
-                            dockerfile::VarValue::Unknown
+                            if !v.contains('$') && v.len() <= dockerfile::MAX_SMALL_VAR_BYTES {
+                                dockerfile::VarValue::Known(v)
+                            } else {
+                                dockerfile::VarValue::Unknown
+                            }
                         } else {
                             match var_value(substitute(&v, &vars, df.escape)) {
                                 dockerfile::VarValue::Known(text)
@@ -714,11 +734,13 @@ pub fn analyze(
             // Before the first FROM: only global ARGs matter.
             if ins.keyword == "ARG" {
                 let mut global = std::mem::take(&mut cx.global);
-                for (k, default) in dockerfile::arg_pairs(&ins.args) {
+                for (k, default) in dockerfile::arg_pairs(&ins.args, df.escape) {
                     let v = match args.get(&k) {
                         Some(x) => x.clone(),
                         None => match default {
-                            Some(d) => var_value(substitute(&d, &global, df.escape)),
+                            Some(d) => var_value(dockerfile::substitute_arg_default(
+                                &d, &global, df.escape,
+                            )),
                             None => dockerfile::VarValue::Unset,
                         },
                     };
@@ -931,11 +953,15 @@ impl Cx<'_> {
     ) {
         match ins.keyword.as_str() {
             "ARG" => {
-                for (k, default) in dockerfile::arg_pairs(&ins.args) {
+                for (k, default) in dockerfile::arg_pairs(&ins.args, self.escape) {
                     let v = match args.get(&k) {
                         Some(x) => x.clone(),
                         None => match default {
-                            Some(d) => var_value(substitute(&d, &state.vars, self.escape)),
+                            Some(d) => var_value(dockerfile::substitute_arg_default(
+                                &d,
+                                &state.vars,
+                                self.escape,
+                            )),
                             None => state
                                 .vars
                                 .get(&k)
@@ -958,7 +984,14 @@ impl Cx<'_> {
                     let mut values = Vec::with_capacity(pairs.len());
                     for (k, v) in pairs {
                         let value = if exhausted {
-                            dockerfile::VarValue::Unknown
+                            // Keep later short literal bindings (task names, paths)
+                            // for the small-value pool without expanding more
+                            // potentially large values.
+                            if !v.contains('$') && v.len() <= dockerfile::MAX_SMALL_VAR_BYTES {
+                                dockerfile::VarValue::Known(v)
+                            } else {
+                                dockerfile::VarValue::Unknown
+                            }
                         } else {
                             let e = substitute(&v, &state.vars, self.escape);
                             if e.known() {
@@ -3487,8 +3520,8 @@ mod tests {
         let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
         let seed = "x".repeat(MAX_EXPANSION);
         let mut src = format!("FROM alpine AS base\nARG V={seed}\n");
-        for _ in 0..64 {
-            src.push_str("FROM base\n");
+        for i in 0..64 {
+            src.push_str(&format!("FROM base AS s{i}\n"));
         }
         src.push_str("COPY ${V:-apps/web} /out\n");
         let df = dockerfile::parse(&src);
@@ -3658,5 +3691,220 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("short-value eviction scanned the full maps per assignment");
         assert_eq!(stages, 1);
+    }
+
+    /// Escaped and single-quoted dollars in an ARG default stay literal even
+    /// when the referenced ARG is known empty, so a conditional COPY still
+    /// selects the real source instead of an empty prefix.
+    #[test]
+    fn escaped_and_single_quoted_arg_defaults_keep_real_sources() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        for src in [
+            "ARG EMPTY=\nFROM alpine\nARG A=\\$EMPTY\nCOPY ${A:+src/}file /out\n",
+            "FROM alpine\nARG EMPTY=\nARG A=\\$EMPTY\nCOPY ${A:+src/}file /out\n",
+            "FROM alpine\nARG EMPTY=\nARG A='$EMPTY'\nCOPY ${A:+src/}file /out\n",
+            "ARG EMPTY=\nFROM alpine\nARG A=\"\\$EMPTY\"\nCOPY ${A:+src/}file /out\n",
+            "# escape=`\nARG EMPTY=\nFROM alpine\nARG A=`$EMPTY\nCOPY ${A:+src/}file /out\n",
+        ] {
+            let df = dockerfile::parse(src);
+            assert_eq!(local_sources(&df), vec!["src/file".to_string()], "{src}");
+            let a = analyze(
+                &ws,
+                Path::new("/nonexistent-docker/Dockerfile"),
+                Some(src),
+                Some(Path::new("/nonexistent-docker")),
+                &BuildVars::new(),
+            );
+            let spec = &a.stages.last().unwrap().spec;
+            assert!(
+                spec.memberships
+                    .iter()
+                    .any(|m| m.pattern == "{src/file,src/file/**}"),
+                "{src}: {:?}",
+                spec.memberships
+            );
+            assert!(
+                spec.uncertainties.is_empty(),
+                "{src}: {:?}",
+                spec.uncertainties
+            );
+        }
+
+        // Double-quoted dollars without an escape are active substitutions.
+        let src =
+            "ARG EMPTY=\nFROM alpine\nARG EMPTY\nARG A=\"$EMPTY\"\nCOPY ${A:+src/}file /out\n";
+        let df = dockerfile::parse(src);
+        assert_eq!(local_sources(&df), vec!["file".to_string()]);
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let spec = &a.stages.last().unwrap().spec;
+        assert!(
+            spec.memberships
+                .iter()
+                .any(|m| m.pattern == "{file,file/**}"),
+            "{:?}",
+            spec.memberships
+        );
+    }
+
+    /// Explicit-context Compose analysis keeps escaped-dollar ARG defaults
+    /// literal and records the real conditional COPY source.
+    #[test]
+    fn compose_inline_escaped_arg_default_keeps_real_inputs() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-compose-arg-escape-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        let src = "FROM alpine\nARG EMPTY=\nARG A=\\$EMPTY\nCOPY ${A:+src/}file /out\n";
+        let inline = src
+            .lines()
+            .map(|l| format!("        {l}\n"))
+            .collect::<String>();
+        let yaml = format!(
+            "services:\n  app:\n    build:\n      context: ./app\n      dockerfile_inline: \
+             |\n{inline}"
+        );
+        std::fs::write(root.join("compose.yaml"), yaml).unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let tasks = compose::tasks(&ws, &root.join("compose.yaml"));
+        let service = tasks
+            .iter()
+            .find(|t| t.name == "app")
+            .expect("compose service task");
+        assert!(
+            service
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "{src/file,src/file/**}"),
+            "{:?}",
+            service.spec.memberships
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// After the batched ENV pending budget fills, later short literal
+    /// bindings still reach the short-value pool (e.g. a task name).
+    #[test]
+    fn batched_env_overflow_keeps_short_literal_task_bindings() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-env-batch-task-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let seed = "x".repeat(MAX_EXPANSION);
+        let mut env = String::from("ENV ");
+        for _ in 0..18 {
+            env.push_str("A=$SEED ");
+        }
+        env.push_str("TASK=build\n");
+        let src = format!(
+            "FROM alpine\nARG SEED={seed}\n{env}COPY . /repo\nWORKDIR /repo\nRUN pnpm run $TASK\n"
+        );
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[0].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
+        assert!(
+            deps.iter()
+                .all(|d| !format!("{:?}", d.target).contains("$TASK")),
+            "{deps:?}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Dropping unnamed stages refunds their retained variable budget, so a
+    /// final stage's short value is not treated as unknown.
+    #[test]
+    fn unnamed_stages_refund_their_context_budget() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-unnamed-refund-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web/src")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/config.json"), "{}").unwrap();
+        let pad = "y".repeat(1024);
+        let mut src = String::new();
+        for _ in 0..64 {
+            src.push_str(&format!("FROM alpine\nENV PAD={pad}\n"));
+        }
+        src.push_str(
+            "FROM alpine\nENV SRC=src\nCOPY config.json /app/config.json\nCOPY $SRC /app/src\n",
+        );
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let df = dockerfile::parse(&src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
+        std::fs::write(&dockerfile, &src).unwrap();
+        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        assert_eq!(a.context, root.join("apps/web"));
+        let last = &a.stages.last().unwrap().spec;
+        assert!(last.uncertainties.is_empty(), "{:?}", last.uncertainties);
+        assert!(
+            last.memberships.iter().any(|m| m.pattern == "{src,src/**}"),
+            "{:?}",
+            last.memberships
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// An escaped dollar in a global ARG default stays a literal filename when
+    /// redeclared in a stage, rather than expanding another global ARG.
+    #[test]
+    fn escaped_global_arg_default_keeps_literal_source() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let src = "ARG B=wrong\nARG A=\\$B\nFROM alpine\nARG A\nCOPY $A /out\n";
+        let df = dockerfile::parse(src);
+        assert_eq!(local_sources(&df), vec!["$B".to_string()]);
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let spec = &a.stages[0].spec;
+        assert!(spec.uncertainties.is_empty(), "{:?}", spec.uncertainties);
+        assert!(
+            spec.memberships.iter().any(|m| m.pattern == "{$B,$B/**}"),
+            "{:?}",
+            spec.memberships
+        );
+        assert!(
+            spec.memberships
+                .iter()
+                .all(|m| !m.pattern.contains("wrong")),
+            "{:?}",
+            spec.memberships
+        );
     }
 }

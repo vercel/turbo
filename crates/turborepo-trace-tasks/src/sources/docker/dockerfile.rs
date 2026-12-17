@@ -41,21 +41,87 @@ impl Args {
     }
 }
 
-/// Splits an `ARG` instruction into `(name, default)` pairs. Defaults are
-/// quoted the way Docker's parser handles them, so quote delimiters are not
-/// part of the value.
-pub fn arg_pairs(args: &Args) -> Vec<(String, Option<String>)> {
+/// Splits an `ARG` instruction into `(name, default)` pairs. Defaults keep
+/// their syntactic quotes and escapes for [`substitute_arg_default`].
+pub fn arg_pairs(args: &Args, escape: char) -> Vec<(String, Option<String>)> {
     let words = match args {
         Args::Json(v) => v.clone(),
-        Args::Shell(s) => shell_words(s),
+        Args::Shell(s) => arg_words(s, escape),
     };
     words
         .into_iter()
         .map(|w| match w.split_once('=') {
-            Some((k, v)) => (k.to_string(), Some(v.to_string())),
-            None => (w, None),
+            Some((k, v)) => (unquote(k), Some(v.to_string())),
+            None => (unquote(&w), None),
         })
         .collect()
+}
+
+/// Splits shell-form `ARG` arguments on unquoted and unescaped whitespace,
+/// keeping quotes and escape sequences intact.
+fn arg_words(s: &str, escape: char) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut have = false;
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match quote {
+            Some('\'') => {
+                cur.push(c);
+                if c == '\'' {
+                    quote = None;
+                }
+                i += 1;
+            }
+            Some(_) => {
+                cur.push(c);
+                if c == escape {
+                    if let Some(&next) = chars.get(i + 1) {
+                        cur.push(next);
+                        i += 2;
+                        continue;
+                    }
+                } else if c == '"' {
+                    quote = None;
+                }
+                i += 1;
+            }
+            None => {
+                if c == '"' || c == '\'' {
+                    quote = Some(c);
+                    cur.push(c);
+                    have = true;
+                    i += 1;
+                } else if c == escape {
+                    cur.push(c);
+                    if let Some(&next) = chars.get(i + 1) {
+                        cur.push(next);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    have = true;
+                } else if c.is_whitespace() {
+                    if have {
+                        out.push(std::mem::take(&mut cur));
+                        have = false;
+                    }
+                    i += 1;
+                } else {
+                    cur.push(c);
+                    have = true;
+                    i += 1;
+                }
+            }
+        }
+    }
+    if have {
+        out.push(cur);
+    }
+    out
 }
 
 /// Names `substitute` can read from `s`: identifiers after `$` or `${`,
@@ -766,6 +832,127 @@ fn subst_into(
     true
 }
 
+/// Docker substitution for an `ARG` default whose syntactic quotes and escapes
+/// are still present: quotes are removed, escaped and single-quoted dollars
+/// stay literal, and variables expand only in unquoted or double-quoted text.
+pub fn substitute_arg_default(s: &str, vars: &BuildVars, escape: char) -> Substitution {
+    let mut unknown = Vec::new();
+    let mut nonempty = false;
+    let mut depth_limited = false;
+    let mut out = Capped::new(s.len());
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    let mut complete = true;
+    while i < chars.len() {
+        let c = chars[i];
+        if quote == Some('\'') {
+            if c == '\'' {
+                quote = None;
+                i += 1;
+            } else {
+                nonempty = true;
+                if !out.push_char(c) {
+                    complete = false;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if c == escape {
+            nonempty = true;
+            let next = chars.get(i + 1).copied();
+            if !out.push_char(next.unwrap_or(escape)) {
+                complete = false;
+                break;
+            }
+            i += if next.is_some() { 2 } else { 1 };
+            continue;
+        }
+        if c == '"' && quote == Some('"') {
+            quote = None;
+            i += 1;
+            continue;
+        }
+        if quote.is_none() && (c == '"' || c == '\'') {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        if c == '$' {
+            if let Some(end) = var_end(&chars, i) {
+                let expr: String = chars[i..end].iter().collect();
+                let fit = subst_into(
+                    &expr,
+                    vars,
+                    escape,
+                    &mut unknown,
+                    &mut depth_limited,
+                    &mut nonempty,
+                    0,
+                    &mut out,
+                );
+                if !fit {
+                    complete = false;
+                    break;
+                }
+                i = end;
+            } else {
+                nonempty = true;
+                if !out.push_char('$') {
+                    complete = false;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        nonempty = true;
+        if !out.push_char(c) {
+            complete = false;
+            break;
+        }
+        i += 1;
+    }
+    Substitution {
+        text: out.text,
+        unknown,
+        overflow: !complete,
+        depth_limited,
+        nonempty,
+    }
+}
+
+/// The exclusive end of the variable expression starting at `chars[start] ==
+/// '$'`, when it is `$NAME` or `${…}`.
+fn var_end(chars: &[char], start: usize) -> Option<usize> {
+    match chars.get(start + 1) {
+        Some('{') => {
+            let mut depth = 0usize;
+            let mut j = start + 2;
+            while j < chars.len() {
+                match chars[j] {
+                    '{' => depth += 1,
+                    '}' if depth == 0 => return Some(j + 1),
+                    '}' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            Some(chars.len())
+        }
+        Some(&n) if n.is_ascii_alphabetic() || n == '_' => {
+            let mut j = start + 2;
+            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            Some(j)
+        }
+        _ => None,
+    }
+}
+
 /// Splits `ENV`/`LABEL` arguments into pairs: `K=V K2="v 2"` or the legacy `K
 /// value…`.
 pub fn env_pairs(s: &str) -> Vec<(String, String)> {
@@ -962,16 +1149,50 @@ mod tests {
     }
 
     #[test]
-    fn arg_defaults_are_unquoted() {
-        let d = parse("ARG A=\"$B\" C=\"two words\" D='x'\n");
+    fn arg_pairs_keep_quoting_context() {
+        let d = parse("ARG A=\"$B\" C=\"two words\" D='x' E=a\\ b\n");
         assert_eq!(
-            arg_pairs(&d.instructions[0].args),
+            arg_pairs(&d.instructions[0].args, d.escape),
             vec![
-                ("A".into(), Some("$B".into())),
-                ("C".into(), Some("two words".into())),
-                ("D".into(), Some("x".into())),
+                ("A".into(), Some("\"$B\"".into())),
+                ("C".into(), Some("\"two words\"".into())),
+                ("D".into(), Some("'x'".into())),
+                ("E".into(), Some("a\\ b".into())),
             ]
         );
+        let d = parse("# escape=`\nARG A=`$B\n");
+        assert_eq!(
+            arg_pairs(&d.instructions[0].args, d.escape),
+            vec![("A".into(), Some("`$B".into()))]
+        );
+    }
+
+    #[test]
+    fn arg_defaults_remove_quotes_without_activating_literal_dollars() {
+        let mut v = BuildVars::new();
+        v.insert("EMPTY".into(), VarValue::Known(String::new()));
+        v.insert("APP".into(), VarValue::Known("web".into()));
+        let ev = |s: &str, escape: char| substitute_arg_default(s, &v, escape);
+        assert_eq!(ev("\"$APP\"", '\\').text, "web");
+        assert_eq!(ev("\"$EMPTY\"", '\\').text, "");
+        assert_eq!(ev("\"two words\"", '\\').text, "two words");
+        assert_eq!(ev("'x'", '\\').text, "x");
+        // Escaped and single-quoted dollars stay literal, with their full text.
+        for (raw, escape) in [
+            ("\\$EMPTY", '\\'),
+            ("'$EMPTY'", '\\'),
+            ("\"\\$EMPTY\"", '\\'),
+            ("`$EMPTY", '`'),
+        ] {
+            let e = ev(raw, escape);
+            assert!(e.known(), "{raw}: {e:?}");
+            assert_eq!(e.text, "$EMPTY", "{raw}");
+            assert!(e.nonempty, "{raw}");
+        }
+        // A literal backslash before an active variable does not escape the `$`.
+        assert_eq!(ev("\\\\$APP", '\\').text, "\\web");
+        // Escaped whitespace stays one value.
+        assert_eq!(ev("a\\ b", '\\').text, "a b");
     }
 
     #[test]
