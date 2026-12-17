@@ -471,15 +471,15 @@ pub fn analyze(
         vars: dockerfile::VarBudget::new(),
         escape: df.escape,
         membership_bytes: Cell::new(MAX_MEMBERSHIP_BYTES),
+        states: Vec::new(),
     };
     let mut global = BuildVars::new();
-    let mut states: Vec<State> = Vec::new();
     let mut cur: Option<(Stage, State)> = None;
     for ins in &df.instructions {
         if ins.keyword == "FROM" {
             if let Some((st, s)) = cur.take() {
                 a.stages.push(st);
-                states.push(s);
+                cx.states.push(s);
             }
             let index = a.stages.len();
             let mut stage = Stage {
@@ -515,7 +515,8 @@ pub fn analyze(
             };
             if let Some(j) = alias {
                 stage.deps.insert(j);
-                state = cx.copy_state(&states[j]);
+                let inherited = cx.states[j].clone();
+                state = cx.copy_state(&inherited);
             } else if computed {
                 // A computed base: maybe an earlier stage, and inherited inputs
                 // cannot be narrowed to one stage's state.
@@ -571,7 +572,7 @@ pub fn analyze(
     }
     if let Some((st, s)) = cur.take() {
         a.stages.push(st);
-        states.push(s);
+        cx.states.push(s);
     }
     a
 }
@@ -595,9 +596,64 @@ struct Cx<'a> {
     escape: char,
     /// What the `.dockerignore` memberships of this analysis may still retain.
     membership_bytes: Cell<usize>,
+    /// Completed stages, for `FROM` inheritance and pool reclamation.
+    states: Vec<State>,
 }
 
 impl Cx<'_> {
+    /// Evicts one short known value from the active map or a completed stage
+    /// to make room for another short value within the small pool.
+    fn evict_small(&mut self, vars: &mut BuildVars, need: usize) -> bool {
+        loop {
+            if let Some(victim) = vars
+                .iter()
+                .filter_map(|(k, value)| {
+                    let old = value.known()?;
+                    (!old.is_empty() && old.len() <= dockerfile::MAX_SMALL_VAR_BYTES)
+                        .then(|| (k.clone(), old.len()))
+                })
+                .max_by_key(|(_, len)| *len)
+                .map(|(k, _)| k)
+            {
+                let Some(dockerfile::VarValue::Known(old)) = vars.remove(&victim) else {
+                    break;
+                };
+                self.vars.refund(old.len());
+                vars.insert(victim, dockerfile::VarValue::UnknownNonEmpty);
+            } else {
+                let mut victim: Option<(usize, String, usize)> = None;
+                for (i, state) in self.states.iter().enumerate() {
+                    for (k, value) in &state.vars {
+                        let Some(old) = value.known() else {
+                            continue;
+                        };
+                        if old.is_empty() || old.len() > dockerfile::MAX_SMALL_VAR_BYTES {
+                            continue;
+                        }
+                        if victim.as_ref().is_none_or(|(_, _, len)| old.len() > *len) {
+                            victim = Some((i, k.clone(), old.len()));
+                        }
+                    }
+                }
+                let Some((i, name, _)) = victim else {
+                    break;
+                };
+                let Some(dockerfile::VarValue::Known(old)) = self.states[i].vars.remove(&name)
+                else {
+                    break;
+                };
+                self.vars.refund(old.len());
+                self.states[i]
+                    .vars
+                    .insert(name, dockerfile::VarValue::UnknownNonEmpty);
+            }
+            if self.vars.take(need) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Records `value` for `name`, or holds it unknown when the value is not
     /// known or its bytes pass what build variables may hold. The value it
     /// replaces is released first, so a smaller value still fits.
@@ -614,29 +670,9 @@ impl Cx<'_> {
                 if v.len() <= dockerfile::MAX_SMALL_VAR_BYTES && !v.is_empty() =>
             {
                 // Keep short values (task names, flags) when the small pool
-                // fills: evict another short known value within the same cap.
-                let mut fitted = false;
-                while let Some(victim) = vars
-                    .iter()
-                    .filter_map(|(k, value)| {
-                        let old = value.known()?;
-                        (!old.is_empty() && old.len() <= dockerfile::MAX_SMALL_VAR_BYTES)
-                            .then(|| (k.clone(), old.len()))
-                    })
-                    .max_by_key(|(_, len)| *len)
-                    .map(|(k, _)| k)
-                {
-                    let Some(dockerfile::VarValue::Known(old)) = vars.remove(&victim) else {
-                        break;
-                    };
-                    self.vars.refund(old.len());
-                    vars.insert(victim, dockerfile::VarValue::UnknownNonEmpty);
-                    if self.vars.take(v.len()) {
-                        fitted = true;
-                        break;
-                    }
-                }
-                if fitted {
+                // fills: evict another short known value from the active map
+                // or a completed stage within the same cap.
+                if self.evict_small(vars, v.len()) {
                     dockerfile::VarValue::Known(v)
                 } else {
                     dockerfile::VarValue::UnknownNonEmpty
@@ -2076,6 +2112,48 @@ mod tests {
         let df = dockerfile::parse(src);
         let dockerfile = root.join("apps/web/Dockerfile");
         assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_small_task_variable_survives_a_completed_stage_holding_the_pool() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-small-pool-stage-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"app","scripts":{"build":"node gen.js"}}"#,
+        )
+        .unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let pad = "y".repeat(1024);
+        let mut src = format!("FROM alpine AS unused\nENV PAD={pad}\n");
+        for i in 0..63 {
+            src.push_str(&format!("ENV V{i}=$PAD\n"));
+        }
+        src.push_str(
+            "FROM alpine\nCOPY . /repo\nWORKDIR /repo\nENV TASK=build\nRUN pnpm run $TASK\n",
+        );
+        let a = analyze(
+            &ws,
+            &root.join("Dockerfile"),
+            Some(&src),
+            Some(&root),
+            &BuildVars::new(),
+        );
+        let deps = &a.stages[1].spec.task_deps;
+        assert!(
+            deps.iter().any(|d| match &d.target {
+                crate::spec::TaskRef::Package { name, .. }
+                | crate::spec::TaskRef::Local { name }
+                | crate::spec::TaskRef::Upstream { name }
+                | crate::spec::TaskRef::All { name } => name == "build",
+                _ => false,
+            }),
+            "{deps:?}"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
