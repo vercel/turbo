@@ -452,6 +452,42 @@ fn a_test_runner_config_named_by_a_script_selects_that_script_s_tests() {
     assert_eq!(tests, [B]);
 }
 
+/// A job whose only test launch is a runtime-selected npm script with a
+/// literal `jest:` prefix still selects the Jest tests when the job's runner
+/// changes.
+#[test]
+fn a_computed_jest_script_selects_its_tests() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    let write = |rel: &str, s: &str| {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, s).unwrap();
+    };
+    write(".gitignore", ".turbo/trace\n");
+    write("package.json", r#"{"name":"root","private":true}"#);
+    write("jest.config.js", "module.exports = {};\n");
+    write("src/a.js", "exports.a = 1;\n");
+    write("src/a.test.js", "require('./a');\ntest('a', () => {});\n");
+    write(
+        ".github/workflows/ci.yml",
+        "on: [push]\njobs:\n  shard:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: \
+         actions/checkout@v4\n      - run: pnpm run \"jest:$SHARD\"\n",
+    );
+    git(r, &["init", "-q", "-b", "main"]);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "base"]);
+    edit(
+        r,
+        ".github/workflows/ci.yml",
+        "runs-on: ubuntu-latest",
+        "runs-on: ubuntu-24.04",
+    );
+    let (tests, jobs) = since(r);
+    assert_eq!(tests, ["src/a.test.js"]);
+    assert_eq!(jobs, ["ci.yml#shard"]);
+}
+
 #[test]
 fn the_first_workflow_of_a_repository_reports_its_job() {
     // A repository without any task: no package script, no workflow. The graph

@@ -126,3 +126,28 @@ fn computed_task_arguments_share_one_diagnostic() {
         );
     }
 }
+
+/// A runtime-selected package-manager script still records the computed task
+/// reference and any literal test-runner prefix in the command.
+#[test]
+fn a_computed_jest_script_keeps_its_literal_test_launch() {
+    for script in ["pnpm run jest:$SHARD", "npm run \"jest:$SHARD\""] {
+        let (recognition, out, _) = recognize(script);
+        assert_eq!(recognition, Recognition::Partial, "{script}");
+        assert!(
+            out.runs
+                .iter()
+                .any(|r| matches!(r, TestRun::Computed { .. })),
+            "{script}: {:?}",
+            out.runs
+        );
+        assert!(
+            out.runs.iter().any(|r| matches!(
+                r,
+                TestRun::Tests { framework, .. } if framework == "jest"
+            )),
+            "{script}: {:?}",
+            out.runs
+        );
+    }
+}

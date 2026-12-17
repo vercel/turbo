@@ -195,10 +195,61 @@ pub struct Analysis {
     pub missing: bool,
 }
 
+/// Build variables of a stage or the global scope, with an index of the short
+/// known values eviction may reclaim.
+#[derive(Clone, Debug, Default)]
+struct Vars {
+    map: BuildVars,
+    /// `(len, name)` of known non-empty short values in `map`.
+    short: BTreeSet<(usize, String)>,
+}
+
+impl Vars {
+    fn new() -> Vars {
+        Vars::default()
+    }
+
+    fn insert(&mut self, name: String, value: dockerfile::VarValue) {
+        if let Some(old) = self.map.remove(&name) {
+            self.unindex(&name, &old);
+        }
+        if let dockerfile::VarValue::Known(v) = &value
+            && !v.is_empty()
+            && v.len() <= dockerfile::MAX_SMALL_VAR_BYTES
+        {
+            self.short.insert((v.len(), name.clone()));
+        }
+        self.map.insert(name, value);
+    }
+
+    fn remove(&mut self, name: &str) -> Option<dockerfile::VarValue> {
+        let old = self.map.remove(name)?;
+        self.unindex(name, &old);
+        Some(old)
+    }
+
+    fn unindex(&mut self, name: &str, value: &dockerfile::VarValue) {
+        if let dockerfile::VarValue::Known(v) = value
+            && !v.is_empty()
+            && v.len() <= dockerfile::MAX_SMALL_VAR_BYTES
+        {
+            self.short.remove(&(v.len(), name.to_string()));
+        }
+    }
+}
+
+impl std::ops::Deref for Vars {
+    type Target = BuildVars;
+
+    fn deref(&self) -> &BuildVars {
+        &self.map
+    }
+}
+
 /// Per-stage evaluation state.
 #[derive(Clone, Debug, Default)]
 struct State {
-    vars: BuildVars,
+    vars: Vars,
     workdir: String,
     /// Whether `workdir` is the directory itself rather than the last known
     /// one before a substitution could not be resolved completely.
@@ -208,9 +259,93 @@ struct State {
     posix_shell: bool,
 }
 
+/// Aggregate limits for the context-inference pre-scan, which runs before the
+/// budgeted analyzer and therefore keeps its own bounds.
+const MAX_SCAN_VARS: usize = 65_536;
+const MAX_SCAN_STAGES: usize = 65_536;
+const MAX_SCAN_KEY_BYTES: usize = dockerfile::MAX_FILE;
+/// Largest aggregate of known values one batched `ENV` instruction may hold
+/// while it is evaluated.
+const MAX_PENDING_BYTES: usize = dockerfile::MAX_VAR_BYTES + dockerfile::MAX_SMALL_VAR_TOTAL;
+
+/// Most short-value evictions one analysis may perform.
+const MAX_EVICTIONS: usize = 1_000_000;
+
+/// The retained bytes and entries of one context-inference scan.
+struct ScanBudget {
+    values: dockerfile::VarBudget,
+    keys: usize,
+    entries: usize,
+}
+
+impl ScanBudget {
+    fn new() -> ScanBudget {
+        ScanBudget {
+            values: dockerfile::VarBudget::new(),
+            keys: 0,
+            entries: 0,
+        }
+    }
+
+    /// Stores `value` for `key`, refunding the value it replaces. Over-budget
+    /// known values are kept as unknown; `false` when the key itself cannot be
+    /// retained.
+    fn set(&mut self, vars: &mut BuildVars, key: String, value: dockerfile::VarValue) -> bool {
+        if let Some(old) = vars.remove(&key) {
+            if let dockerfile::VarValue::Known(v) = old {
+                self.values.refund(v.len());
+            }
+        } else {
+            if !self.add_entry(&key) {
+                return false;
+            }
+        }
+        let value = match value {
+            dockerfile::VarValue::Known(v) if self.values.take(v.len()) => {
+                dockerfile::VarValue::Known(v)
+            }
+            dockerfile::VarValue::Known(_) => dockerfile::VarValue::UnknownNonEmpty,
+            other => other,
+        };
+        vars.insert(key, value);
+        true
+    }
+
+    /// A copy of `vars` within the aggregate budget, or `None` when its
+    /// entries cannot be retained.
+    fn copy(&mut self, vars: &BuildVars) -> Option<BuildVars> {
+        let mut out = BuildVars::new();
+        for (key, value) in vars {
+            if !self.add_entry(key) {
+                return None;
+            }
+            let value = match value {
+                dockerfile::VarValue::Known(v) if self.values.take(v.len()) => {
+                    dockerfile::VarValue::Known(v.clone())
+                }
+                dockerfile::VarValue::Known(_) => dockerfile::VarValue::UnknownNonEmpty,
+                other => other.clone(),
+            };
+            out.insert(key.clone(), value);
+        }
+        Some(out)
+    }
+
+    fn add_entry(&mut self, key: &str) -> bool {
+        if self.entries >= MAX_SCAN_VARS || self.keys.saturating_add(key.len()) > MAX_SCAN_KEY_BYTES
+        {
+            return false;
+        }
+        self.entries += 1;
+        self.keys += key.len();
+        true
+    }
+}
+
 /// The local sources and `--from` of each `COPY`/`ADD`, with global `ARG`
 /// defaults applied (for context inference).
 fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
+    let mut budget = ScanBudget::new();
     let mut global = BuildVars::new();
     let mut vars = BuildVars::new();
     let mut in_stage = false;
@@ -218,11 +353,21 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
     let mut stages: Vec<(Option<String>, BuildVars)> = Vec::new();
     let mut out = Vec::new();
     let mut uncertain = false;
-    for ins in &df.instructions {
+    'instructions: for ins in &df.instructions {
         match ins.keyword.as_str() {
             "FROM" => {
                 if in_stage {
-                    stages.push((current_alias.take(), vars.clone()));
+                    // Only named stages can be inherited; drop unnamed state
+                    // instead of retaining it for the rest of the scan.
+                    if let Some(alias) = current_alias.take() {
+                        if stages.len() >= MAX_SCAN_STAGES {
+                            uncertain = true;
+                            break 'instructions;
+                        }
+                        stages.push((Some(alias), std::mem::take(&mut vars)));
+                    } else {
+                        vars.clear();
+                    }
                 }
                 let words = ins.args.words();
                 let image_raw = words.first().cloned().unwrap_or_default();
@@ -234,12 +379,19 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
                     .map(|s| s.to_ascii_lowercase());
                 vars = if image.known() {
                     let lower = image.text.to_ascii_lowercase();
-                    stages
+                    match stages
                         .iter()
                         .find(|(name, _)| name.as_deref() == Some(lower.as_str()))
-                        .or_else(|| lower.parse::<usize>().ok().and_then(|i| stages.get(i)))
-                        .map(|(_, vars)| vars.clone())
-                        .unwrap_or_default()
+                    {
+                        Some((_, inherited)) => match budget.copy(inherited) {
+                            Some(vars) => vars,
+                            None => {
+                                uncertain = true;
+                                break 'instructions;
+                            }
+                        },
+                        None => BuildVars::new(),
+                    }
                 } else {
                     BuildVars::new()
                 };
@@ -247,69 +399,64 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
                 in_stage = true;
             }
             "ARG" => {
-                for w in ins.args.words() {
-                    let (k, default) = match w.split_once('=') {
-                        Some((k, v)) => (k.to_string(), Some(v.to_string())),
-                        None => (w.clone(), None),
-                    };
-                    if in_stage {
-                        let value = match default {
-                            Some(d) => {
-                                let e = substitute(&d, &vars, df.escape);
-                                if e.known() {
-                                    dockerfile::VarValue::Known(e.text)
-                                } else if e.nonempty {
-                                    dockerfile::VarValue::UnknownNonEmpty
-                                } else {
-                                    dockerfile::VarValue::Unknown
-                                }
-                            }
+                for (k, default) in dockerfile::arg_pairs(&ins.args) {
+                    let value = if in_stage {
+                        match default {
+                            Some(d) => var_value(substitute(&d, &vars, df.escape)),
                             None => vars
                                 .get(&k)
                                 .cloned()
                                 .or_else(|| global.get(&k).cloned())
                                 .unwrap_or(dockerfile::VarValue::Unset),
-                        };
-                        vars.insert(k, value);
+                        }
                     } else {
-                        let value = match default {
-                            Some(d) => {
-                                let e = substitute(&d, &global, df.escape);
-                                if e.known() {
-                                    dockerfile::VarValue::Known(e.text)
-                                } else if e.nonempty {
-                                    dockerfile::VarValue::UnknownNonEmpty
-                                } else {
-                                    dockerfile::VarValue::Unknown
-                                }
-                            }
+                        match default {
+                            Some(d) => var_value(substitute(&d, &global, df.escape)),
                             None => dockerfile::VarValue::Unset,
-                        };
-                        global.insert(k, value);
+                        }
+                    };
+                    let map = if in_stage { &mut vars } else { &mut global };
+                    if !budget.set(map, k, value) {
+                        uncertain = true;
+                        break 'instructions;
                     }
                 }
             }
             "ENV" if in_stage => {
                 if let DArgs::Shell(s) = &ins.args {
                     // Every binding in one ENV instruction expands against the
-                    // environment before the instruction, not against earlier
-                    // bindings of the same instruction.
-                    let assigned: Vec<(String, dockerfile::VarValue)> = dockerfile::env_pairs(s)
-                        .into_iter()
-                        .map(|(k, v)| {
-                            let e = substitute(&v, &vars, df.escape);
-                            let value = if e.known() {
-                                dockerfile::VarValue::Known(e.text)
-                            } else if e.nonempty {
-                                dockerfile::VarValue::UnknownNonEmpty
-                            } else {
-                                dockerfile::VarValue::Unknown
-                            };
-                            (k, value)
-                        })
-                        .collect();
-                    for (k, value) in assigned {
-                        vars.insert(k, value);
+                    // environment before the instruction, with a bounded pending
+                    // buffer for the expanded values.
+                    let mut pending = Vec::new();
+                    let mut pending_bytes = 0usize;
+                    let mut exhausted = false;
+                    for (k, v) in dockerfile::env_pairs(s) {
+                        let value = if exhausted {
+                            dockerfile::VarValue::Unknown
+                        } else {
+                            match var_value(substitute(&v, &vars, df.escape)) {
+                                dockerfile::VarValue::Known(text)
+                                    if pending_bytes.saturating_add(text.len())
+                                        > MAX_PENDING_BYTES =>
+                                {
+                                    exhausted = true;
+                                    dockerfile::VarValue::UnknownNonEmpty
+                                }
+                                value => {
+                                    if let dockerfile::VarValue::Known(text) = &value {
+                                        pending_bytes = pending_bytes.saturating_add(text.len());
+                                    }
+                                    value
+                                }
+                            }
+                        };
+                        pending.push((k, value));
+                    }
+                    for (k, value) in pending {
+                        if !budget.set(&mut vars, k, value) {
+                            uncertain = true;
+                            break 'instructions;
+                        }
                     }
                 }
             }
@@ -334,6 +481,18 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
         }
     }
     (out, uncertain)
+}
+
+/// The analyzed value of a substitution: known text, or an unknown value that
+/// is guaranteed non-empty.
+fn var_value(e: dockerfile::Substitution) -> dockerfile::VarValue {
+    if e.known() {
+        dockerfile::VarValue::Known(e.text)
+    } else if e.nonempty {
+        dockerfile::VarValue::UnknownNonEmpty
+    } else {
+        dockerfile::VarValue::Unknown
+    }
 }
 
 #[cfg(test)]
@@ -482,14 +641,16 @@ pub fn analyze(
         escape: df.escape,
         membership_bytes: Cell::new(MAX_MEMBERSHIP_BYTES),
         states: Vec::new(),
-        global: BuildVars::new(),
+        state_short: BTreeSet::new(),
+        evictions: 0,
+        global: Vars::new(),
     };
     let mut cur: Option<(Stage, State)> = None;
     for ins in &df.instructions {
         if ins.keyword == "FROM" {
             if let Some((st, s)) = cur.take() {
                 a.stages.push(st);
-                cx.states.push(s);
+                cx.push_state(s);
             }
             let index = a.stages.len();
             let mut stage = Stage {
@@ -503,8 +664,7 @@ pub fn analyze(
             {
                 stage.alias = Some(n.to_ascii_lowercase());
             }
-            let global = cx.global.clone();
-            let e = cx.base_image(&image_raw, &global, args);
+            let e = cx.base_image(&image_raw, args);
             let computed = !e.known();
             let from_why = unknown_reason(&e);
             let image = e.text;
@@ -554,24 +714,11 @@ pub fn analyze(
             // Before the first FROM: only global ARGs matter.
             if ins.keyword == "ARG" {
                 let mut global = std::mem::take(&mut cx.global);
-                for w in ins.args.words() {
-                    let (k, default) = match w.split_once('=') {
-                        Some((k, v)) => (k.to_string(), Some(v.to_string())),
-                        None => (w.clone(), None),
-                    };
+                for (k, default) in dockerfile::arg_pairs(&ins.args) {
                     let v = match args.get(&k) {
                         Some(x) => x.clone(),
                         None => match default {
-                            Some(d) => {
-                                let e = substitute(&d, &global, df.escape);
-                                if e.known() {
-                                    dockerfile::VarValue::Known(e.text)
-                                } else if e.nonempty {
-                                    dockerfile::VarValue::UnknownNonEmpty
-                                } else {
-                                    dockerfile::VarValue::Unknown
-                                }
-                            }
+                            Some(d) => var_value(substitute(&d, &global, df.escape)),
                             None => dockerfile::VarValue::Unset,
                         },
                     };
@@ -585,17 +732,19 @@ pub fn analyze(
     }
     if let Some((st, s)) = cur.take() {
         a.stages.push(st);
-        cx.states.push(s);
+        cx.push_state(s);
     }
     a
 }
 
 /// What a substitution whose text is not its argument's value is missing.
 fn unknown_reason(e: &dockerfile::Substitution) -> String {
-    if e.unknown.is_empty() {
-        format!("an expansion past {} bytes", dockerfile::MAX_EXPANSION)
-    } else {
+    if !e.unknown.is_empty() {
         format!("unknown {}", e.unknown.join(", "))
+    } else if e.depth_limited {
+        "an expansion nested too deeply".to_string()
+    } else {
+        format!("an expansion past {} bytes", dockerfile::MAX_EXPANSION)
     }
 }
 
@@ -611,53 +760,52 @@ struct Cx<'a> {
     membership_bytes: Cell<usize>,
     /// Completed stages, for `FROM` inheritance and pool reclamation.
     states: Vec<State>,
+    /// Eligible short known values across completed stages:
+    /// `(len, stage index, name)`.
+    state_short: BTreeSet<(usize, usize, String)>,
+    /// How many short-value evictions this analysis has performed.
+    evictions: usize,
     /// Global ARG values before the first FROM.
-    global: BuildVars,
+    global: Vars,
 }
 
 impl Cx<'_> {
-    /// Evicts one short known value from the active map or a completed stage
-    /// to make room for another short value within the small pool.
-    fn evict_small(&mut self, vars: &mut BuildVars, need: usize) -> bool {
+    /// Completes `state`, indexing its eligible short values for eviction.
+    fn push_state(&mut self, state: State) {
+        let index = self.states.len();
+        for (len, name) in &state.vars.short {
+            self.state_short.insert((*len, index, name.clone()));
+        }
+        self.states.push(state);
+    }
+
+    /// Evicts one short known value from the active map, the globals or a
+    /// completed stage to make room for another short value within the small
+    /// pool.
+    fn evict_small(&mut self, vars: &mut Vars, need: usize) -> bool {
         loop {
-            let mut best: Option<(u8, String, usize, usize, usize)> = None;
-            let mut consider = |kind: u8, key: String, len: usize, idx: usize| {
-                if best
-                    .as_ref()
-                    .is_none_or(|(_, _, best_len, _, _)| len > *best_len)
-                {
-                    best = Some((kind, key, len, idx, 0));
-                }
+            if self.evictions >= MAX_EVICTIONS {
+                return false;
+            }
+            let mut best = vars
+                .short
+                .iter()
+                .next_back()
+                .map(|(len, name)| (*len, 0u8, 0usize, name.clone()));
+            if let Some((len, name)) = self.global.short.iter().next_back()
+                && best.as_ref().is_none_or(|(best_len, ..)| *len > *best_len)
+            {
+                best = Some((*len, 1, 0, name.clone()));
+            }
+            if let Some((len, idx, name)) = self.state_short.iter().next_back()
+                && best.as_ref().is_none_or(|(best_len, ..)| *len > *best_len)
+            {
+                best = Some((*len, 2, *idx, name.clone()));
+            }
+            let Some((len, kind, idx, name)) = best else {
+                return false;
             };
-            for (k, value) in vars.iter() {
-                if let Some(old) = value.known()
-                    && !old.is_empty()
-                    && old.len() <= dockerfile::MAX_SMALL_VAR_BYTES
-                {
-                    consider(0, k.clone(), old.len(), 0);
-                }
-            }
-            for (k, value) in &self.global {
-                if let Some(old) = value.known()
-                    && !old.is_empty()
-                    && old.len() <= dockerfile::MAX_SMALL_VAR_BYTES
-                {
-                    consider(1, k.clone(), old.len(), 0);
-                }
-            }
-            for (i, state) in self.states.iter().enumerate() {
-                for (k, value) in &state.vars {
-                    if let Some(old) = value.known()
-                        && !old.is_empty()
-                        && old.len() <= dockerfile::MAX_SMALL_VAR_BYTES
-                    {
-                        consider(2, k.clone(), old.len(), i);
-                    }
-                }
-            }
-            let Some((kind, name, len, idx, _)) = best else {
-                break;
-            };
+            self.evictions += 1;
             match kind {
                 0 => {
                     vars.remove(&name);
@@ -672,7 +820,8 @@ impl Cx<'_> {
                     self.states[idx].vars.remove(&name);
                     self.states[idx]
                         .vars
-                        .insert(name, dockerfile::VarValue::UnknownNonEmpty);
+                        .insert(name.clone(), dockerfile::VarValue::UnknownNonEmpty);
+                    self.state_short.remove(&(len, idx, name));
                 }
             }
             self.vars.refund(len);
@@ -680,13 +829,12 @@ impl Cx<'_> {
                 return true;
             }
         }
-        false
     }
 
     /// Records `value` for `name`, or holds it unknown when the value is not
     /// known or its bytes pass what build variables may hold. The value it
     /// replaces is released first, so a smaller value still fits.
-    fn store(&mut self, vars: &mut BuildVars, name: String, value: dockerfile::VarValue) {
+    fn store(&mut self, vars: &mut Vars, name: String, value: dockerfile::VarValue) {
         if let Some(dockerfile::VarValue::Known(old)) = vars.remove(&name) {
             self.vars.refund(old.len());
         }
@@ -715,41 +863,28 @@ impl Cx<'_> {
         vars.insert(name, value);
     }
 
-    /// Gives back the bytes of a map of values that is dropped.
-    fn release(&mut self, vars: &BuildVars) {
-        for value in vars.values().filter_map(dockerfile::VarValue::known) {
-            self.vars.refund(value.len());
-        }
-    }
-
-    /// The image of a `FROM`: supplied arguments overlay the globals only while
-    /// the image is read.
-    fn base_image(
-        &mut self,
-        raw: &str,
-        global: &BuildVars,
-        args: &BuildVars,
-    ) -> dockerfile::Substitution {
+    /// The image of a `FROM`: supplied arguments overlay the declared global
+    /// ARGs the image can read, without copying the whole global map per stage.
+    fn base_image(&self, raw: &str, args: &BuildVars) -> dockerfile::Substitution {
         if args.is_empty() {
-            return substitute(raw, global, self.escape);
+            return substitute(raw, &self.global, self.escape);
         }
-        let mut gvars = self.copy_vars(global);
-        for (k, v) in args {
-            if gvars.contains_key(k) {
-                self.store(&mut gvars, k.clone(), v.clone());
+        let mut gvars = BuildVars::new();
+        for name in dockerfile::referenced_vars(raw) {
+            if let Some(global) = self.global.get(&name) {
+                let value = args.get(&name).unwrap_or(global);
+                gvars.insert(name, value.clone());
             }
         }
-        let e = substitute(raw, &gvars, self.escape);
-        self.release(&gvars);
-        e
+        substitute(raw, &gvars, self.escape)
     }
 
     /// A copy of `vars` whose known values fit the remaining budget: a stage
     /// state is copied for every `FROM` that names it, so a copy pays for the
     /// bytes it holds like a fresh assignment does.
-    fn copy_vars(&mut self, vars: &BuildVars) -> BuildVars {
-        let mut out = BuildVars::new();
-        for (name, value) in vars {
+    fn copy_vars(&mut self, vars: &Vars) -> Vars {
+        let mut out = Vars::new();
+        for (name, value) in vars.iter() {
             let value = match value {
                 dockerfile::VarValue::Known(v) if self.vars.take(v.len()) => {
                     dockerfile::VarValue::Known(v.clone())
@@ -796,24 +931,11 @@ impl Cx<'_> {
     ) {
         match ins.keyword.as_str() {
             "ARG" => {
-                for w in ins.args.words() {
-                    let (k, default) = match w.split_once('=') {
-                        Some((k, v)) => (k.to_string(), Some(v.to_string())),
-                        None => (w.clone(), None),
-                    };
+                for (k, default) in dockerfile::arg_pairs(&ins.args) {
                     let v = match args.get(&k) {
                         Some(x) => x.clone(),
                         None => match default {
-                            Some(d) => {
-                                let e = substitute(&d, &state.vars, self.escape);
-                                if e.known() {
-                                    dockerfile::VarValue::Known(e.text)
-                                } else if e.nonempty {
-                                    dockerfile::VarValue::UnknownNonEmpty
-                                } else {
-                                    dockerfile::VarValue::Unknown
-                                }
-                            }
+                            Some(d) => var_value(substitute(&d, &state.vars, self.escape)),
                             None => state
                                 .vars
                                 .get(&k)
@@ -828,26 +950,37 @@ impl Cx<'_> {
             "ENV" => {
                 if let DArgs::Shell(s) = &ins.args {
                     // Every binding in one ENV instruction expands against the
-                    // environment before the instruction, then the resulting
-                    // assignments are applied through the variable budget.
-                    let assigned: Vec<(String, dockerfile::VarValue)> = dockerfile::env_pairs(s)
-                        .into_iter()
-                        .map(|(k, v)| {
+                    // environment before the instruction. Bound the pending
+                    // expanded values before applying them through the budget.
+                    let pairs = dockerfile::env_pairs(s);
+                    let mut pending_bytes = 0usize;
+                    let mut exhausted = false;
+                    let mut values = Vec::with_capacity(pairs.len());
+                    for (k, v) in pairs {
+                        let value = if exhausted {
+                            dockerfile::VarValue::Unknown
+                        } else {
                             let e = substitute(&v, &state.vars, self.escape);
-                            let value = if e.known() {
-                                dockerfile::VarValue::Known(e.text)
+                            if e.known() {
+                                let text = e.text;
+                                if pending_bytes.saturating_add(text.len()) <= MAX_PENDING_BYTES {
+                                    pending_bytes = pending_bytes.saturating_add(text.len());
+                                    dockerfile::VarValue::Known(text)
+                                } else {
+                                    exhausted = true;
+                                    dockerfile::VarValue::UnknownNonEmpty
+                                }
                             } else if e.nonempty {
-                                // The expansion may be unknown, but known text
-                                // or a known non-empty value guarantees it is
-                                // non-empty.
+                                // The expansion may be unknown, but known text or a
+                                // known non-empty value guarantees it is non-empty.
                                 dockerfile::VarValue::UnknownNonEmpty
                             } else {
                                 dockerfile::VarValue::Unknown
-                            };
-                            (k, value)
-                        })
-                        .collect();
-                    for (k, value) in assigned {
+                            }
+                        };
+                        values.push((k, value));
+                    }
+                    for (k, value) in values {
                         self.store(&mut state.vars, k, value);
                     }
                 }
@@ -3223,5 +3356,307 @@ mod tests {
         assert_eq!(spec.memberships.len(), 1, "{:?}", spec.memberships);
         assert_eq!(spec.memberships[0].pattern, "**");
         assert!(spec.memberships[0].exclude.is_empty());
+    }
+
+    /// A single Compose-inline `ENV` instruction with many bindings cannot
+    /// buffer uncharged expansions: over the pending budget the value is held
+    /// unknown, so the conditional input falls back to the whole context.
+    #[test]
+    fn compose_inline_env_batch_stays_within_the_value_budget() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-compose-env-budget-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        let seed = "x".repeat(MAX_EXPANSION);
+        let mut env = String::from("ENV ");
+        for _ in 0..18 {
+            env.push_str("A=$SEED ");
+        }
+        let src = format!("FROM alpine\nARG SEED={seed}\n{env}\nCOPY $A /out\n");
+        let inline = src
+            .lines()
+            .map(|l| format!("        {l}\n"))
+            .collect::<String>();
+        let yaml = format!(
+            "services:\n  app:\n    build:\n      context: ./app\n      dockerfile_inline: \
+             |\n{inline}"
+        );
+        std::fs::write(root.join("compose.yaml"), yaml).unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let tasks = compose::tasks(&ws, &root.join("compose.yaml"));
+        let service = tasks
+            .iter()
+            .find(|t| t.name == "app")
+            .expect("compose service task");
+        let details: Vec<&str> = service
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.as_str())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("COPY source `$A` uses unknown A")),
+            "{details:?}"
+        );
+        assert!(
+            service.spec.memberships.iter().any(|m| m.pattern == "**"),
+            "{:?}",
+            service.spec.memberships
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Many global ARGs and many derived stages must not multiply into a full
+    /// global-map clone per `FROM`.
+    #[test]
+    fn many_global_args_do_not_multiply_across_stages() {
+        let mut src = String::new();
+        for i in 0..20_000 {
+            src.push_str(&format!("ARG G{i}\n"));
+        }
+        src.push_str("FROM alpine AS base\n");
+        for _ in 0..10_000 {
+            src.push_str("FROM base\n");
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let root = Path::new("/nonexistent-docker");
+            let ws = Workspace::from_roots(root, Vec::<String>::new());
+            let a = analyze(
+                &ws,
+                &root.join("Dockerfile"),
+                Some(&src),
+                Some(root),
+                &BuildVars::new(),
+            );
+            let _ = tx.send(a.stages.len());
+        });
+        let stages = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("global ARGs multiplied across stages");
+        assert_eq!(stages, 10_001);
+    }
+
+    /// A numeric `FROM` image is an external image, not a stage index: it must
+    /// not inherit an earlier stage's variables during context inference.
+    #[test]
+    fn a_numeric_from_image_does_not_inherit_a_stage_by_index() {
+        let root =
+            std::env::temp_dir().join(format!("turbo-docker-numeric-from-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("apps/web/src")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src = "FROM alpine\nARG SRC=src\nFROM 0\nCOPY --from=0 /x /y\nCOPY \
+                   ${SRC:-apps/web/src} /out\n";
+        let df = dockerfile::parse(src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        std::fs::write(&dockerfile, src).unwrap();
+        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        assert_eq!(a.context, root);
+        // Numeric `COPY --from` still names the earlier stage.
+        assert!(a.stages[1].deps.contains(&0), "{:?}", a.stages[1].deps);
+        assert!(
+            a.stages[1]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "{apps/web/src,apps/web/src/**}"),
+            "{:?}",
+            a.stages[1].spec.memberships
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Many derived stages inheriting one near-cap variable stay within the
+    /// context-inference budget instead of retaining a deep copy per stage.
+    #[test]
+    fn many_derived_stages_stay_within_the_context_budget() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-derived-stage-budget-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let seed = "x".repeat(MAX_EXPANSION);
+        let mut src = format!("FROM alpine AS base\nARG V={seed}\n");
+        for _ in 0..64 {
+            src.push_str("FROM base\n");
+        }
+        src.push_str("COPY ${V:-apps/web} /out\n");
+        let df = dockerfile::parse(&src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert!(local_sources_scanned(&df).1);
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Context inference bounds retained ENV values with the aggregate budget;
+    /// a COPY that would read an over-budget value falls back to the root.
+    #[test]
+    fn context_inference_bounds_retained_env_values() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-env-scan-budget-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let seed = "x".repeat(MAX_EXPANSION);
+        let mut src = format!("FROM alpine\nARG SEED={seed}\n");
+        for i in 0..200 {
+            src.push_str(&format!("ENV V{i}=$SEED\n"));
+        }
+        src.push_str("COPY ${V199:-apps/web} /out\n");
+        let df = dockerfile::parse(&src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert!(local_sources_scanned(&df).1);
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        std::fs::write(&dockerfile, &src).unwrap();
+        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        assert_eq!(a.context, root);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Replacing a retained value in the context scan refunds its bytes, so a
+    /// later value can use the freed budget.
+    #[test]
+    fn context_inference_refunds_replaced_values() {
+        let seed = "x".repeat(MAX_EXPANSION);
+        let mut src = format!("FROM alpine\nARG SEED={seed}\nENV A=$SEED\n");
+        for i in 0..14 {
+            src.push_str(&format!("ENV B{i}=$SEED\n"));
+        }
+        src.push_str("ENV A=small\nENV C=$SEED\nCOPY $C /out\n");
+        let df = dockerfile::parse(&src);
+        assert!(!local_sources_scanned(&df).1);
+    }
+
+    /// A double-quoted ARG default containing only an unset ARG evaluates
+    /// empty in Docker; its quotes must not make the value non-empty.
+    #[test]
+    fn a_quoted_arg_default_does_not_make_an_unknown_value_nonempty() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        for src in [
+            "FROM alpine\nARG U\nARG A=\"$U\"\nCOPY ${A:+src/}file /out\n",
+            "ARG U\nARG A=\"$U\"\nFROM alpine\nARG A\nCOPY ${A:+src/}file /out\n",
+        ] {
+            let df = dockerfile::parse(src);
+            assert!(local_sources_scanned(&df).1, "{src}");
+            let a = analyze(
+                &ws,
+                Path::new("/nonexistent-docker/Dockerfile"),
+                Some(src),
+                Some(Path::new("/nonexistent-docker")),
+                &BuildVars::new(),
+            );
+            let details: Vec<&str> = a
+                .stages
+                .last()
+                .unwrap()
+                .spec
+                .uncertainties
+                .iter()
+                .map(|u| u.detail.as_str())
+                .collect();
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.starts_with("COPY source `${A:+src/}file` uses unknown A")),
+                "{src}: {details:?}"
+            );
+            assert!(
+                a.stages
+                    .last()
+                    .unwrap()
+                    .spec
+                    .memberships
+                    .iter()
+                    .any(|m| m.pattern == "**"),
+                "{src}: {:?}",
+                a.stages.last().unwrap().spec.memberships
+            );
+        }
+    }
+
+    /// Unevaluated nested defaults at the substitution depth limit are unknown
+    /// and do not certify non-emptiness, so a conditional COPY stays broad.
+    #[test]
+    fn a_depth_limited_env_value_keeps_the_whole_context() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let mut nested = "$E".to_string();
+        for _ in 0..10 {
+            nested = format!("${{E:-{nested}}}");
+        }
+        let src = format!("FROM alpine\nARG A\nENV B=$A{nested}\nCOPY ${{B:+src}}/file /out\n");
+        let df = dockerfile::parse(&src);
+        assert!(local_sources_scanned(&df).1);
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(&src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let details: Vec<&str> = a.stages[0]
+            .spec
+            .uncertainties
+            .iter()
+            .map(|u| u.detail.as_str())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|d| d.starts_with("COPY source `${B:+src}/file` uses unknown B")),
+            "{details:?}"
+        );
+        assert!(
+            a.stages[0]
+                .spec
+                .memberships
+                .iter()
+                .any(|m| m.pattern == "**"),
+            "{:?}",
+            a.stages[0].spec.memberships
+        );
+    }
+
+    /// Filling the small-value pool and then making many distinct short
+    /// assignments must not scan the growing variable maps on every failure.
+    #[test]
+    fn short_value_eviction_does_not_become_quadratic() {
+        let mut src = String::new();
+        for i in 0..65_536 {
+            src.push_str(&format!("ARG G{i}=x\n"));
+        }
+        src.push_str("FROM alpine\n");
+        for i in 0..50_000 {
+            src.push_str(&format!("ENV V{i}=y\n"));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let root = Path::new("/nonexistent-docker");
+            let ws = Workspace::from_roots(root, Vec::<String>::new());
+            let a = analyze(
+                &ws,
+                &root.join("Dockerfile"),
+                Some(&src),
+                Some(root),
+                &BuildVars::new(),
+            );
+            let _ = tx.send(a.stages.len());
+        });
+        let stages = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("short-value eviction scanned the full maps per assignment");
+        assert_eq!(stages, 1);
     }
 }
