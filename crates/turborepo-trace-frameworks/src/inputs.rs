@@ -983,6 +983,8 @@ impl DiscoveryMatcher<'_> {
 
 /// Longest literal path prefix of a regex, used to rank fallback directory
 /// routes when the include is a regex rather than a glob.
+/// Ranks a directory prefix using the regex's literal leading path segments;
+/// case-insensitive patterns compare lowercase segments.
 fn regex_prefix_rank(source: &str, flags: &str, subject: &str) -> Option<usize> {
     let (anchored, mut literals) = regex_literal_segments(source);
     if literals.is_empty() {
