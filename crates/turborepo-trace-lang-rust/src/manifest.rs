@@ -663,14 +663,45 @@ pub fn member_glob_matches(pat: &str, rel: &str) -> bool {
             .all(|(a, b)| seg_matches(a.as_bytes(), b.as_bytes()))
 }
 
-fn seg_matches(p: &[u8], s: &[u8]) -> bool {
-    match (p.first(), s.first()) {
-        (None, None) => true,
-        (Some(b'*'), _) => seg_matches(&p[1..], s) || (!s.is_empty() && seg_matches(p, &s[1..])),
-        (Some(b'?'), Some(_)) => seg_matches(&p[1..], &s[1..]),
-        (Some(a), Some(b)) if a == b => seg_matches(&p[1..], &s[1..]),
-        _ => false,
+/// Cells filled while matching one segment. Past this, the segment is treated
+/// as a match so a member is not dropped because matching stopped.
+const MAX_GLOB_CELLS: usize = 100_000;
+
+/// `*` / `?` match of one path segment. Dynamic programming, so a run of stars
+/// cannot backtrack exponentially. A segment that would exceed
+/// [`MAX_GLOB_CELLS`] matches: excluding it would hide a workspace member.
+fn seg_matches(pat: &[u8], text: &[u8]) -> bool {
+    if pat.len().saturating_mul(text.len().saturating_add(1)) > MAX_GLOB_CELLS {
+        return true;
     }
+    let mut prev = vec![false; text.len() + 1];
+    let mut cur = vec![false; text.len() + 1];
+    prev[0] = true;
+    let mut work = 0usize;
+    for &pc in pat {
+        cur.fill(false);
+        if pc == b'*' {
+            cur[0] = prev[0];
+            for j in 1..=text.len() {
+                work += 1;
+                if work > MAX_GLOB_CELLS {
+                    return true;
+                }
+                cur[j] = prev[j] || cur[j - 1];
+            }
+        } else {
+            for j in 1..=text.len() {
+                work += 1;
+                if work > MAX_GLOB_CELLS {
+                    return true;
+                }
+                let ok = pc == b'?' || pc == text[j - 1];
+                cur[j] = ok && prev[j - 1];
+            }
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[text.len()]
 }
 
 #[cfg(test)]
@@ -760,6 +791,11 @@ shared = { path = "crates/shared", features = ["y"], default-features = false }
         assert!(member_glob_matches("a", "a"));
         assert!(member_glob_matches("./a/", "a"));
         assert!(member_glob_matches("lang-?s", "lang-js"));
+        assert!(!member_glob_matches("crates/*a*b", "crates/aaaaaaaa"));
+        let stars = "*a".repeat(12) + "b";
+        let name = "a".repeat(24);
+        assert!(!member_glob_matches(&stars, &name));
+        assert!(member_glob_matches(&stars, &format!("{name}b")));
     }
 
     #[test]

@@ -118,6 +118,15 @@ use crate::{
 /// Longest literal kept.
 const MAX_STRING: usize = 8192;
 
+/// Bytes of source name scanning will walk. Larger files are not scanned token
+/// by token: they name every path (`Names::overflow`), the same conservative
+/// result as an anchor follow that hits its step budget.
+const MAX_SCAN_BYTES: usize = 4 << 20;
+
+/// Significant tokens one scan will visit. Past this the scan stops and the
+/// file names every path.
+const MAX_SCAN_TOKENS: usize = 250_000;
+
 /// Largest value of [`Strings::parents`].
 const MAX_PARENTS: u32 = 64;
 
@@ -434,6 +443,10 @@ fn location_literal(
 /// The span of each `Chdir`. A declaration of a function or method called
 /// `Chdir` is not a call.
 pub fn chdir_calls(src: &[u8]) -> Vec<turborepo_trace_core::Span> {
+    if src.len() > MAX_SCAN_BYTES {
+        // A call may be present; dropping it would hide a working-directory change.
+        return vec![turborepo_trace_core::Span::DUMMY];
+    }
     if memchr::memmem::find(src, b"Chdir").is_none() {
         return Vec::new();
     }
@@ -526,6 +539,11 @@ fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
     let mut steps: Vec<usize> = Vec::new();
     let mut line = 1u32;
     let mut line_at = 0usize;
+    if sig.len() > MAX_SCAN_TOKENS {
+        out.location = Some(1);
+        out.chdir = true;
+        return out;
+    }
     let mut k = 0;
     while k < sig.len() {
         let t = toks[sig[k]];
@@ -1072,6 +1090,13 @@ pub fn names(src: &[u8], test_file: bool) -> turborepo_trace_core::names::Names 
 /// file names everything below its location, raised by all its parent steps.
 pub fn names_with(src: &[u8], test_file: bool, follow: bool) -> turborepo_trace_core::names::Names {
     use turborepo_trace_core::names::{Collector, MAX_UPS};
+    if src.len() > MAX_SCAN_BYTES {
+        return turborepo_trace_core::names::Names {
+            overflow: true,
+            anchor: Some(1),
+            ..Default::default()
+        };
+    }
     let mut s = strings(src);
     let mut followed = None;
     if follow
@@ -1125,6 +1150,24 @@ mod tests {
 
     fn values(src: &str) -> Vec<String> {
         lits(src).into_iter().map(|l| l.0).collect()
+    }
+
+    #[test]
+    fn many_identifiers_still_mark_the_caller_file() {
+        let mut src = String::from("package p\nfunc f() {\n\t_, file, _, _ := runtime.Caller(0)\n");
+        for i in 0..2_000 {
+            src.push_str(&format!("\t_ = n{i}\n"));
+        }
+        src.push_str("\t_ = file\n}\n");
+        assert!(strings(src.as_bytes()).location.is_some());
+    }
+
+    #[test]
+    fn a_file_past_the_scan_budget_names_every_path() {
+        let src = vec![b' '; MAX_SCAN_BYTES + 1];
+        let n = names_with(&src, false, false);
+        assert!(n.overflow);
+        assert_eq!(n.anchor, Some(1));
     }
 
     #[test]
