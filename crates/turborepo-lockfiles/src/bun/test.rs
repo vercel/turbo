@@ -3584,3 +3584,119 @@ fn test_many_bundled_dependencies_resolve_in_closure() {
     assert!(resolved_keys.contains("dep-00000@1.0.0"));
     assert!(resolved_keys.contains("dep-01999@1.0.0"));
 }
+
+#[test]
+fn test_artifact_identity_tracks_the_registry_checksum_and_integrity() {
+    fn artifact_for(
+        contents: serde_json::Value,
+        name: &str,
+        version_spec: &str,
+    ) -> (String, Option<String>) {
+        let lockfile = BunLockfile::from_str(&serde_json::to_string(&contents).unwrap()).unwrap();
+        let package = lockfile
+            .resolve_package("", name, version_spec)
+            .unwrap()
+            .expect("package must resolve");
+        let artifact = lockfile.artifact_identity(&package);
+        (package.key, artifact)
+    }
+
+    let registry_package = |registry: &str, checksum: &str| {
+        json!({
+            "lockfileVersion": 1,
+            "workspaces": { "": { "name": "root", "dependencies": { "foo": "1.0.0" } } },
+            "packages": { "foo": ["foo@1.0.0", registry, {}, checksum] }
+        })
+    };
+
+    let original = artifact_for(registry_package("", "sha512-first"), "foo", "1.0.0").1;
+    assert!(original.is_some());
+    assert_eq!(
+        original,
+        artifact_for(registry_package("", "sha512-first"), "foo", "1.0.0").1
+    );
+    assert_ne!(
+        original,
+        artifact_for(registry_package("", "sha512-second"), "foo", "1.0.0").1,
+        "a swapped checksum must change the identity"
+    );
+    assert_ne!(
+        original,
+        artifact_for(
+            registry_package("https://registry.example.com", "sha512-first"),
+            "foo",
+            "1.0.0"
+        )
+        .1,
+        "a swapped registry must change the identity"
+    );
+    assert_eq!(
+        artifact_for(registry_package("", ""), "foo", "1.0.0").1,
+        None,
+        "an entry that records no artifact contributes nothing"
+    );
+
+    // Git entries keep their packed-checkout integrity in a fourth element,
+    // separate from the `.bun-tag` the checksum slot holds.
+    let git_package = |integrity: &str| {
+        json!({
+            "lockfileVersion": 1,
+            "workspaces": {
+                "": { "name": "root", "dependencies": { "bar": "git+https://github.com/user/repo" } }
+            },
+            "packages": {
+                "bar": ["bar@git+https://github.com/user/repo", {}, "abc123", integrity]
+            }
+        })
+    };
+    let git = artifact_for(
+        git_package("sha512-first"),
+        "bar",
+        "git+https://github.com/user/repo",
+    )
+    .1;
+    assert!(git.is_some());
+    assert_ne!(
+        git,
+        artifact_for(
+            git_package("sha512-second"),
+            "bar",
+            "git+https://github.com/user/repo"
+        )
+        .1
+    );
+}
+
+#[test]
+fn test_artifact_identity_follows_override_resolution() {
+    let overridden = json!({
+        "lockfileVersion": 1,
+        "workspaces": { "": { "name": "root", "dependencies": { "dep": "1.5.0" } } },
+        "packages": {
+            "dep": ["dep@1.5.0", "", {}, "sha512-hoisted"],
+            "parent/dep": ["dep@1.4.0", "", {}, "sha512-nested"]
+        },
+        "overrides": { "dep": "1.4.0" }
+    });
+    let mut plain = overridden.clone();
+    plain.as_object_mut().unwrap().remove("overrides");
+
+    let artifact = |contents: &serde_json::Value| {
+        let lockfile = BunLockfile::from_str(&serde_json::to_string(contents).unwrap()).unwrap();
+        let package = lockfile
+            .resolve_package("", "dep", "1.5.0")
+            .unwrap()
+            .unwrap();
+        let artifact = lockfile.artifact_identity(&package);
+        (package.key, artifact)
+    };
+
+    let (hoisted_key, hoisted) = artifact(&plain);
+    assert_eq!(hoisted_key, "dep@1.5.0");
+    let (override_key, overridden_artifact) = artifact(&overridden);
+    assert_eq!(override_key, "dep@1.4.0");
+    assert_ne!(
+        hoisted, overridden_artifact,
+        "an override must report the bytes of the entry it resolves to"
+    );
+}

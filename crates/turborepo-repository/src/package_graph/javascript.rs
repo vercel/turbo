@@ -417,6 +417,26 @@ mod tests {
         .unwrap()
     }
 
+    fn bun_artifact_lockfile(foo_checksum: &str) -> BunLockfile {
+        serde_json::json!({
+            "lockfileVersion": 1,
+            "workspaces": {
+                "": { "name": "root" },
+                "direct": { "name": "direct" },
+                "transitive": { "name": "transitive" },
+                "unrelated": { "name": "unrelated" }
+            },
+            "packages": {
+                "foo": ["foo@1.0.0", "", {}, foo_checksum],
+                "parent": ["parent@1.0.0", "", { "dependencies": { "foo": "1.0.0" } }, "sha512-parent"],
+                "bar": ["bar@1.0.0", "", {}, "sha512-bar"]
+            }
+        })
+        .to_string()
+        .parse()
+        .unwrap()
+    }
+
     fn npm_lockfile(foo_integrity: &str) -> NpmLockfile {
         let json = serde_json::json!({
             "lockfileVersion": 3,
@@ -500,6 +520,96 @@ mod tests {
         )
     }
 
+    /// Asserts that a lockfile which keeps every name and version while
+    /// swapping only the bytes one package installs selects exactly `affected`.
+    fn assert_artifact_substitution_selects(
+        before: &ExternalResolutionData,
+        after: &ExternalResolutionData,
+        affected: [&str; 2],
+    ) {
+        for name in ["direct", "transitive", "unrelated"] {
+            let before_package = before.package_resolution(name).unwrap();
+            let after_package = after.package_resolution(name).unwrap();
+            if affected.contains(&name) {
+                assert_ne!(
+                    before_package.identities(),
+                    after_package.identities(),
+                    "{name}"
+                );
+                assert_ne!(
+                    before_package.fingerprint(),
+                    after_package.fingerprint(),
+                    "{name}"
+                );
+            } else {
+                assert_eq!(before_package.identities(), after_package.identities());
+                assert_eq!(before_package.fingerprint(), after_package.fingerprint());
+            }
+        }
+
+        let ExternalResolutionChanges::Packages(changes) =
+            compare_resolution_data(after, before, false, ROOT_PKG_NAME).unwrap()
+        else {
+            panic!("a dependency-level change must not invalidate every workspace");
+        };
+        assert_eq!(
+            changes
+                .iter()
+                .map(|change| change.package.as_str())
+                .collect::<Vec<_>>(),
+            affected
+        );
+    }
+
+    #[test]
+    fn bun_artifact_substitution_invalidates_only_consuming_workspaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let knowledge = test_repository(root);
+        let dependencies: HashMap<String, BTreeMap<String, String>> = [
+            ("direct", "foo"),
+            ("transitive", "parent"),
+            ("unrelated", "bar"),
+        ]
+        .into_iter()
+        .map(|(workspace, dependency)| {
+            (
+                workspace.to_string(),
+                BTreeMap::from([(dependency.to_string(), "1.0.0".to_string())]),
+            )
+        })
+        .collect();
+        let resolve = |checksum: &str| {
+            let snapshot = resolve_dependencies(
+                root,
+                &knowledge,
+                Vec::new(),
+                &bun_artifact_lockfile(checksum),
+                dependencies.clone(),
+                false,
+                AnchoredSystemPathBuf::from_raw("bun.lock").unwrap(),
+            )
+            .unwrap();
+            resolution_data(&snapshot.generation).unwrap().clone()
+        };
+        // The lockfile keeps `foo`'s name and version and swaps only the
+        // checksum of the bytes it installs.
+        let before = resolve("sha512-before");
+        let after = resolve("sha512-after");
+        let foo_version = |data: &ExternalResolutionData| {
+            data.package_resolution("direct")
+                .unwrap()
+                .identities()
+                .first()
+                .unwrap()
+                .version()
+                .to_string()
+        };
+        assert_eq!(foo_version(&before), foo_version(&after));
+
+        assert_artifact_substitution_selects(&before, &after, ["direct", "transitive"]);
+    }
+
     #[test]
     fn npm_artifact_substitution_invalidates_only_consuming_workspaces() {
         let temp = tempfile::tempdir().unwrap();
@@ -548,38 +658,7 @@ mod tests {
         };
         assert_eq!(foo_version(&before), foo_version(&after));
 
-        for name in ["direct", "transitive", "unrelated"] {
-            let before_package = before.package_resolution(name).unwrap();
-            let after_package = after.package_resolution(name).unwrap();
-            if name == "unrelated" {
-                assert_eq!(before_package.identities(), after_package.identities());
-                assert_eq!(before_package.fingerprint(), after_package.fingerprint());
-            } else {
-                assert_ne!(
-                    before_package.identities(),
-                    after_package.identities(),
-                    "{name}"
-                );
-                assert_ne!(
-                    before_package.fingerprint(),
-                    after_package.fingerprint(),
-                    "{name}"
-                );
-            }
-        }
-
-        let ExternalResolutionChanges::Packages(changes) =
-            compare_resolution_data(&after, &before, false, ROOT_PKG_NAME).unwrap()
-        else {
-            panic!("a dependency-level change must not invalidate every workspace");
-        };
-        assert_eq!(
-            changes
-                .iter()
-                .map(|change| change.package.as_str())
-                .collect::<Vec<_>>(),
-            ["direct", "transitive"]
-        );
+        assert_artifact_substitution_selects(&before, &after, ["direct", "transitive"]);
     }
 
     #[test]
