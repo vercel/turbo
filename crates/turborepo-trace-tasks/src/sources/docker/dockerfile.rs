@@ -527,10 +527,17 @@ impl Default for VarBudget {
 /// `${NAME}`; an expansion past [`MAX_EXPANSION`] stops and is reported as
 /// [`Substitution::overflow`].
 pub fn substitute(s: &str, vars: &BuildVars, escape: char) -> Substitution {
+    substitute_limited(s, vars, escape, MAX_EXPANSION)
+}
+
+/// Like [`substitute`] with an explicit output cap. Trailing bindings in an
+/// overflowing `ENV` use a cap of [`MAX_SMALL_VAR_BYTES`] so their work is
+/// bounded by the binding count in the file without a separate work allowance.
+pub fn substitute_limited(s: &str, vars: &BuildVars, escape: char, limit: usize) -> Substitution {
     let mut unknown = Vec::new();
     let mut nonempty = false;
     let mut depth_limited = false;
-    let mut out = Capped::new(s.len());
+    let mut out = Capped::new(s.len(), limit);
     let complete = subst_into(
         s,
         vars,
@@ -552,21 +559,23 @@ pub fn substitute(s: &str, vars: &BuildVars, escape: char) -> Substitution {
     }
 }
 
-/// The text an expansion appends to, holding at most [`MAX_EXPANSION`] bytes: a
-/// push past the cap fails instead of growing it.
+/// The text an expansion appends to, holding at most `limit` bytes: a push
+/// past the cap fails instead of growing it.
 struct Capped {
     text: String,
+    limit: usize,
 }
 
 impl Capped {
-    fn new(hint: usize) -> Capped {
+    fn new(hint: usize, limit: usize) -> Capped {
         Capped {
-            text: String::with_capacity(hint.min(MAX_EXPANSION)),
+            text: String::with_capacity(hint.min(limit)),
+            limit,
         }
     }
 
     fn push(&mut self, s: &str) -> bool {
-        if self.text.len() + s.len() > MAX_EXPANSION {
+        if self.text.len() + s.len() > self.limit {
             return false;
         }
         self.text.push_str(s);
@@ -574,7 +583,7 @@ impl Capped {
     }
 
     fn push_char(&mut self, c: char) -> bool {
-        if self.text.len() + c.len_utf8() > MAX_EXPANSION {
+        if self.text.len() + c.len_utf8() > self.limit {
             return false;
         }
         self.text.push(c);
@@ -889,7 +898,7 @@ pub fn substitute_arg_default(s: &str, vars: &BuildVars, escape: char) -> Substi
     let mut unknown = Vec::new();
     let mut nonempty = false;
     let mut depth_limited = false;
-    let mut out = Capped::new(s.len());
+    let mut out = Capped::new(s.len(), MAX_EXPANSION);
     let complete = subst_into(
         s,
         vars,

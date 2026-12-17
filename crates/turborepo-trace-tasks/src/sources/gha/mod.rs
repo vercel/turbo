@@ -44,7 +44,7 @@ use crate::{
     recognizers::util::add_glob,
     registry::Recognizer,
     sources::{
-        DiscoveredTask, SourceCx, TaskSource,
+        DiscoveredTask, SourceCx, TaskSource, Workspace,
         taskfile::{parse_yaml, repo_rel, scalar},
     },
     spec::{EntryLang, TaskId, TaskRef, TaskSpec},
@@ -111,7 +111,7 @@ impl TaskSource for Workflows {
         files.sort();
         let mut out = Vec::new();
         for f in files {
-            workflow(root, &f, &mut out);
+            workflow(cx.workspace, &f, &mut out);
         }
         script::sanitize_lines(&mut out);
         out
@@ -315,7 +315,8 @@ fn static_matrix(job: &Value) -> BTreeMap<String, String> {
 }
 
 /// Adds every task of one workflow file to `out`.
-fn workflow(root: &Path, file: &Path, out: &mut Vec<DiscoveredTask>) {
+fn workflow(ws: &Workspace, file: &Path, out: &mut Vec<DiscoveredTask>) {
+    let root = ws.root.as_path();
     let rel = repo_rel(root, file);
     let doc = fsx::read_to_string(file)
         .ok()
@@ -392,6 +393,7 @@ fn workflow(root: &Path, file: &Path, out: &mut Vec<DiscoveredTask>) {
         let matrix = static_matrix(job);
         let mut steps_out = Vec::new();
         let mut cx = StepsCx {
+            ws,
             root,
             id: &id,
             name: job_name,
@@ -456,6 +458,7 @@ fn reusable_workflow(root: &Path, uses: &str, t: &mut DiscoveredTask) {
 }
 
 struct StepsCx<'a> {
+    ws: &'a Workspace,
     root: &'a Path,
     id: &'a TaskId,
     name: &'a str,
@@ -659,6 +662,24 @@ impl StepsCx<'_> {
                         },
                         "gha docker action",
                     );
+                    // GitHub builds a local Docker action with the action
+                    // directory as its context. Merge that analysis so copied
+                    // action-local inputs cover the job even if standalone
+                    // context inference differs.
+                    if fsx::is_file(&df) {
+                        let a = crate::sources::docker::analyze(
+                            self.ws,
+                            &df,
+                            None,
+                            Some(&dir),
+                            &crate::sources::docker::dockerfile::BuildVars::new(),
+                        );
+                        if let Some(idx) = a.stages.len().checked_sub(1) {
+                            let spec = a.closure_spec(idx);
+                            base.spec.memberships.extend(spec.memberships);
+                            base.spec.uncertainties.extend(spec.uncertainties);
+                        }
+                    }
                 }
             }
             other => base.spec.uncertain(

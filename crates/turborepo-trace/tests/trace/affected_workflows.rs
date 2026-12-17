@@ -256,6 +256,42 @@ fn a_nested_local_action_selects_the_tests_of_the_jobs_that_use_it() {
 }
 
 #[test]
+fn a_nested_local_docker_action_copied_input_selects_the_dependent_job() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    let write = |rel: &str, s: &str| {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, s).unwrap();
+    };
+    write(".gitignore", ".turbo/trace\n");
+    write("package.json", r#"{"name":"root","private":true}"#);
+    write(
+        "actions/build/action.yml",
+        "runs:\n  using: docker\n  image: Dockerfile\n",
+    );
+    write(
+        "actions/build/Dockerfile",
+        &format!(
+            "FROM alpine\nENV PAD={}\nFROM alpine\nCOPY entrypoint.sh /entrypoint.sh\n",
+            "x".repeat(1025)
+        ),
+    );
+    write("actions/build/entrypoint.sh", "#!/bin/sh\necho hi\n");
+    write(
+        ".github/workflows/ci.yml",
+        "on: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: \
+         actions/checkout@v4\n      - uses: ./actions/build\n",
+    );
+    git(r, &["init", "-q", "-b", "main"]);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "base"]);
+    edit(r, "actions/build/entrypoint.sh", "echo hi", "echo bye");
+    let (_, jobs) = since(r);
+    assert_eq!(jobs, ["ci.yml#build"]);
+}
+
+#[test]
 fn a_job_with_mapped_tests_only() {
     let d = repo();
     let r = d.path();
