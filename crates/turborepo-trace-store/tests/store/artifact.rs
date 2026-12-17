@@ -307,6 +307,21 @@ fn a_graph_restored_at_another_location_is_reused_whole() {
 /// A checkout can hold a link where the graph directory keeps its caches:
 /// installing a graph there replaces and removes cache files, so nothing is
 /// installed, and the files behind the link stay.
+#[test]
+fn installing_a_graph_leaves_unrelated_staging_files_alone() {
+    let p = Packed::new(fixture);
+    let file = p.pack("graph.tta", false);
+    let there = p.elsewhere("staging");
+    let out = there.join(".turbotrace");
+    let staging = out
+        .join("store")
+        .join(format!("pack.tmp.{}", std::process::id()));
+    std::fs::create_dir_all(out.join("store")).unwrap();
+    std::fs::write(&staging, "unrelated").unwrap();
+    unpack(&file, &there, &out).unwrap();
+    assert_eq!(std::fs::read_to_string(staging).unwrap(), "unrelated");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_linked_cache_directory_installs_nothing_and_removes_nothing() {

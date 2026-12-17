@@ -130,10 +130,12 @@ pub fn cache_dir(out: &Path) -> PathBuf {
 /// belongs to, for whoever wonders what it is.
 pub(crate) fn create_cache_dir(out: &Path) -> PathBuf {
     let dir = cache_dir(out);
-    let _ = std::fs::create_dir_all(&dir);
+    if private_cache_dir(&dir).is_err() {
+        return dir;
+    }
     let named = dir.join("graph-dir");
     if !dir.starts_with(out) && !named.exists() {
-        let _ = std::fs::write(named, format!("{}\n", real_path(out).display()));
+        let _ = write_atomic(&named, format!("{}\n", real_path(out).display()).as_bytes());
     }
     dir
 }
@@ -384,13 +386,44 @@ pub fn write_if_changed(path: &Path, bytes: &[u8]) -> std::io::Result<bool> {
 
 /// Writes `bytes` to `path` through a temporary file and a rename.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension(format!(
-        "tmp.{}.{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    use std::io::Write;
+    let mut tmp = temporary_file(path)?;
+    tmp.write_all(bytes)?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn temporary_file(path: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    tempfile::NamedTempFile::new_in(dir)
+}
+
+fn private_cache_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(dir)?;
+    let meta = dir.symlink_metadata()?;
+    if !meta.is_dir() {
+        return Err(std::io::ErrorKind::NotADirectory.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.uid() != rustix::process::geteuid().as_raw() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        if meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
 }
 
 /// What [`gc`] removed.
