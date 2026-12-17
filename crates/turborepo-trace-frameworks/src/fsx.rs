@@ -1169,6 +1169,35 @@ impl RouteFilter {
     }
 }
 
+type RouteKey = (PathBuf, Vec<u64>);
+type RoutePoint = (usize, usize);
+
+/// Routes a deduplicated recovery walk has already walked, per canonical
+/// directory and filter state. Each key keeps its non-dominated `(rank, depth)`
+/// pairs: a route is skipped only when an earlier route had at least as good a
+/// rank and no more depth (leaving at least as much remaining depth). A deeper
+/// visit therefore cannot suppress a later shallower route that can still
+/// reach descendants past [`MAX_DEPTH`].
+#[derive(Default)]
+struct SeenRoutes {
+    routes: std::collections::HashMap<RouteKey, Vec<RoutePoint>>,
+}
+
+impl SeenRoutes {
+    fn admit(&mut self, key: RouteKey, rank: usize, depth: usize) -> bool {
+        let routes = self.routes.entry(key).or_default();
+        if routes
+            .iter()
+            .any(|&(prev_rank, prev_depth)| prev_rank >= rank && prev_depth <= depth)
+        {
+            return false;
+        }
+        routes.retain(|&(prev_rank, prev_depth)| !(rank >= prev_rank && depth <= prev_depth));
+        routes.push((rank, depth));
+        true
+    }
+}
+
 /// Calls `f` for every file under `root`, following directory links once per
 /// canonical directory and filter state, skipping [`skip_dir`]s and
 /// directories `prune` rejects. Bounded by the real tree; used as a
@@ -1182,7 +1211,7 @@ pub fn walk_files_dedup(
     fn go(
         dir: &Path,
         depth: usize,
-        seen: &mut std::collections::HashMap<(PathBuf, Vec<u64>), usize>,
+        seen: &mut SeenRoutes,
         prune: &mut dyn FnMut(&Path) -> bool,
         filter: &mut dyn FnMut(&Path) -> Option<RouteFilter>,
         f: &mut dyn FnMut(&Path),
@@ -1194,12 +1223,9 @@ pub fn walk_files_dedup(
             return;
         };
         let key = (real_dir(dir), state);
-        if let Some(prev) = seen.get(&key)
-            && *prev >= rk
-        {
+        if !seen.admit(key, rk, depth) {
             return;
         }
-        seen.insert(key, rk);
         let Some(entries) = entries(dir) else {
             return;
         };
@@ -1218,7 +1244,7 @@ pub fn walk_files_dedup(
         return;
     }
     listed(root, "**");
-    let mut seen = std::collections::HashMap::new();
+    let mut seen = SeenRoutes::default();
     go(root, 0, &mut seen, prune, filter, f);
 }
 
@@ -1236,7 +1262,7 @@ pub fn walk_dirs_dedup(
     fn go(
         dir: &Path,
         depth: usize,
-        seen: &mut std::collections::HashMap<(PathBuf, Vec<u64>), usize>,
+        seen: &mut SeenRoutes,
         prune: &mut dyn FnMut(&Path) -> bool,
         filter: &mut dyn FnMut(&Path) -> Option<RouteFilter>,
         f: &mut dyn FnMut(&Path),
@@ -1248,12 +1274,9 @@ pub fn walk_dirs_dedup(
             return;
         };
         let key = (real_dir(dir), state);
-        if let Some(prev) = seen.get(&key)
-            && *prev >= rk
-        {
+        if !seen.admit(key, rk, depth) {
             return;
         }
-        seen.insert(key, rk);
         f(dir);
         let Some(entries) = entries(dir) else {
             return;
@@ -1268,7 +1291,7 @@ pub fn walk_dirs_dedup(
         return;
     }
     listed(root, "**");
-    let mut seen = std::collections::HashMap::new();
+    let mut seen = SeenRoutes::default();
     go(root, 0, &mut seen, prune, filter, f);
 }
 

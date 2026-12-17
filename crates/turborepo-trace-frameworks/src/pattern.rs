@@ -615,9 +615,26 @@ enum GlobRead {
 /// rank and distinguish routes with exactly the semantics of
 /// [`glob_matches`] / [`CompiledPattern`].
 pub(crate) struct GlobMatcher {
-    pattern: String,
     dfa: Option<regex_automata::dfa::dense::DFA<Vec<u32>>>,
     invalid: bool,
+    /// Per brace alternative, the compiled segment matchers used only as a
+    /// progress hint when ranking compatible routes.
+    segments: Vec<Vec<Segment>>,
+}
+
+enum Segment {
+    Globstar,
+    Matcher(Option<Regex>),
+}
+
+impl Segment {
+    fn matches(&self, segment: &str) -> bool {
+        match self {
+            Segment::Globstar => false,
+            Segment::Matcher(Some(re)) => re.is_match(segment),
+            Segment::Matcher(None) => false,
+        }
+    }
 }
 
 impl GlobMatcher {
@@ -638,11 +655,39 @@ impl GlobMatcher {
                 .build(&source)
                 .ok()
         };
+        let segments = expand_braces(pattern)
+            .into_iter()
+            .map(|pat| {
+                let pat = pat.strip_prefix("./").unwrap_or(&pat);
+                pat.split('/')
+                    .filter(|seg| !seg.is_empty())
+                    .map(|seg| {
+                        if seg == "**" {
+                            Segment::Globstar
+                        } else {
+                            Segment::Matcher(Regex::new(&glob_to_regex(seg).0).ok())
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
         Self {
-            pattern: pattern.to_owned(),
             dfa,
             invalid,
+            segments,
         }
+    }
+
+    fn segment_prefix_rank(&self, rel: &str) -> Option<usize> {
+        let rel: Vec<&str> = rel.split('/').filter(|seg| !seg.is_empty()).collect();
+        self.segments
+            .iter()
+            .filter_map(|segments| {
+                segment_prefix_state(segments, &rel)
+                    .iter()
+                    .rposition(|&x| x)
+            })
+            .max()
     }
 
     fn read(&self, subject: &str) -> GlobRead {
@@ -673,7 +718,7 @@ impl GlobMatcher {
         match self.read(subject) {
             GlobRead::Invalid | GlobRead::Dead => None,
             GlobRead::State(_) | GlobRead::Fallback => {
-                Some(segment_prefix_rank(&self.pattern, subject).unwrap_or(0))
+                Some(self.segment_prefix_rank(subject).unwrap_or(0))
             }
         }
     }
@@ -700,14 +745,36 @@ fn subject_bytes_state(subject: &str) -> Vec<u64> {
     out
 }
 
-fn segment_prefix_rank(pattern: &str, rel: &str) -> Option<usize> {
-    expand_braces(pattern)
-        .iter()
-        .filter_map(|pat| {
-            let states = segment_prefix_state_one(pat.strip_prefix("./").unwrap_or(pat), rel);
-            states.iter().rposition(|&x| x)
-        })
-        .max()
+fn segment_prefix_state(segments: &[Segment], rel: &[&str]) -> Vec<bool> {
+    let n = segments.len();
+    let mut states = vec![false; n + 1];
+    states[0] = true;
+    let close = |states: &mut Vec<bool>| {
+        let mut i = 0;
+        while i < n {
+            if states[i] && matches!(segments[i], Segment::Globstar) {
+                states[i + 1] = true;
+            }
+            i += 1;
+        }
+    };
+    close(&mut states);
+    for seg in rel {
+        let mut next = vec![false; n + 1];
+        for j in 0..=n {
+            if !states[j] {
+                continue;
+            }
+            if j < n && matches!(segments[j], Segment::Globstar) {
+                next[j] = true;
+            } else if j < n && segments[j].matches(seg) {
+                next[j + 1] = true;
+            }
+        }
+        close(&mut next);
+        states = next;
+    }
+    states
 }
 
 pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
@@ -759,40 +826,6 @@ pub(crate) fn expand_braces(pattern: &str) -> Vec<String> {
         }
     }
     out
-}
-
-fn segment_prefix_state_one(pattern: &str, rel: &str) -> Vec<bool> {
-    let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let rel: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-    let n = pat.len();
-    let mut states = vec![false; n + 1];
-    states[0] = true;
-    let close = |states: &mut Vec<bool>| {
-        let mut i = 0;
-        while i < n {
-            if states[i] && pat[i] == "**" {
-                states[i + 1] = true;
-            }
-            i += 1;
-        }
-    };
-    close(&mut states);
-    for seg in rel {
-        let mut next = vec![false; n + 1];
-        for j in 0..=n {
-            if !states[j] {
-                continue;
-            }
-            if j < n && pat[j] == "**" {
-                next[j] = true;
-            } else if j < n && glob_matches(pat[j], seg) {
-                next[j + 1] = true;
-            }
-        }
-        close(&mut next);
-        states = next;
-    }
-    states
 }
 
 #[cfg(test)]

@@ -1340,17 +1340,45 @@ fn regex_literal_segments(source: &str) -> (bool, Vec<String>, bool) {
 
 fn regex_literal_segment(segment: &str) -> Option<String> {
     let mut out = String::new();
-    let mut chars = segment.chars();
+    let mut chars = segment.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\\' {
             let next = chars.next()?;
             if next == '/' {
                 return None;
             }
-            if next.is_ascii_alphanumeric() {
-                out.push('*');
-            } else {
-                push_glob_literal(&mut out, next);
+            match next {
+                'x' | 'u' => {
+                    consume_regex_escape_tail(&mut chars, if next == 'x' { 2 } else { 4 });
+                    out.push('*');
+                }
+                'p' | 'P' => {
+                    if chars.peek() == Some(&'{') {
+                        consume_until(&mut chars, '}');
+                    } else {
+                        chars.next();
+                    }
+                    out.push('*');
+                }
+                'c' | 'k' => {
+                    match chars.peek() {
+                        Some('{') => consume_until(&mut chars, '}'),
+                        Some('<') => consume_until(&mut chars, '>'),
+                        _ => {
+                            chars.next();
+                        }
+                    }
+                    out.push('*');
+                }
+                _ if next.is_ascii_alphanumeric() => {
+                    if next.is_ascii_digit() {
+                        while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                            chars.next();
+                        }
+                    }
+                    out.push('*');
+                }
+                _ => push_glob_literal(&mut out, next),
             }
             continue;
         }
@@ -1363,6 +1391,30 @@ fn regex_literal_segment(segment: &str) -> Option<String> {
         out.push(c);
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// Consumes the rest of a `\x`/`\u` escape: either a `{...}` group or up to
+/// `digits` hexadecimal digits.
+fn consume_regex_escape_tail(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, digits: usize) {
+    if chars.peek() == Some(&'{') {
+        consume_until(chars, '}');
+    } else {
+        for _ in 0..digits {
+            if chars.peek().is_some_and(|c| c.is_ascii_hexdigit()) {
+                chars.next();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn consume_until(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, close: char) {
+    for c in chars.by_ref() {
+        if c == close {
+            break;
+        }
+    }
 }
 
 /// Appends a regex-literal character to a glob pattern with any glob syntax
@@ -1968,6 +2020,81 @@ mod tests {
             "{tests:?}"
         );
         assert!(crate::fsx::with_fs(&fs, || d.any_test()));
+    }
+
+    /// Recovery deduplication must preserve remaining depth: a deeper route
+    /// to the same real directory and filter state must not suppress a later
+    /// shallower route that can reach descendants beyond `MAX_DEPTH`.
+    #[test]
+    fn enumerate_and_any_test_preserve_remaining_depth_in_recovery() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let target = root.join("target");
+        let mut deep = target.clone();
+        for _ in 0..10 {
+            deep = deep.join("d");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("foo.test.ts"), "test").unwrap();
+        let mut chain = src.clone();
+        for _ in 0..55 {
+            chain = chain.join("a");
+        }
+        std::fs::create_dir_all(&chain).unwrap();
+        turborepo_trace_core::os::symlink(&target, chain.join("to_t")).unwrap();
+        turborepo_trace_core::os::symlink(&target, src.join("z")).unwrap();
+        turborepo_trace_core::os::symlink(".", src.join("loop")).unwrap();
+        let d = TestDiscovery {
+            roots: vec![src.clone()],
+            glob_base: Some(src.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob("loop/loop/loop/loop/**/*.test.ts".into())],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        let mut expected = src.join("loop/loop/loop/loop/z");
+        for _ in 0..10 {
+            expected = expected.join("d");
+        }
+        expected.push("foo.test.ts");
+        assert!(tests.iter().any(|p| p == &expected), "{tests:?}");
+        assert!(crate::fsx::with_fs(&fs, || d.any_test()));
+    }
+
+    /// A hexadecimal regex escape must be consumed as one escape, not split
+    /// into `x` plus literal digits, when deriving a recovery prefix.
+    #[test]
+    fn enumerate_keeps_hex_escape_regex_alias_route() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        let src = root.join("src");
+        let third = src.join("third");
+        std::fs::create_dir_all(third.join("next")).unwrap();
+        std::fs::write(third.join("next/foo.test.ts"), "test").unwrap();
+        turborepo_trace_core::os::symlink(".", src.join("loop")).unwrap();
+        let pattern = format!(
+            "^{}/src/loop/loop/loop/loop/\\x74hird/",
+            regex_escape(root.to_string_lossy().as_ref())
+        );
+        let d = TestDiscovery {
+            roots: vec![src.clone()],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Regex(JsRegex::new(&pattern, ""))],
+            absolute: true,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &src.join("loop/loop/loop/loop/third/next/foo.test.ts")),
+            "{tests:?}"
+        );
     }
 
     /// A regex literal directory containing glob metacharacters must keep
