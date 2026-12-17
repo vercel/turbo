@@ -25,7 +25,7 @@ use serde_yaml_ng::Value;
 use turborepo_trace_core::UncertaintyKind;
 use turborepo_trace_frameworks::fsx::{self, PathFsx};
 
-use super::dockerfile::BuildVars;
+use super::dockerfile::{BuildVars, VarValue};
 use crate::{
     sources::{DiscoveredTask, Workspace},
     spec::{TaskId, TaskRef, TaskSpec},
@@ -251,9 +251,11 @@ pub fn tasks(ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
                         for (k, v) in m {
                             if let Some(k) = scalar(k) {
                                 let v = match scalar(v) {
-                                    Some(v) => Some(interp(&v, &mut unknown)),
+                                    Some(v) => VarValue::Known(interp(&v, &mut unknown)),
                                     // `KEY:` without a value: from the environment.
-                                    None => env.get(&k).cloned(),
+                                    None => env
+                                        .get(&k)
+                                        .map_or(VarValue::Unset, |s| VarValue::Known(s.clone())),
                                 };
                                 args.insert(k, v);
                             }
@@ -262,10 +264,15 @@ pub fn tasks(ws: &Workspace, file: &Path) -> Vec<DiscoveredTask> {
                     Some(Value::Sequence(s)) => {
                         for v in s.iter().filter_map(scalar) {
                             match v.split_once('=') {
-                                Some((k, v)) => {
-                                    args.insert(k.to_string(), Some(interp(v, &mut unknown)))
-                                }
-                                None => args.insert(v.clone(), env.get(&v).cloned()),
+                                Some((k, v)) => args.insert(
+                                    k.to_string(),
+                                    VarValue::Known(interp(v, &mut unknown)),
+                                ),
+                                None => args.insert(
+                                    v.clone(),
+                                    env.get(&v)
+                                        .map_or(VarValue::Unset, |s| VarValue::Known(s.clone())),
+                                ),
                             };
                         }
                     }
