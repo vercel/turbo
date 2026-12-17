@@ -514,8 +514,9 @@ impl Recognizer for Concurrently {
                     outer_env,
                     w.assignment_unknown
                         .as_deref()
-                        .unwrap_or(cmd.shell_unknown.as_ref()),
+                        .unwrap_or(&cmd.shell_recovery.unknown),
                     Some(cx.env),
+                    &cmd.shell_recovery.templates,
                 );
                 recovered.as_str()
             } else {

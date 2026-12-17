@@ -35,7 +35,7 @@ use std::{
 use turborepo_trace_core::UncertaintyKind;
 use turborepo_trace_frameworks::fsx;
 
-use crate::spec::{Command, Connector, Redirect, TaskUncertainty, Word};
+use crate::spec::{Command, Connector, Redirect, ShellRecovery, TaskUncertainty, Word};
 
 /// Known variable values for expansion. Variables not in the map stay
 /// unexpanded.
@@ -80,6 +80,7 @@ pub fn parse(src: &str, cwd: &Path, env: &Env) -> Parsed {
         env: env.clone(),
         exported: env.keys().cloned().collect(),
         changed_exports: BTreeSet::new(),
+        shell_templates: BTreeMap::new(),
         out: Vec::new(),
         cwd_unknown: false,
     };
@@ -616,6 +617,7 @@ impl Lexer {
             env: env.clone(),
             exported: env.keys().cloned().collect(),
             changed_exports: BTreeSet::new(),
+            shell_templates: BTreeMap::new(),
             out: Vec::new(),
             cwd_unknown: false,
         };
@@ -1117,6 +1119,9 @@ struct Parser {
     env: Env,
     exported: BTreeSet<String>,
     changed_exports: BTreeSet<String>,
+    /// Dynamic command assignments kept as recoverable source templates for
+    /// inline shell parsing, keyed by variable name.
+    shell_templates: BTreeMap<String, Word>,
     out: Vec<Command>,
     /// The working directory is not known: a `cd` to a computed directory came
     /// before.
@@ -1354,6 +1359,26 @@ impl Parser {
         (!alts.is_empty() && alts.iter().all(|a| !a.is_empty())).then(|| alts.clone())
     }
 
+    /// Keeps a dynamic assignment as a recovery template for inline shell
+    /// parsing. Array literals are not command text and are skipped.
+    fn remember_template(
+        &mut self,
+        name: String,
+        value: &Word,
+        env: &std::sync::Arc<Env>,
+        unknown: &std::sync::Arc<BTreeSet<String>>,
+    ) {
+        if value.text.starts_with('(') && value.text.ends_with(')') {
+            self.shell_templates.remove(&name);
+            return;
+        }
+        let mut template = value.clone();
+        template.dynamic = true;
+        template.assignment_env = Some(std::sync::Arc::clone(env));
+        template.assignment_unknown = Some(std::sync::Arc::clone(unknown));
+        self.shell_templates.insert(name, template);
+    }
+
     /// Completes the current command: handles builtins that change state, or
     /// pushes it.
     fn finish(
@@ -1369,14 +1394,21 @@ impl Parser {
         cur.cwd = cwd.clone();
         if c.argv.is_empty() && c.redirects.is_empty() {
             // Bare assignments update the environment.
+            let dynamic = c.assigns.iter().any(|(_, v)| v.dynamic);
+            let env_before = dynamic.then(|| std::sync::Arc::new(self.env.clone()));
+            let unknown_before = dynamic.then(|| std::sync::Arc::new(self.lx.unknown.clone()));
             for (k, v) in c.assigns {
                 if self.exported.contains(&k) {
                     self.changed_exports.insert(k.clone());
                 }
                 if v.dynamic {
+                    if let (Some(env), Some(unknown)) = (&env_before, &unknown_before) {
+                        self.remember_template(k.clone(), &v, env, unknown);
+                    }
                     self.env.remove(&k);
                     self.lx.unknown.insert(k);
                 } else {
+                    self.shell_templates.remove(&k);
                     self.lx.unknown.remove(&k);
                     self.env.insert(k, v.text);
                 }
@@ -1394,7 +1426,10 @@ impl Parser {
         if c.argv.iter().any(|w| w.dynamic) || shell_prog {
             if c.argv.iter().any(|w| w.dynamic) {
                 c.shell_env = Some(self.env.clone());
-                c.shell_unknown = Box::new(self.lx.unknown.clone());
+                c.shell_recovery = Box::new(ShellRecovery {
+                    unknown: self.lx.unknown.clone(),
+                    templates: self.shell_templates.clone(),
+                });
             }
             let exports: BTreeMap<_, _> = self
                 .changed_exports
@@ -1435,12 +1470,33 @@ impl Parser {
                 cur.cwd = cwd.clone();
             }
             "export" => {
+                let dynamic = c
+                    .argv
+                    .iter()
+                    .skip(1)
+                    .any(|w| w.dynamic && w.text.contains('='));
+                let env_before = dynamic.then(|| std::sync::Arc::new(self.env.clone()));
+                let unknown_before = dynamic.then(|| std::sync::Arc::new(self.lx.unknown.clone()));
                 for w in c.argv.iter().skip(1) {
                     if let Some((k, v)) = w.text.split_once('=') {
                         if w.dynamic {
+                            if let (Some(env), Some(unknown)) = (&env_before, &unknown_before) {
+                                let value_start = w.text.len() - v.len();
+                                let mut value = Word::lit(v);
+                                value.dynamic = true;
+                                value.explicit = w.explicit;
+                                value.glob = w.glob;
+                                value.escaped_dollars = w
+                                    .escaped_dollars
+                                    .iter()
+                                    .filter_map(|p| p.checked_sub(value_start))
+                                    .collect();
+                                self.remember_template(k.to_string(), &value, env, unknown);
+                            }
                             self.env.remove(k);
                             self.lx.unknown.insert(k.to_string());
                         } else {
+                            self.shell_templates.remove(k);
                             self.env.insert(k.to_string(), v.to_string());
                             self.lx.unknown.remove(k);
                         }
@@ -1454,7 +1510,19 @@ impl Parser {
                     }
                 }
             }
-            "set" | "true" | ":" | "shopt" | "unset" | "trap" | "return" | "exit" => {}
+            "unset" => {
+                for w in c.argv.iter().skip(1) {
+                    if w.is_static() && !w.text.starts_with('-') {
+                        self.env.remove(&w.text);
+                        self.lx.unknown.remove(&w.text);
+                        self.shell_templates.remove(&w.text);
+                        if self.exported.remove(&w.text) {
+                            self.changed_exports.insert(w.text.clone());
+                        }
+                    }
+                }
+            }
+            "set" | "true" | ":" | "shopt" | "trap" | "return" | "exit" => {}
             "eval" => self.lx.issue("`eval`"),
             "source" | "." => {
                 self.lx.issue(format!("`{prog}` of a shell file"));
@@ -2007,6 +2075,35 @@ mod tests {
         let c = r.commands.last().unwrap();
         assert_eq!(c.argv[3].text, nested);
         assert!(!c.argv[3].dynamic);
+
+        // A rejected command assignment keeps a recovery template with the
+        // environment at assignment time, so a later inline shell parse still
+        // sees its literal redirect.
+        let pad = "x".repeat(40_000);
+        let src = format!(
+            "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD < ../fixtures/data.json > dist/out.js\"; \
+             bash -c \"$CMD\""
+        );
+        let r = p(&src);
+        assert!(r.expansion_budget_exhausted);
+        let c = r.commands.last().unwrap();
+        assert_eq!(c.program(), Some("bash"));
+        let template = c
+            .shell_recovery
+            .templates
+            .get("CMD")
+            .expect("rejected command assignment template");
+        assert!(
+            template
+                .assignment_env
+                .as_ref()
+                .is_some_and(|env| env.contains_key("PAD"))
+        );
+        assert!(
+            template.text.ends_with("> dist/out.js"),
+            "{}",
+            template.text
+        );
     }
 
     /// Array elements run in nested lexers, but they spend the same per-parse

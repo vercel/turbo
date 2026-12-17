@@ -5,9 +5,9 @@
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-mod support;
-
 use std::{path::Path, process::Command};
+
+use crate::support;
 
 fn write(root: &Path, rel: &str, content: &str) {
     let p = root.join(rel);
@@ -309,4 +309,72 @@ fn an_inline_command_over_the_word_limit_keeps_its_output_redirect() {
             ["apps/web/lib/entry.test.js"]
         );
     }
+}
+
+#[test]
+fn a_rejected_command_assignment_keeps_its_output_redirect() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        r#"{"name":"root","private":true,"workspaces":["packages/*","apps/*"]}"#,
+    );
+    write(r, "turbo.json", r#"{"tasks":{"generate":{},"test":{}}}"#);
+    write(
+        r,
+        "packages/fixtures/package.json",
+        r#"{"name":"@acme/fixtures","version":"1.0.0"}"#,
+    );
+    write(r, "packages/fixtures/data.json", "{\"value\":1}\n");
+    // The second expansion of PAD crosses the 64 KiB recovery-word cap while
+    // assigning CMD. The rejected command template must keep its literal
+    // redirect so importers of the generated file still link to the generator.
+    let pad = "x".repeat(40_000);
+    let script = format!(
+        "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD < ../fixtures/data.json > dist/out.js\"; \
+         bash -c \"$CMD\""
+    );
+    let package = serde_json::json!({
+        "name": "@acme/app",
+        "version": "1.0.0",
+        "scripts": { "generate": script }
+    });
+    write(
+        r,
+        "packages/app/package.json",
+        &serde_json::to_string(&package).unwrap(),
+    );
+    write(
+        r,
+        "packages/app/gen.js",
+        "require('node:fs').writeFileSync('dist/out.js', 'module.exports = { value: 1 };\\n');\n",
+    );
+    write(
+        r,
+        "packages/app/dist/out.js",
+        "module.exports = { value: 1 };\n",
+    );
+    write(
+        r,
+        "apps/web/package.json",
+        r#"{"name":"web","private":true,"scripts":{"test":"jest"}}"#,
+    );
+    write(r, "apps/web/jest.config.js", "module.exports = {};\n");
+    write(
+        r,
+        "apps/web/lib/entry.test.js",
+        "const { value } = require('../../../packages/app/dist/out.js');\ntest('value', () => \
+         expect(value).toBe(1));\n",
+    );
+    write(
+        r,
+        ".github/workflows/ci.yml",
+        "on: push\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: pnpm \
+         --filter @acme/app generate\n      - run: pnpm --filter web test\n",
+    );
+    assert_eq!(
+        selected(r, "packages/fixtures/data.json"),
+        ["apps/web/lib/entry.test.js"]
+    );
 }

@@ -411,13 +411,16 @@ fn simple_var_ref(s: &str) -> Option<&str> {
 /// fresh child parse. `escaped` holds byte offsets in `s` of `$` characters
 /// the outer shell escaped (`\$`), which stay for the child shell. When
 /// `child_env` is given, an unset outer name that only the child environment
-/// defines expands to nothing, as it would in the outer shell.
+/// defines expands to nothing, as it would in the outer shell. `templates`
+/// holds source templates for dynamically assigned variables whose exact
+/// value was rejected by the expansion budget.
 fn outer_expand_source(
     s: &str,
     env: &Env,
     unknown: &std::collections::BTreeSet<String>,
     escaped: &[usize],
     child_env: Option<&Env>,
+    templates: Option<&std::collections::BTreeMap<String, Word>>,
 ) -> String {
     const CAP: usize = 512 * 1024;
     let bytes = s.as_bytes();
@@ -486,7 +489,28 @@ fn outer_expand_source(
                     i = end;
                     continue;
                 }
-                let value = if unknown.contains(name) {
+                let template = if unknown.contains(name) {
+                    templates.and_then(|all| all.get(name))
+                } else {
+                    None
+                };
+                let recovered_template = template.map(|template| {
+                    let text = blank_odd_whitespace(&template.text);
+                    let template_env = template.assignment_env.as_deref().unwrap_or(env);
+                    let template_unknown =
+                        template.assignment_unknown.as_deref().unwrap_or(unknown);
+                    outer_expand_source(
+                        &text,
+                        template_env,
+                        template_unknown,
+                        &template.escaped_dollars,
+                        child_env,
+                        None,
+                    )
+                });
+                let value = if recovered_template.is_some() {
+                    recovered_template.as_deref()
+                } else if unknown.contains(name) {
                     // A dynamic assignment may hold anything, including the
                     // empty string or a value the default would change.
                     None
@@ -504,6 +528,17 @@ fn outer_expand_source(
                     out.push_str(value);
                     i = end;
                     continue;
+                }
+                if let Some(template) = template {
+                    // The expanded template did not fit in the source cap; keep
+                    // its unexpanded text so literal suffixes such as output
+                    // redirects still reach the child parser.
+                    let raw = blank_odd_whitespace(&template.text);
+                    if out.len().saturating_add(raw.len()) <= CAP {
+                        out.push_str(&raw);
+                        i = end;
+                        continue;
+                    }
                 }
                 if default_value.is_none()
                     && !unknown.contains(name)
@@ -532,10 +567,18 @@ pub(crate) fn recover_word_source_unknown(
     outer_env: &Env,
     unknown: &std::collections::BTreeSet<String>,
     child_env: Option<&Env>,
+    templates: &std::collections::BTreeMap<String, Word>,
 ) -> String {
     let text = blank_odd_whitespace(&w.text);
     let outer_env = w.assignment_env.as_deref().unwrap_or(outer_env);
-    outer_expand_source(&text, outer_env, unknown, &w.escaped_dollars, child_env)
+    outer_expand_source(
+        &text,
+        outer_env,
+        unknown,
+        &w.escaped_dollars,
+        child_env,
+        Some(templates),
+    )
 }
 
 /// Replaces whitespace characters other than space, tab, CR and LF (vertical
@@ -717,7 +760,10 @@ impl Recognizer for ShellScript {
                 } else {
                     None
                 };
-                if w.dynamic && known.is_none() {
+                let template_known = w.dynamic
+                    && simple_var_ref(&w.text)
+                        .is_some_and(|name| cmd.shell_recovery.templates.contains_key(name));
+                if w.dynamic && known.is_none() && !template_known {
                     out.uncertain(
                         UncertaintyKind::ShellUnsupported,
                         format!("`{shell_name} -c` with a computed command"),
@@ -753,8 +799,9 @@ impl Recognizer for ShellScript {
                             outer_env,
                             w.assignment_unknown
                                 .as_deref()
-                                .unwrap_or(cmd.shell_unknown.as_ref()),
+                                .unwrap_or(&cmd.shell_recovery.unknown),
                             Some(&child_env),
+                            &cmd.shell_recovery.templates,
                         ))
                     }
                     None => blank_odd_whitespace(&w.text),
@@ -1461,6 +1508,67 @@ mod tests {
             "{:?}",
             out.outputs
         );
+    }
+
+    /// A command assignment whose expansion crosses the recovery-word cap is
+    /// still recoverable for the shell and command runners that consume it.
+    #[test]
+    fn inline_shell_recovers_rejected_command_assignment() {
+        let root = Path::new("/repo");
+        let env = std::collections::BTreeMap::new();
+        let cx = RecognizeCx {
+            repo_root: root,
+            package_root: root,
+            env: &env,
+            task_name: None,
+            scripts: &[],
+            depth: 0,
+            budget: &Budget::default(),
+        };
+        let run = |script: &str| {
+            let parsed = shell::parse(script, root, &env);
+            let mut out = TaskSpec::default();
+            for c in &parsed.commands {
+                registry().recognize(c, &cx, &mut out);
+            }
+            out
+        };
+        let pad = "x".repeat(40_000);
+        let literal_pad = "x".repeat(70_000);
+        let scripts = [
+            format!(
+                "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD < ../fixtures/data.json > \
+                 dist/out.js\"; bash -c \"$CMD\""
+            ),
+            format!(
+                "PAD={pad}; export CMD=\"node gen.js --pad=$PAD$PAD > dist/out.js\"; bash -c \
+                 \"$CMD\""
+            ),
+            format!(
+                "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD > dist/out.js\"; bash -c \"set -e; \
+                 $CMD\""
+            ),
+            format!(
+                "PAD={pad}; CMD=\"node gen.js --pad=$PAD$PAD > dist/out.js\"; concurrently \
+                 \"$CMD\""
+            ),
+            // The rejected expansion is recovered against the environment at
+            // CMD's assignment, not a later reassignment of its path variable.
+            format!(
+                "D=dist; CMD=\"node gen.js --pad={literal_pad} > $D/out.js\"; D=other; bash -c \
+                 \"$CMD\""
+            ),
+        ];
+        for script in scripts {
+            let out = run(&script);
+            assert!(
+                out.outputs
+                    .iter()
+                    .any(|o| o.path == root.join("dist/out.js")),
+                "{script:.80}: {:?}",
+                out.outputs
+            );
+        }
     }
 
     #[test]

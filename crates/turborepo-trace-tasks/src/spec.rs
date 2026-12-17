@@ -1366,6 +1366,19 @@ pub enum Connector {
     Background,
 }
 
+/// Dynamic shell bindings kept for inline-shell recovery.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShellRecovery {
+    /// Names assigned a dynamic value (and not since reassigned a known one),
+    /// so recovery does not treat their absence from `shell_env` as unset.
+    pub unknown: BTreeSet<String>,
+    /// Source templates of variables assigned dynamic values, so inline-shell
+    /// recovery can still find their literal paths (such as output redirects)
+    /// after a rejected expansion. Each template snapshots the environment at
+    /// its assignment.
+    pub templates: BTreeMap<String, Word>,
+}
+
 /// One simple command of a shell line, as parsed by [`crate::shell`]. Never
 /// executed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1399,10 +1412,9 @@ pub struct Command {
     /// for exported names whose current value is unknown.
     #[serde(skip)]
     pub shell_exports: Option<BTreeMap<String, Option<String>>>,
-    /// Names assigned a dynamic value (and not since reassigned a known one),
-    /// so recovery does not treat their absence from `shell_env` as unset.
+    /// Dynamic shell variables and their recovery templates.
     #[serde(skip)]
-    pub shell_unknown: Box<BTreeSet<String>>,
+    pub shell_recovery: Box<ShellRecovery>,
 }
 
 impl Command {

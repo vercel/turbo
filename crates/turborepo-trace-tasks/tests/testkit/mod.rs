@@ -970,7 +970,7 @@ impl<'a> Gen<'a> {
                 text,
                 shell_env: None,
                 shell_exports: None,
-                shell_unknown: Box::default(),
+                shell_recovery: Box::default(),
             },
             package_root,
             mode,
