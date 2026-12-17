@@ -552,6 +552,11 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
                     }
                 }
             }
+            "ONBUILD" => {
+                // ONBUILD runs its trigger in an inheriting stage; its local
+                // inputs cannot be known without that inheritance.
+                uncertain = true;
+            }
             "COPY" | "ADD" if ins.flag("from").is_none() => {
                 let mut w = source_words(ins);
                 w.pop();
@@ -863,9 +868,6 @@ pub fn analyze(
     }
     if inferred_uncertain {
         for stage in &mut a.stages {
-            if stage.spec.memberships.is_empty() && stage.spec.uncertainties.is_empty() {
-                continue;
-            }
             stage.spec.uncertain(
                 UncertaintyKind::ComputedSpecifier,
                 "Dockerfile sources could not be resolved completely during context inference",
@@ -1166,6 +1168,13 @@ impl Cx<'_> {
             }
             "COPY" | "ADD" => self.copy(ins, stage, state, earlier),
             "RUN" => self.run(ins, stage, state, earlier, runs),
+            "ONBUILD" => {
+                stage.spec.uncertain(
+                    UncertaintyKind::UnsupportedSyntax,
+                    format!("ONBUILD instruction is not modeled (line {})", ins.line),
+                );
+                self.whole_context(&mut stage.spec, "ONBUILD instruction");
+            }
             _ => {}
         }
     }
@@ -4227,6 +4236,43 @@ mod tests {
             "{:?}",
             spec.memberships
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// ONBUILD copies run in inheriting stages; uncertainty from an unresolved
+    /// unused-stage COPY must still cover the ONBUILD base and final stage.
+    #[test]
+    fn inferred_context_uncertainty_covers_onbuild_stages() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-onbuild-context-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/script.sh"), "#!/bin/sh\n").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src = "FROM alpine AS unused\nCOPY ${MISSING}/x /x\nFROM alpine AS base\nONBUILD COPY \
+                   script.sh /app/script.sh\nFROM base\n";
+        let df = dockerfile::parse(src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert!(local_sources_scanned(&df).1);
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root);
+        std::fs::write(&dockerfile, src).unwrap();
+        let a = analyze(&ws, &dockerfile, None, None, &BuildVars::new());
+        assert_eq!(a.context, root);
+        assert!(
+            !a.stages[1].spec.uncertainties.is_empty(),
+            "{:?}",
+            a.stages[1].spec.uncertainties
+        );
+        for stage in &a.stages[1..] {
+            assert!(
+                stage.spec.memberships.iter().any(|m| m.pattern == "**"),
+                "{:?}",
+                stage.spec.memberships
+            );
+        }
         std::fs::remove_dir_all(&root).ok();
     }
 

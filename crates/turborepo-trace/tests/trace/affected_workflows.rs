@@ -336,6 +336,40 @@ fn sibling_docker_actions_with_one_dockerfile_keep_distinct_contexts() {
 }
 
 #[test]
+fn an_onbuild_docker_action_copy_selects_the_dependent_job() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    let write = |rel: &str, s: &str| {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, s).unwrap();
+    };
+    write(".gitignore", ".turbo/trace\n");
+    write("package.json", r#"{"name":"root","private":true}"#);
+    write(
+        "actions/onbuild/action.yml",
+        "runs:\n  using: docker\n  image: Dockerfile\n",
+    );
+    write(
+        "actions/onbuild/Dockerfile",
+        "FROM alpine AS unused\nCOPY ${MISSING}/x /x\nFROM alpine AS base\nONBUILD COPY script.sh \
+         /app/script.sh\nFROM base\n",
+    );
+    write("actions/onbuild/script.sh", "#!/bin/sh\necho hi\n");
+    write(
+        ".github/workflows/ci.yml",
+        "on: [push]\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: \
+         actions/checkout@v4\n      - uses: ./actions/onbuild\n",
+    );
+    git(r, &["init", "-q", "-b", "main"]);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "base"]);
+    edit(r, "actions/onbuild/script.sh", "echo hi", "echo bye");
+    let (_, jobs) = since(r);
+    assert_eq!(jobs, ["ci.yml#build"]);
+}
+
+#[test]
 fn a_job_with_mapped_tests_only() {
     let d = repo();
     let r = d.path();
