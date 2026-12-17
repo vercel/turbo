@@ -151,12 +151,15 @@ jobs:
           - &macos
             name: macos
             runner: macos-15-xlarge
+            target: aarch64-apple-darwin
             shards: 2
           - name: ubuntu
             runner: ubuntu-latest-8-core-oss
+            target: x86_64-unknown-linux-gnu
             shards: 3
           - name: windows
             runner: windows-latest-8-core-oss
+            target: x86_64-pc-windows-msvc
             shards: 3
         shard: [1, 2, 3]
         exclude:
@@ -358,7 +361,13 @@ jobs:
             target/debug/deps/*.dll
             target/debug/deps/*.lib
             target/debug/deps/*.d
-          key: cargo-libs-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'packages/turbo-repository/rust/Cargo.toml') }}
+          key: cargo-libs-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.lock', 'Cargo.toml', 'scripts/setup-ghostty.mjs', 'crates/*/Cargo.toml', 'packages/turbo-repository/rust/Cargo.toml') }}
+
+      - name: Setup Ghostty
+        if: steps.partition.outputs.args != 'skip'
+        uses: ./.github/actions/setup-ghostty
+        with:
+          target: ${{ matrix.os.target }}
 
       - name: Run tests
         if: steps.partition.outputs.args != 'skip'
@@ -381,75 +390,6 @@ jobs:
         with:
           path: *cargo-libraries
           key: ${{ steps.cargo-target-restore.outputs.cache-primary-key }}
-
-  check-examples:
-    name: Check examples
-    timeout-minutes: 40
-    needs: release-pr
-    if: needs.release-pr.outputs.is-release-pr != 'true' && github.event_name == 'push'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      # For the OIDC token exchanged for a Remote Cache access token.
-      id-token: write
-    env:
-      TURBO_CACHE: remote:rw
-      VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-
-      # Exchanges a GitHub OIDC token for a short-lived Remote Cache access
-      # token, exported as TURBO_TOKEN/TURBO_TEAM for subsequent steps.
-      - name: Set up Turborepo Remote Cache
-        uses: vercel/setup-turborepo-remote-cache-action@49d7b1b46ba4c9251e1977986bfe18336feabc8f # v1.1.0
-        with:
-          team: ${{ vars.TURBO_TEAM }}
-
-      - name: Setup Node.js
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
-        with:
-          node-version: "24.24.0"
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
-
-      - name: Install dependencies
-        run: pnpm install
-
-      - name: Install Global Turbo
-        uses: ./.github/actions/install-global-turbo
-
-      - name: Restore managed tool store
-        id: tool-store-restore
-        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
-        with:
-          path: ~/.local/share/turborepo/tools
-          key: turbo-tools-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('turbo.lock') }}
-          restore-keys: |
-            turbo-tools-v1-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Normalize restored tool store permissions
-        if: steps.tool-store-restore.outputs.cache-matched-key != ''
-        shell: bash
-        run: |
-          if [[ -d "${HOME}/.local/share/turborepo/tools" ]]; then
-            chmod -R go-w "${HOME}/.local/share/turborepo/tools"
-          fi
-
-      - name: Install managed tools
-        run: turbo setup --tools-only
-
-      - name: Setup Vercel credentials
-        run: |
-          cd examples
-          npx vercel link --yes --token="${VERCEL_TOKEN}" --project turborepo-examples-app
-          npx vercel env pull --yes --token="${VERCEL_TOKEN}"
-
-      - name: Run examples check
-        run: turbo run check-examples --filter=turborepo-examples --env-mode=strict
 
   js_native_packages:
     name: "@turbo/repository (${{ matrix.os.name }}, Node 22/24/26)"
@@ -504,9 +444,6 @@ jobs:
           shared-cache-key: turborepo-debug-build
           save-cache: true
           github-token: "${{ secrets.GITHUB_TOKEN }}"
-
-      - name: Setup Zig
-        uses: ./.github/actions/setup-zig
 
       - name: Setup uv
         uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
@@ -569,7 +506,6 @@ jobs:
       - release-pr
       - js_tests
       - rust_test
-      - check-examples
       - js_native_packages
     steps:
       - name: Checkout

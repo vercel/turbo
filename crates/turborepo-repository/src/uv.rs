@@ -3781,7 +3781,8 @@ mod test {
         );
 
         use crate::change_mapper::{
-            ChangeMapper, GlobalDepsPackageChangeMapper, LockfileContents, PackageChanges,
+            ChangeMapper, ChangedResolutionFile, GlobalDepsPackageChangeMapper, LockfileContents,
+            PackageChanges,
         };
         let lock_path = AnchoredSystemPathBuf::from_raw(UV_LOCK).unwrap();
         let changed = HashSet::from([lock_path.clone()]);
@@ -3795,10 +3796,10 @@ mod test {
             mapper
                 .changed_packages(
                     changed.clone(),
-                    LockfileContents::Changed {
+                    LockfileContents::Changed(vec![ChangedResolutionFile {
                         path: lock_path.clone(),
                         previous_contents: initial_lock.as_bytes().to_vec(),
-                    },
+                    }]),
                 )
                 .unwrap()
         };

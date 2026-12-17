@@ -506,26 +506,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bindgen"
-version = "0.72.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993776b509cfb49c750f11b8f07a46fa23e0a1386ffc01fb1e7d343efc387895"
-dependencies = [
- "bitflags 2.13.0",
- "cexpr",
- "clang-sys",
- "itertools 0.13.0",
- "log",
- "prettyplease",
- "proc-macro2",
- "quote",
- "regex",
- "rustc-hash 2.1.3",
- "shlex",
- "syn 2.0.117",
-]
-
-[[package]]
 name = "biome_console"
 version = "0.5.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -961,15 +941,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6d43a04d8753f35258c91f8ec639f792891f748a1edbd759cf1dcea3382ad83c"
 
 [[package]]
-name = "cexpr"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fac387a98bb7c37292057cffc56d62ecb629900026402633ae9160df93a8766"
-dependencies = [
- "nom 7.1.3",
-]
-
-[[package]]
 name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1020,17 +991,6 @@ checksum = "a6139a8597ed92cf816dfb33f5dd6cf0bb93a6adc938f11039f371bc5bcd26c3"
 dependencies = [
  "chrono",
  "phf 0.12.1",
-]
-
-[[package]]
-name = "clang-sys"
-version = "1.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b023947811758c97c59bf9d1c188fd619ad4718dcaa767947df1cadb14f39f4"
-dependencies = [
- "glob",
- "libc",
- "libloading 0.8.1",
 ]
 
 [[package]]
@@ -3576,7 +3536,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "libghostty-vt"
 version = "0.2.1"
-source = "git+https://github.com/uzaaft/libghostty-rs?rev=3c7766d4e5d6ce93870ad666a14c0b5a0e957360#3c7766d4e5d6ce93870ad666a14c0b5a0e957360"
+source = "git+https://github.com/uzaaft/libghostty-rs?rev=675952476a348431c333f1c9013e18cfe5e0c640#675952476a348431c333f1c9013e18cfe5e0c640"
 dependencies = [
  "bitflags 2.13.0",
  "int-enum",
@@ -3586,21 +3546,9 @@ dependencies = [
 [[package]]
 name = "libghostty-vt-sys"
 version = "0.2.1"
+source = "git+https://github.com/uzaaft/libghostty-rs?rev=675952476a348431c333f1c9013e18cfe5e0c640#675952476a348431c333f1c9013e18cfe5e0c640"
 dependencies = [
- "bindgen",
- "heck",
- "libc",
  "pkg-config",
-]
-
-[[package]]
-name = "libloading"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c571b676ddfc9a8c12f1f3d3085a7b163966a8fd8098a90640953ce5f6170161"
-dependencies = [
- "cfg-if",
- "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -4041,7 +3989,7 @@ version = "3.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85fbf1fa9f1babfe396d74bbbf52b3643770243e8f5b0b46715d4caf7f0dfc9a"
 dependencies = [
- "libloading 0.9.0",
+ "libloading",
 ]
 
 [[package]]
@@ -7880,6 +7828,7 @@ dependencies = [
  "flate2",
  "httpmock",
  "insta",
+ "libc",
  "libghostty-vt",
  "miette",
  "mimalloc",
@@ -7902,6 +7851,7 @@ dependencies = [
  "turborepo-shim",
  "turborepo-signals",
  "turborepo-stdio",
+ "turborepo-testkit",
  "turborepo-tool-install",
  "turborepo-trace-tasks",
  "which",
@@ -9432,6 +9382,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "turborepo-testkit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde_json",
+ "tempfile",
+ "which",
+]
+
+[[package]]
 name = "turborepo-tls"
 version = "0.1.0"
 dependencies = [
@@ -9591,6 +9551,7 @@ dependencies = [
  "oxc_resolver 11.24.3",
  "oxc_semantic",
  "oxc_span",
+ "oxc_syntax",
  "serde_json",
  "smallvec",
  "tempfile",

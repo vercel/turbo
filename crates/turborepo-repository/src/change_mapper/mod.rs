@@ -38,6 +38,16 @@ pub enum LockfileChange {
     ChangedPackages(HashSet<turborepo_lockfiles::Package>),
 }
 
+/// One file that can change external resolution, as it stood before the
+/// change. A changed resolution file only describes what is affected once the
+/// ecosystem that owns it resolves the difference.
+pub struct ChangedResolutionFile {
+    /// The file's repository-relative path, which selects the resolver.
+    pub path: AnchoredSystemPathBuf,
+    /// The file's contents at the base of the compared range.
+    pub previous_contents: Vec<u8>,
+}
+
 /// This describes the state of a change to a lockfile.
 pub enum LockfileContents {
     /// Changes resolved from two explicit SCM snapshots.
@@ -48,12 +58,9 @@ pub enum LockfileContents {
     /// previous lockfile (i.e. `git status`, or perhaps a lockfile that was
     /// deleted or otherwise inaccessible with the information we have)
     UnknownChange,
-    /// We know the lockfile changed and have its repository-relative path and
-    /// the contents of the previous lockfile.
-    Changed {
-        path: AnchoredSystemPathBuf,
-        previous_contents: Vec<u8>,
-    },
+    /// We know these resolution files changed and have their contents before
+    /// the change. Every one of them contributes affected packages.
+    Changed(Vec<ChangedResolutionFile>),
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
@@ -227,13 +234,20 @@ impl<'a, PD: PackageChangeMapper> ChangeMapper<'a, PD> {
                 } => (packages, root_dependency_changed),
             };
         let mut changes = match lockfile_contents {
-            LockfileContents::Changed {
-                path,
-                previous_contents,
-            } => self.apply_lockfile_changes(
-                changed_pkgs,
-                self.get_changed_packages_from_lockfile(&path, &previous_contents),
-            ),
+            LockfileContents::Changed(changed) => {
+                // Every changed resolution file contributes. A file whose
+                // comparison cannot be resolved leaves the whole change
+                // undetermined, so one ecosystem's precise comparison never
+                // hides another's.
+                let resolved = changed
+                    .iter()
+                    .map(|file| {
+                        self.get_changed_packages_from_lockfile(&file.path, &file.previous_contents)
+                    })
+                    .collect::<Result<Vec<_>, ChangeMapError>>()
+                    .map(|each| each.concat());
+                self.apply_lockfile_changes(changed_pkgs, resolved)
+            }
             LockfileContents::Resolved(changes) => {
                 self.apply_lockfile_changes(changed_pkgs, Ok(changes))
             }

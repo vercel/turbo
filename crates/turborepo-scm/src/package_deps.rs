@@ -1716,6 +1716,41 @@ mod tests {
         Ok(())
     }
 
+    // Regression test for https://github.com/vercel/turborepo/issues/15442
+    #[test]
+    fn test_uncommitted_change_hashes_with_empty_nested_git_directory() -> Result<(), Error> {
+        let (_tmp, repo_root) = tmp_dir();
+        let turbo_root = repo_root.join_component("workspace");
+        let pkg_dir = turbo_root.join_component("my-pkg");
+        pkg_dir.create_dir_all()?;
+        pkg_dir
+            .join_component("package.json")
+            .create_with_contents("{}")?;
+        let input = pkg_dir.join_component("input.txt");
+        input.create_with_contents("committed bytes")?;
+        setup_repository(&repo_root);
+        commit_all(&repo_root);
+
+        turbo_root.join_component(".git").create_dir_all()?;
+        let git_root = crate::WorktreeInfo::detect(&turbo_root)?.git_root;
+
+        let scm = SCM::new_with_git_root(&turbo_root, git_root);
+        let package_path = AnchoredSystemPath::new("my-pkg")?;
+        let hashes = |scm: &SCM| {
+            scm.get_package_file_hashes::<&str>(&turbo_root, package_path, &[], false, None, None)
+        };
+
+        let before = hashes(&scm)?;
+        input.create_with_contents("uncommitted bytes")?;
+        let after = hashes(&scm)?;
+
+        assert_ne!(
+            before, after,
+            "an uncommitted edit must change the package hash"
+        );
+        Ok(())
+    }
+
     #[test]
     fn test_inputs_in_nested_turbo_root() -> Result<(), Error> {
         let (_repo_root_tmp, repo_root) = tmp_dir();

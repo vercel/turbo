@@ -244,89 +244,100 @@ impl Lexer {
     }
 
     fn next(&mut self, env: &Env) -> Tok {
-        self.skip_blank();
-        let start = self.i;
-        let Some(c) = self.peek() else {
-            return Tok::Eof;
-        };
-        let two = |l: &Lexer, s: &str| {
-            let mut it = s.chars();
-            it.next() == l.peek() && it.next() == l.peek_at(1)
-        };
-        match c {
-            '\n' => {
-                self.i += 1;
-                self.skip_heredoc_bodies();
-                return Tok::Sep(start);
-            }
-            ';' => {
-                if two(self, ";;") {
+        loop {
+            self.skip_blank();
+            let start = self.i;
+            let Some(c) = self.peek() else {
+                return Tok::Eof;
+            };
+            let two = |l: &Lexer, s: &str| {
+                let mut it = s.chars();
+                it.next() == l.peek() && it.next() == l.peek_at(1)
+            };
+            match c {
+                '\n' => {
+                    self.i += 1;
+                    self.skip_heredoc_bodies();
+                    return Tok::Sep(start);
+                }
+                ';' => {
+                    if two(self, ";;") {
+                        self.i += 2;
+                    } else {
+                        self.i += 1;
+                    }
+                    return Tok::Sep(start);
+                }
+                '&' if two(self, "&&") => {
                     self.i += 2;
-                } else {
+                    return Tok::Op(Connector::And, start);
+                }
+                '&' if two(self, "&>") => {
+                    self.i += 2;
+                    if self.peek() == Some('>') {
+                        self.i += 1;
+                        return Tok::Redir("&>>".into(), start);
+                    }
+                    return Tok::Redir("&>".into(), start);
+                }
+                '&' => {
                     self.i += 1;
+                    return Tok::Op(Connector::Background, start);
                 }
-                return Tok::Sep(start);
-            }
-            '&' if two(self, "&&") => {
-                self.i += 2;
-                return Tok::Op(Connector::And, start);
-            }
-            '&' if two(self, "&>") => {
-                self.i += 2;
-                if self.peek() == Some('>') {
+                '|' if two(self, "||") => {
+                    self.i += 2;
+                    return Tok::Op(Connector::Or, start);
+                }
+                '|' => {
                     self.i += 1;
-                    return Tok::Redir("&>>".into(), start);
+                    if self.peek() == Some('&') {
+                        self.i += 1;
+                    }
+                    return Tok::Op(Connector::Pipe, start);
                 }
-                return Tok::Redir("&>".into(), start);
-            }
-            '&' => {
-                self.i += 1;
-                return Tok::Op(Connector::Background, start);
-            }
-            '|' if two(self, "||") => {
-                self.i += 2;
-                return Tok::Op(Connector::Or, start);
-            }
-            '|' => {
-                self.i += 1;
-                if self.peek() == Some('&') {
+                '(' => {
                     self.i += 1;
+                    if self.peek() == Some('(') {
+                        // `(( … ))` arithmetic command.
+                        self.issue("arithmetic command `(( … ))`");
+                        self.skip_balanced('(', ')');
+                        continue;
+                    }
+                    return Tok::LParen(start);
                 }
-                return Tok::Op(Connector::Pipe, start);
-            }
-            '(' => {
-                self.i += 1;
-                if self.peek() == Some('(') {
-                    // `(( … ))` arithmetic command.
-                    self.issue("arithmetic command `(( … ))`");
-                    self.skip_balanced('(', ')');
-                    return self.next(env);
+                ')' => {
+                    self.i += 1;
+                    return Tok::RParen(start);
                 }
-                return Tok::LParen(start);
-            }
-            ')' => {
-                self.i += 1;
-                return Tok::RParen(start);
-            }
-            '<' | '>' => return self.redir(env, start, String::new()),
-            '0'..='9' => {
-                // `2>file`, `2>&1`.
-                let mut j = self.i;
-                while self.s.get(j).is_some_and(|c| c.is_ascii_digit()) {
-                    j += 1;
+                '<' | '>' => {
+                    if let Some(tok) = self.redir(start, String::new()) {
+                        return tok;
+                    }
                 }
-                if matches!(self.s.get(j), Some('<' | '>')) {
-                    let fd: String = self.s[self.i..j].iter().collect();
-                    self.i = j;
-                    return self.redir(env, start, fd);
+                '0'..='9' => {
+                    // `2>file`, `2>&1`.
+                    let mut j = self.i;
+                    while self.s.get(j).is_some_and(|c| c.is_ascii_digit()) {
+                        j += 1;
+                    }
+                    if matches!(self.s.get(j), Some('<' | '>')) {
+                        let fd: String = self.s[self.i..j].iter().collect();
+                        self.i = j;
+                        if let Some(tok) = self.redir(start, fd) {
+                            return tok;
+                        }
+                    } else {
+                        return self.word(env, start);
+                    }
                 }
+                _ => return self.word(env, start),
             }
-            _ => {}
         }
-        self.word(env, start)
     }
 
-    fn redir(&mut self, env: &Env, start: usize, fd: String) -> Tok {
+    /// `None` when the redirection was an unsupported here-document: its
+    /// delimiter and body are consumed and no token is produced.
+    fn redir(&mut self, start: usize, fd: String) -> Option<Tok> {
         let mut op = fd;
         let c = self.peek().unwrap_or('>');
         self.i += 1;
@@ -339,7 +350,7 @@ impl Lexer {
             } else {
                 self.issue("here-document");
                 self.heredoc_delim();
-                return self.next(env);
+                return None;
             }
         } else if c == '>' && self.peek() == Some('>') {
             self.i += 1;
@@ -347,7 +358,7 @@ impl Lexer {
         } else if c == '<' && self.peek() == Some('(') || c == '>' && self.peek() == Some('(') {
             self.issue("process substitution");
             self.i += 1;
-            return Tok::ProcSubst(start);
+            return Some(Tok::ProcSubst(start));
         }
         if self.peek() == Some('&') {
             self.i += 1;
@@ -355,7 +366,7 @@ impl Lexer {
         } else if self.peek() == Some('|') && op.ends_with('>') {
             self.i += 1;
         }
-        Tok::Redir(op, start)
+        Some(Tok::Redir(op, start))
     }
 
     /// Reads a here-document delimiter; the body is skipped at the next
@@ -1737,6 +1748,24 @@ mod tests {
         let r = p("cat <<EOF > x.txt\nhello $Y\nEOF\nnext # comment && no");
         assert_eq!(r.commands.len(), 2);
         assert_eq!(argv(&r.commands[1]), ["next"]);
+    }
+
+    #[test]
+    fn a_long_run_of_skipped_redirections_does_not_exhaust_the_stack() {
+        for src in [
+            "<<EOF ".repeat(100_000),
+            "cat <<EOF 2<<B ".repeat(50_000),
+            "(( x )) ".repeat(100_000),
+        ] {
+            let r = p(&src);
+            assert!(
+                r.uncertainties
+                    .iter()
+                    .any(|u| u.detail.contains("here-document") || u.detail.contains("arithmetic"))
+            );
+        }
+        let r = p(&format!("{}tsc -p .", "<<EOF ".repeat(100_000)));
+        assert_eq!(argv(&r.commands[0]), ["tsc", "-p", "."]);
     }
 
     #[test]

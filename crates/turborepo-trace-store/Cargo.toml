@@ -5,10 +5,19 @@ edition = { workspace = true }
 license = "MIT"
 description = "Whole-repo graph for `turbo trace`: per-package shards, content-addressed store, incremental rebuild and composition"
 publish = false
+# The integration tests compile as the one `store` program below: a file in
+# `tests/` is a module of it, not a program of its own.
+autotests = false
 
 [lib]
 name = "turborepo_trace_store"
 bench = false
+
+# Every integration test of this crate compiles into this one program. A test
+# that needs its own process gets a `[[test]]` entry of its own.
+[[test]]
+name = "store"
+path = "tests/store/main.rs"
 
 [dependencies]
 dashmap = { workspace = true }

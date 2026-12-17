@@ -42,6 +42,7 @@ pub mod dockerfile;
 pub mod ignore;
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
@@ -51,7 +52,7 @@ use turborepo_trace_frameworks::fsx;
 
 use self::{
     dockerfile::{Args as DArgs, BuildVars, Instruction, substitute},
-    ignore::{Ignore, clean},
+    ignore::{Ignore, MAX_MEMBERSHIP_BYTES, clean},
 };
 use crate::{
     recognizers::util::{Arg, Args, opt, opts, positionals},
@@ -372,6 +373,7 @@ pub fn analyze(
         ctx: &ctx,
         ig: &ig,
         escape: df.escape,
+        membership_bytes: Cell::new(MAX_MEMBERSHIP_BYTES),
     };
     let mut global = BuildVars::new();
     let mut states: Vec<State> = Vec::new();
@@ -462,6 +464,8 @@ struct Cx<'a> {
     ctx: &'a Path,
     ig: &'a Ignore,
     escape: char,
+    /// What the `.dockerignore` memberships of this analysis may still retain.
+    membership_bytes: Cell<usize>,
 }
 
 impl Cx<'_> {
@@ -550,9 +554,32 @@ impl Cx<'_> {
         }
     }
 
+    /// Adds the memberships of the files the source `src` copies, minus
+    /// `extra` excludes, drawn from the analysis's membership budget.
+    ///
+    /// Past [`MAX_MEMBERSHIP_BYTES`] the memberships cover the whole source and
+    /// the task records that its `COPY` inputs are broader than the build's.
+    fn memberships(&self, spec: &mut TaskSpec, src: Option<&str>, extra: &[String], reason: &str) {
+        let mut budget = self.membership_bytes.get();
+        let e = self
+            .ig
+            .memberships(self.ctx, src, extra, reason, &mut budget);
+        self.membership_bytes.set(budget);
+        spec.memberships.extend(e.memberships);
+        if e.truncated {
+            spec.uncertain(
+                UncertaintyKind::PatternTooBroad,
+                format!(
+                    "`.dockerignore` expands past {MAX_MEMBERSHIP_BYTES} bytes of exclusions for \
+                     this Dockerfile; `{reason}` covers the whole source, so files the build does \
+                     not copy are inputs too"
+                ),
+            );
+        }
+    }
+
     fn whole_context(&self, spec: &mut TaskSpec, reason: &str) {
-        spec.memberships
-            .extend(self.ig.memberships(self.ctx, None, &[], reason));
+        self.memberships(spec, None, &[], reason);
     }
 
     fn copy(&self, ins: &Instruction, stage: &mut Stage, state: &mut State, earlier: &[Stage]) {
@@ -594,10 +621,7 @@ impl Cx<'_> {
             let c = clean(&s);
             let reason = format!("{} {}", ins.keyword, if c.is_empty() { "." } else { &c });
             if c.is_empty() {
-                stage
-                    .spec
-                    .memberships
-                    .extend(self.ig.memberships(self.ctx, None, &excludes, &reason));
+                self.memberships(&mut stage.spec, None, &excludes, &reason);
                 state
                     .mounts
                     .push((dest_abs.clone(), self.ctx.to_path_buf()));
@@ -605,12 +629,7 @@ impl Cx<'_> {
             }
             // `{c,c/**}` covers a file or a directory source without a filesystem check (a
             // probe during discovery would be shared by every task of the package).
-            stage.spec.memberships.extend(self.ig.memberships(
-                self.ctx,
-                Some(&c),
-                &excludes,
-                &reason,
-            ));
+            self.memberships(&mut stage.spec, Some(&c), &excludes, &reason);
             let path = fsx::join(self.ctx, &c);
             let last = c.rsplit('/').next().unwrap_or(&c);
             if crate::glob::is_glob(&c) {
@@ -680,12 +699,12 @@ impl Cx<'_> {
             let c = clean(&src);
             let path = fsx::join(self.ctx, &c);
             let reason = format!("RUN --mount {}", if c.is_empty() { "." } else { &c });
-            stage.spec.memberships.extend(self.ig.memberships(
-                self.ctx,
+            self.memberships(
+                &mut stage.spec,
                 (!c.is_empty()).then_some(c.as_str()),
                 &[],
                 &reason,
-            ));
+            );
             if !target.is_empty() {
                 mounts.push((image_join(&state.workdir, target), path));
             }
@@ -1215,12 +1234,7 @@ fn build_command(
             UncertaintyKind::UnresolvedSpecifier,
             format!("docker build --target {} not found", target.unwrap_or("")),
         );
-        out.memberships.extend(Ignore::default().memberships(
-            &a.context,
-            None,
-            &[],
-            "docker build context",
-        ));
+        out.membership(&a.context, "**", "docker build context");
         return Recognition::Partial;
     };
     if same && discoverable(cx.repo_root, &file, is_dockerfile_name) {
@@ -1617,5 +1631,46 @@ mod tests {
                 .iter()
                 .any(|r| r.report.program.as_deref() == Some("pnpm"))
         );
+    }
+
+    /// A `.dockerignore` of N exceptions followed by N exclusions expands to
+    /// N² globs of `COPY` inputs, which a sub-megabyte file turns into
+    /// hundreds of millions of them. Past the budget the `COPY` keeps the whole
+    /// context and the task records that its inputs are broader than the build.
+    #[test]
+    fn dockerignore_expansion_is_bounded() {
+        let ctx = Path::new("/nonexistent-docker");
+        let ws = Workspace::from_roots(ctx, Vec::<String>::new());
+        let n = 500;
+        let mut ignore = String::new();
+        for i in 0..n {
+            ignore.push_str(&format!("!keep{i}/**\n"));
+        }
+        for i in 0..n {
+            ignore.push_str(&format!("drop{i}/**\n"));
+        }
+        let a = fsx::with_contents(
+            vec![(ctx.join(".dockerignore"), ignore.into_bytes())],
+            || {
+                analyze(
+                    &ws,
+                    Path::new("/nonexistent-docker/Dockerfile"),
+                    Some("FROM node:20\nCOPY . .\n"),
+                    Some(ctx),
+                    &BuildVars::new(),
+                )
+            },
+        );
+        let spec = &a.stages[0].spec;
+        assert!(
+            spec.uncertainties
+                .iter()
+                .any(|u| u.kind == UncertaintyKind::PatternTooBroad),
+            "{:?}",
+            spec.uncertainties
+        );
+        assert_eq!(spec.memberships.len(), 1, "{:?}", spec.memberships);
+        assert_eq!(spec.memberships[0].pattern, "**");
+        assert!(spec.memberships[0].exclude.is_empty());
     }
 }

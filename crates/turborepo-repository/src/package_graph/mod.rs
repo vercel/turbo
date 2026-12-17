@@ -2367,8 +2367,8 @@ mod test {
     use super::*;
     use crate::{
         change_mapper::{
-            AllPackageChangeReason, ChangeMapper, GlobalDepsPackageChangeMapper, LockfileContents,
-            PackageChanges,
+            AllPackageChangeReason, ChangeMapper, ChangedResolutionFile,
+            GlobalDepsPackageChangeMapper, LockfileContents, PackageChanges,
         },
         discovery::PackageDiscovery,
     };
@@ -2587,10 +2587,10 @@ mod test {
                     mapper
                         .changed_packages(
                             HashSet::new(),
-                            LockfileContents::Changed {
+                            LockfileContents::Changed(vec![ChangedResolutionFile {
                                 path: AnchoredSystemPathBuf::from_raw("package-lock.json").unwrap(),
                                 previous_contents: b"invalid lockfile".to_vec(),
-                            },
+                            }]),
                         )
                         .unwrap(),
                     PackageChanges::All(AllPackageChangeReason::LockfileChangeDetectionFailed)
@@ -2616,10 +2616,10 @@ mod test {
                 mapper
                     .changed_packages(
                         HashSet::new(),
-                        LockfileContents::Changed {
+                        LockfileContents::Changed(vec![ChangedResolutionFile {
                             path: AnchoredSystemPathBuf::from_raw(lockfile).unwrap(),
                             previous_contents,
-                        },
+                        }]),
                     )
                     .unwrap(),
                 PackageChanges::All(AllPackageChangeReason::LockfileChangeDetectionFailed)
@@ -4952,10 +4952,10 @@ checksum = "reg-b-1.0.0"
                 ChangeMapper::new(&graph, Vec::new(), detector)
                     .changed_packages(
                         HashSet::from([lock_path.clone()]),
-                        LockfileContents::Changed {
+                        LockfileContents::Changed(vec![ChangedResolutionFile {
                             path: lock_path,
                             previous_contents,
-                        },
+                        }]),
                     )
                     .unwrap()
             }

@@ -335,7 +335,13 @@ fn parser_never_panics() {
             let _ = a.closure_spec(i);
         }
         let _ = a.tasks(&ws);
-        let _ =
-            docker::ignore::Ignore::parse(&s).memberships(Path::new("/c"), Some("src"), &[], "x");
+        let mut budget = docker::ignore::MAX_MEMBERSHIP_BYTES;
+        let _ = docker::ignore::Ignore::parse(&s).memberships(
+            Path::new("/c"),
+            Some("src"),
+            &[],
+            "x",
+            &mut budget,
+        );
     }
 }

@@ -151,16 +151,12 @@ fn run_turbo_with_env(
         .expect("failed to execute turbo")
 }
 
-fn shared_cargo_build_dir() -> std::path::PathBuf {
-    let build_dir = crate::common::integration_toolchain_cache_dir("cargo").join("build");
-    fs::create_dir_all(&build_dir).unwrap();
-    build_dir
-}
-
 /// Cargo's build directory holds compiler artifacts separately from each
 /// fixture's target directory, preserving Cargo's native output paths.
 fn run_turbo_with_shared_cargo_build_dir(dir: &Path, args: &[&str]) -> std::process::Output {
-    let build_dir = shared_cargo_build_dir().to_string_lossy().into_owned();
+    let build_dir = crate::common::cargo_toolchain_build_dir()
+        .to_string_lossy()
+        .into_owned();
     run_turbo_with_env(dir, args, &[("CARGO_BUILD_BUILD_DIR", &build_dir)])
 }
 
@@ -247,21 +243,21 @@ fn shared_cargo_build_dir_is_concurrency_safe_and_keeps_target_outputs_local() {
     let second = cargo_tempdir();
     setup_cargo_monorepo(first.path());
     setup_cargo_monorepo(second.path());
-    let build_dir = shared_cargo_build_dir();
+    let build_dir = crate::common::cargo_toolchain_build_dir();
     let first_path = first.path();
     let second_path = second.path();
 
     let (first_output, second_output) = std::thread::scope(|scope| {
         let first_build = scope.spawn(|| {
             cargo_command(first_path)
-                .env("CARGO_BUILD_BUILD_DIR", &build_dir)
+                .env("CARGO_BUILD_BUILD_DIR", build_dir)
                 .args(["build", "--package=app"])
                 .output()
                 .unwrap()
         });
         let second_build = scope.spawn(|| {
             cargo_command(second_path)
-                .env("CARGO_BUILD_BUILD_DIR", &build_dir)
+                .env("CARGO_BUILD_BUILD_DIR", build_dir)
                 .args(["build", "--package=app"])
                 .output()
                 .unwrap()
@@ -288,7 +284,7 @@ fn shared_cargo_build_dir_is_concurrency_safe_and_keeps_target_outputs_local() {
     );
 
     let output = cargo_command(first.path())
-        .env("CARGO_BUILD_BUILD_DIR", &build_dir)
+        .env("CARGO_BUILD_BUILD_DIR", build_dir)
         .env("CARGO_TERM_COLOR", "never")
         .args(["build", "--package=app", "--verbose"])
         .output()
