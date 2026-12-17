@@ -424,21 +424,25 @@ impl Workspace {
                             (e == "**" || e.ends_with("/**")) && crate::glob::matches(e, &probe)
                         })
                     };
+                    let include_glob = crate::glob::GlobMatcher::new(pat);
+                    let exclude_globs: Vec<_> = exclude
+                        .iter()
+                        .map(|e| crate::glob::GlobMatcher::new(e))
+                        .collect();
                     let mut filter = |d: &Path| {
                         let Ok(rel) = d.strip_prefix(root) else {
                             return Some(fsx::RouteFilter::rank_only(0));
                         };
                         let rel = rel.to_string_lossy().replace('\\', "/");
-                        let rank = crate::glob::prefix_rank(pat, &rel).map(|rank| {
-                            let partial_exclude = exclude
-                                .iter()
-                                .any(|e| crate::glob::prefix_rank(e, &rel).is_some());
-                            rank.saturating_mul(2) + usize::from(!partial_exclude)
-                        })?;
-                        let mut state = crate::glob::prefix_state(pat, &rel);
-                        for e in &exclude {
-                            state.extend(crate::glob::prefix_state(e, &rel));
+                        let (include_rank, mut state) = include_glob.eval(&rel);
+                        let include_rank = include_rank?;
+                        let mut partial_exclude = false;
+                        for e in &exclude_globs {
+                            let (rank, exclude_state) = e.eval(&rel);
+                            partial_exclude |= rank.is_some();
+                            state.extend(exclude_state);
                         }
+                        let rank = include_rank.saturating_mul(2) + usize::from(!partial_exclude);
                         Some(fsx::RouteFilter::new(rank, state))
                     };
                     fsx::walk_dirs_dedup(&base, &mut prune, &mut filter, &mut visit);

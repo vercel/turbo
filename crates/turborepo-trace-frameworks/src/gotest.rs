@@ -145,6 +145,8 @@ impl TestdataEntries<'_> {
                 role: InputRole::TestData,
                 target: Target::Path(p.to_path_buf()),
             });
+        } else if self.seen.contains(p) {
+            return;
         } else {
             self.truncated = true;
         }
@@ -325,8 +327,12 @@ impl Framework for GoTest {
             let (n, truncated) = {
                 let mut entries = TestdataEntries::new(&mut out.entries);
                 if !fsx::walk_files(&td, &mut |p| entries.visit(p)) {
-                    fsx::walk_real_files(&td, &mut |p| entries.visit(p));
                     entries.truncated = true;
+                    // Once the entry cap is reached, a retry cannot add entries
+                    // and would only recount paths the first pass retained.
+                    if entries.count < MAX_TESTDATA {
+                        fsx::walk_real_files(&td, &mut |p| entries.visit(p));
+                    }
                 }
                 (entries.count, entries.truncated)
             };
@@ -520,6 +526,54 @@ mod tests {
         assert!(entries.truncated);
         assert_eq!(entries.seen.len(), MAX_TESTDATA);
         assert_eq!(entries.count, MAX_TESTDATA + 10);
+        // A retained path visited again after the cap is not counted twice.
+        entries.visit(Path::new("/t/f1"));
+        assert_eq!(entries.count, MAX_TESTDATA + 10);
+    }
+
+    #[test]
+    fn test_inputs_does_not_recount_retained_testdata_on_retry() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        std::fs::write(root.join("go.mod"), "module example.com/large\n\ngo 1.22\n").unwrap();
+        let test = root.join("main_test.go");
+        std::fs::write(&test, "package main\n").unwrap();
+        let td = root.join("testdata");
+        std::fs::create_dir_all(&td).unwrap();
+        for i in 0..=MAX_TESTDATA {
+            std::fs::write(td.join(format!("f{i}")), []).unwrap();
+        }
+        // An empty chain past MAX_DEPTH makes the bounded walk incomplete,
+        // which triggers the real-tree retry.
+        let mut deep = td.join("deep");
+        for _ in 0..65 {
+            deep = deep.join("deep");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+
+        let inputs = GoTest.load(&root.join("go.mod"));
+        let src = fsx::read(&test).unwrap();
+        let ti = GoTest.test_inputs(&inputs.projects[0], &test, &src, &SimpleResolver::default());
+        let testdata = ti
+            .entries
+            .iter()
+            .filter(|e| e.role == InputRole::TestData)
+            .count();
+        assert_eq!(testdata, MAX_TESTDATA);
+        let detail = ti
+            .uncertainties
+            .iter()
+            .find(|u| u.kind == UncertaintyKind::PatternTooBroad)
+            .map(|u| u.detail.as_str())
+            .unwrap();
+        assert!(
+            detail.contains(&format!("{} files", MAX_TESTDATA + 1)),
+            "{detail}"
+        );
+        assert!(
+            !detail.contains(&format!("{} files", 2 * MAX_TESTDATA + 2)),
+            "{detail}"
+        );
     }
 
     #[test]

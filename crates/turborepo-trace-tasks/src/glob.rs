@@ -225,68 +225,119 @@ fn match_one(pattern: &[u8], s: &[u8]) -> bool {
 /// How many leading segments of `pattern` can be matched by `rel` as a prefix
 /// of some descendant path (higher is more specific). `None` when `rel` is
 /// incompatible with the pattern's anchored prefix.
+///
+/// Compatibility is decided by the glob's full byte-level automaton
+/// ([`GlobMatcher`]), so `**` crossing directory boundaries matches with the
+/// same semantics as [`matches`].
 pub fn prefix_rank(pattern: &str, rel: &str) -> Option<usize> {
-    expand_braces(pattern)
-        .iter()
-        .filter_map(|pat| prefix_rank_one(pat.strip_prefix("./").unwrap_or(pat), rel))
-        .max()
+    GlobMatcher::new(pattern).prefix_rank(rel)
 }
 
-/// The reachable segment states of `pattern` after `rel`, encoded as a bitset
-/// per brace alternative (least-significant bit first, alternatives in
-/// expansion order). Two paths with equal states match the same descendants.
+/// The full glob automaton's state after `rel`, encoded as words of bits.
+/// Two paths with equal states match the same descendants.
 pub fn prefix_state(pattern: &str, rel: &str) -> Vec<u64> {
-    let mut out = Vec::new();
-    for pat in expand_braces(pattern) {
-        let pat = pat.strip_prefix("./").unwrap_or(&pat);
-        let states = prefix_state_one(pat, rel);
-        let mut words = vec![0u64; states.len().div_ceil(64)];
-        for (i, &state) in states.iter().enumerate() {
-            if state {
-                words[i / 64] |= 1u64 << (i % 64);
-            }
-        }
-        out.extend(words);
+    GlobMatcher::new(pattern).prefix_state(rel)
+}
+
+/// A compiled task glob's byte-level automaton over a path prefix.
+#[derive(Clone, Debug)]
+pub(crate) struct GlobMatcher {
+    alternatives: Vec<Vec<Tok>>,
+}
+
+impl GlobMatcher {
+    pub(crate) fn new(pattern: &str) -> Self {
+        let alternatives = expand_braces(pattern)
+            .into_iter()
+            .map(|p| compile(p.strip_prefix("./").unwrap_or(&p).as_bytes()))
+            .collect();
+        Self { alternatives }
     }
-    out
+
+    pub(crate) fn eval(&self, path: &str) -> (Option<usize>, Vec<u64>) {
+        let path = path.strip_prefix("./").unwrap_or(path);
+        let mut rank = None;
+        let mut state = Vec::new();
+        for toks in &self.alternatives {
+            let states = token_states(toks, path.as_bytes());
+            if let Some(r) = states.iter().rposition(|&x| x) {
+                rank = Some(rank.map_or(r, |cur: usize| cur.max(r)));
+            }
+            let mut words = vec![0u64; states.len().div_ceil(64)];
+            for (i, &s) in states.iter().enumerate() {
+                if s {
+                    words[i / 64] |= 1u64 << (i % 64);
+                }
+            }
+            state.extend(words);
+        }
+        (rank, state)
+    }
+
+    pub(crate) fn prefix_rank(&self, path: &str) -> Option<usize> {
+        self.eval(path).0
+    }
+
+    pub(crate) fn prefix_state(&self, path: &str) -> Vec<u64> {
+        self.eval(path).1
+    }
 }
 
-fn prefix_rank_one(pattern: &str, rel: &str) -> Option<usize> {
-    prefix_state_one(pattern, rel).iter().rposition(|&x| x)
-}
-
-fn prefix_state_one(pattern: &str, rel: &str) -> Vec<bool> {
-    let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let rel: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-    let n = pat.len();
+fn token_states(toks: &[Tok], input: &[u8]) -> Vec<bool> {
+    let n = toks.len();
     let mut states = vec![false; n + 1];
     states[0] = true;
-    let close = |states: &mut Vec<bool>| {
-        let mut i = 0;
-        while i < n {
-            if states[i] && pat[i] == "**" {
-                states[i + 1] = true;
-            }
-            i += 1;
-        }
-    };
-    close(&mut states);
-    for seg in rel {
+    close(toks, &mut states);
+    for &byte in input {
         let mut next = vec![false; n + 1];
-        for j in 0..=n {
+        for j in 0..n {
             if !states[j] {
                 continue;
             }
-            if j < n && pat[j] == "**" {
-                next[j] = true;
-            } else if j < n && matches(pat[j], seg) {
-                next[j + 1] = true;
+            match &toks[j] {
+                Tok::Byte(b) => {
+                    if *b == byte {
+                        next[j + 1] = true;
+                    }
+                }
+                Tok::Any => {
+                    if byte != b'/' {
+                        next[j + 1] = true;
+                    }
+                }
+                Tok::Class(ranges, neg) => {
+                    if byte != b'/'
+                        && (ranges.iter().any(|(a, b)| (*a..=*b).contains(&byte)) != *neg)
+                    {
+                        next[j + 1] = true;
+                    }
+                }
+                Tok::Star => {
+                    if byte != b'/' {
+                        next[j] = true;
+                    }
+                }
+                Tok::DoubleStar => next[j] = true,
+                Tok::DirsSlash => {
+                    next[j] = true;
+                    if byte == b'/' {
+                        next[j + 1] = true;
+                    }
+                }
             }
         }
-        close(&mut next);
+        close(toks, &mut next);
         states = next;
     }
     states
+}
+
+fn close(toks: &[Tok], states: &mut [bool]) {
+    for j in 0..toks.len() {
+        if states[j] && matches!(toks[j], Tok::Star | Tok::DoubleStar | Tok::DirsSlash) {
+            states[j + 1] = true;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -313,5 +364,26 @@ mod tests {
         assert_eq!(split_static_prefix("**/*.ts"), ("", "**/*.ts"));
         assert_eq!(split_static_prefix("src/index.ts"), ("src/index.ts", ""));
         assert_eq!(split_static_prefix("./src/*"), ("src", "*"));
+    }
+
+    #[test]
+    fn globstar_prefix_state_uses_full_glob_semantics() {
+        let matcher = GlobMatcher::new("packages/**third/**");
+        assert!(matcher.prefix_rank("packages/b").is_some());
+        assert!(matcher.prefix_rank("packages/b/third").is_some());
+        assert_ne!(
+            matcher.prefix_state("packages/b"),
+            matcher.prefix_state("packages/b/third")
+        );
+        assert!(matches(
+            "packages/**third/**",
+            "packages/b/third/next/package.json"
+        ));
+        // A path that cannot extend to a match stays incompatible.
+        assert!(
+            GlobMatcher::new("packages/a/**")
+                .prefix_rank("packages/b")
+                .is_none()
+        );
     }
 }
