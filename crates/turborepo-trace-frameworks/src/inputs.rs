@@ -746,6 +746,9 @@ pub struct DiscoveryMatcher<'a> {
     d: &'a TestDiscovery,
     include: Vec<CompiledPattern>,
     exclude: Vec<CompiledPattern>,
+    /// Representative filenames that include patterns can match, for judging
+    /// whether a regex exclusion can reach files below a directory.
+    probes: Vec<String>,
     /// The repository root ([`DiscoveryMatcher::rooted`]).
     repo: Option<PathBuf>,
 }
@@ -757,6 +760,7 @@ impl TestDiscovery {
             d: self,
             include: self.include.iter().map(CompiledPattern::new).collect(),
             exclude: self.exclude.iter().map(CompiledPattern::new).collect(),
+            probes: include_probes(self),
             repo: None,
         }
     }
@@ -798,6 +802,105 @@ impl TestDiscovery {
         out.dedup();
         out
     }
+
+    /// Whether any file below the roots is a test, using the same bounded walk
+    /// and include-aware recovery as [`TestDiscovery::enumerate`].
+    pub(crate) fn any_test(&self) -> bool {
+        let m = self.matcher();
+        for r in &self.roots {
+            let found = std::cell::Cell::new(false);
+            let mut visit = |p: &Path| {
+                if m.is_test(p) {
+                    found.set(true);
+                }
+            };
+            if !crate::fsx::walk_files(r, &mut visit) {
+                for index in 0..self.include.len() {
+                    let alternatives: Vec<Option<String>> = match &self.include[index] {
+                        TestPattern::Glob(glob) => crate::pattern::expand_braces(glob.as_str())
+                            .into_iter()
+                            .map(Some)
+                            .collect(),
+                        TestPattern::Regex(_) => vec![None],
+                    };
+                    for alt in alternatives {
+                        crate::fsx::walk_files_dedup(
+                            r,
+                            &mut |d| m.excludes_below(d),
+                            &mut |d| m.include_rank_alt(index, alt.as_deref(), d),
+                            &mut visit,
+                        );
+                        if found.get() {
+                            return true;
+                        }
+                    }
+                }
+            }
+            if found.get() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn include_probes(d: &TestDiscovery) -> Vec<String> {
+    let mut out = Vec::new();
+    for pat in &d.include {
+        if let TestPattern::Glob(glob) = pat {
+            for alt in crate::pattern::expand_braces(glob.as_str()) {
+                let seg = alt.rsplit('/').next().unwrap_or(&alt);
+                if let Some(sample) = glob_segment_sample(seg) {
+                    out.push(sample);
+                }
+            }
+        }
+    }
+    for ext in &d.extensions {
+        out.push(format!("x.{ext}"));
+    }
+    out.push("x".to_string());
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn glob_segment_sample(segment: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = segment.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' | '?' => out.push('x'),
+            '[' => {
+                let mut class: Vec<char> = Vec::new();
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == ']' {
+                        closed = true;
+                        break;
+                    }
+                    class.push(c);
+                }
+                if !closed {
+                    return None;
+                }
+                let pick = class
+                    .iter()
+                    .copied()
+                    .find(|c| *c != '!' && *c != '^' && *c != '-' && *c != ']')
+                    .unwrap_or('x');
+                out.push(pick);
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    out.push(next);
+                }
+            }
+            '(' | ')' | '|' | '{' | '}' | '!' | '+' | '@' => return None,
+            _ => out.push(c),
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 impl DiscoveryMatcher<'_> {
@@ -895,7 +998,10 @@ impl DiscoveryMatcher<'_> {
                     }
                     false
                 }
-                TestPattern::Regex(_) => p.matches(&format!("{subject}/x")),
+                TestPattern::Regex(_) => self
+                    .probes
+                    .iter()
+                    .any(|probe| p.matches(&format!("{subject}/{probe}"))),
             }
         });
         Some(rank.saturating_mul(2) + usize::from(!excluded))
@@ -1485,6 +1591,84 @@ mod tests {
                 .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
             "{tests:?}"
         );
+    }
+
+    #[test]
+    fn enumerate_keeps_third_alias_with_file_regex_exclusions() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/foo.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob("**/*.test.ts".into())],
+            exclude: vec![
+                TestPattern::Regex(JsRegex::new("/a/", "")),
+                TestPattern::Regex(JsRegex::new(r"a[0-5]/.*\.test\.ts$", "")),
+            ],
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        let tests = crate::fsx::with_fs(&fs, || d.enumerate());
+        assert!(
+            tests
+                .iter()
+                .any(|p| p == &root.join("src/b/third/next/next/next/next/next/foo.test.ts")),
+            "{tests:?}"
+        );
+    }
+
+    #[test]
+    fn any_test_uses_include_aware_alias_recovery() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().canonicalize().unwrap();
+        for d in ["src", "shared", "d0", "d1", "d2", "d3", "d4", "d5"] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join("d5/custom.custom.ts"), "test").unwrap();
+        std::fs::write(root.join("src/control.test.ts"), "test").unwrap();
+        for alias in ["a", "b"] {
+            turborepo_trace_core::os::symlink("../shared", root.join(format!("src/{alias}")))
+                .unwrap();
+        }
+        for sibling in ["a0", "a1", "a2", "a3", "a4", "a5", "third"] {
+            turborepo_trace_core::os::symlink("../d0", root.join("shared").join(sibling)).unwrap();
+        }
+        for i in 0..5 {
+            turborepo_trace_core::os::symlink(
+                format!("../d{}", i + 1),
+                root.join(format!("d{i}/next")),
+            )
+            .unwrap();
+        }
+        let d = TestDiscovery {
+            roots: vec![root.join("src")],
+            glob_base: Some(root.clone()),
+            extensions: vec!["ts".into()],
+            include: vec![TestPattern::Glob("**/b/third/**/*.custom.ts".into())],
+            absolute: true,
+            ..TestDiscovery::default()
+        };
+        let fs = std::sync::Arc::new(turborepo_trace_core::fs::DirCache::new());
+        assert!(crate::fsx::with_fs(&fs, || d.any_test()));
     }
 
     #[test]

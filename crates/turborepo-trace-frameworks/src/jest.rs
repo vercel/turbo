@@ -546,18 +546,7 @@ fn fallback_discovery(d: &TestDiscovery, root: &Path) -> TestDiscovery {
 
 /// Whether `d` matches a file below its roots.
 fn finds_a_test(d: &TestDiscovery) -> bool {
-    let m = d.matcher();
-    let mut found = false;
-    for r in &d.roots {
-        if found {
-            break;
-        }
-        let mut visit = |p: &Path| found = found || m.is_test(p);
-        if !fsx::walk_files(r, &mut visit) {
-            fsx::walk_real_files(r, &mut visit);
-        }
-    }
-    found
+    d.any_test()
 }
 
 /// The directories, extensions and patterns of the discovery that the config
