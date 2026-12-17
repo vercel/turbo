@@ -810,7 +810,11 @@ impl DiscoveryMatcher<'_> {
         let raw = path.as_os_str().as_bytes();
         let cut = self.local_offset(path).min(raw.len());
         let above = String::from_utf8_lossy(&raw[..cut]);
-        let abs = format!("{above}{}", String::from_utf8_lossy(&raw[cut..]));
+        let abs = turborepo_trace_core::fs::graph_path(Path::new(&format!(
+            "{above}{}",
+            String::from_utf8_lossy(&raw[cut..])
+        )))
+        .into_owned();
         // An installed package: for jest by the whole path (its file map leaves out a
         // checkout below a `node_modules` directory), for every other runner by the
         // part of the path that is the repository's.
@@ -829,7 +833,7 @@ impl DiscoveryMatcher<'_> {
             .glob_base
             .as_ref()
             .and_then(|b| path.strip_prefix(b).ok())
-            .map(|r| r.to_string_lossy().into_owned());
+            .map(|r| turborepo_trace_core::fs::graph_path(r).into_owned());
         Some((abs, rel))
     }
 
@@ -860,13 +864,13 @@ impl DiscoveryMatcher<'_> {
         if !self.d.roots.iter().any(|r| path.starts_with(r)) {
             return false;
         }
-        let abs = path.to_string_lossy();
+        let abs = turborepo_trace_core::fs::graph_path(path);
         let rel = self
             .d
             .glob_base
             .as_ref()
             .and_then(|b| path.strip_prefix(b).ok())
-            .map(|r| r.to_string_lossy().into_owned());
+            .map(|r| turborepo_trace_core::fs::graph_path(r).into_owned());
         self.exclude.iter().any(|p| match (p.is_glob(), &rel) {
             (true, Some(r)) => p.matches(r),
             _ => p.matches(&abs),

@@ -8,8 +8,8 @@
 //! parameter is a *hole*, and every operation with a hole among its operands is
 //! recorded as a node of an expression DAG instead of being evaluated:
 //!
-//! - a property or an element of a hole ([`Sym::Field`], [`Sym::Elem`],
-//!   [`Sym::AnyField`]);
+//! - a property, an element or an array read of a hole ([`Sym::Field`],
+//!   [`Sym::Elem`], [`Sym::AsArray`], [`Sym::AnyField`]);
 //! - `+` / template literals ([`Sym::Concat`]) and the path builtins
 //!   ([`Sym::Apply`]);
 //! - a call of a hole or of an imported binding ([`Sym::Call`]);
@@ -88,6 +88,9 @@ pub(crate) enum Sym<'a> {
     Param { func: u32, index: u32 },
     /// `base.name`.
     Field(u32, Box<str>),
+    /// `base` as the receiver of an array method (`xs.map(f)`: only an array
+    /// has such a method, and what it hands out are its elements).
+    AsArray(u32),
     /// Any element of `base`.
     Elem(u32),
     /// Any property of `base`.
@@ -120,20 +123,16 @@ pub(crate) enum Sym<'a> {
 pub(crate) enum ReachStep {
     /// `.name`.
     Field(Box<str>),
+    /// The receiver of an array method: an array is itself, a string or a plain
+    /// object nothing.
+    AsArray,
+    /// An element as an array method hands it out: only an array has any.
+    ArrayElem,
     /// Any element.
     Elem,
     /// Any property.
     Any,
 }
-
-/// The pseudo-property that stands for "as the receiver of an array method": an
-/// array is itself, a string or a plain object nothing.
-pub(crate) const AS_ARRAY: &str = "\u{0}array";
-
-/// The pseudo-property that stands for "an element, as an array method hands it
-/// out" (`AS_ARRAY` followed by an element read, as one step of a
-/// [`Sym::Reach`]).
-pub(crate) const ARRAY_ELEMENT: &str = "\u{0}array[]";
 
 /// The nodes of one file.
 #[derive(Default)]
@@ -289,6 +288,15 @@ impl<'a> Engine<'a, '_> {
         }
     }
 
+    /// The unknown leaf `j` as the receiver of an array method
+    /// ([`Sym::AsArray`]).
+    fn derived_as_array(&mut self, j: &JsVal, span: Span) -> V<'a> {
+        match self.sym_step(j, Sym::AsArray, span) {
+            Some(v) => v,
+            None => self.derived(j, span),
+        }
+    }
+
     /// Any element of the unknown leaf `j`.
     pub(super) fn derived_elem(&mut self, j: &JsVal, span: Span) -> V<'a> {
         match self.sym_step(j, Sym::Elem, span) {
@@ -392,7 +400,7 @@ impl<'a> Engine<'a, '_> {
     }
 
     /// In symbolic mode, the nodes of `recv` as receivers of an array method
-    /// ([`AS_ARRAY`]).
+    /// ([`Sym::AsArray`]).
     pub(super) fn sym_as_array(&mut self, recv: V<'a>, span: Span) -> V<'a> {
         if self.sym.is_none() {
             return recv;
@@ -401,7 +409,7 @@ impl<'a> Engine<'a, '_> {
         let mut out = Vec::with_capacity(leaves.len());
         for l in leaves {
             out.push(match &l {
-                V::Js(j) if sym_of(j).is_some() => self.derived_member(j, AS_ARRAY, span),
+                V::Js(j) if sym_of(j).is_some() => self.derived_as_array(j, span),
                 _ => l,
             });
         }
@@ -424,12 +432,16 @@ impl<'a> Engine<'a, '_> {
                     add(ReachStep::Field(n.clone()));
                     id = *b;
                 }
+                Some(Sym::AsArray(b)) => {
+                    add(ReachStep::AsArray);
+                    id = *b;
+                }
                 Some(Sym::Elem(b)) => {
                     // An element handed out by an array method is one step: only an
                     // array has it.
                     match self.sym_node(*b) {
-                        Some(Sym::Field(bb, n)) if &**n == AS_ARRAY => {
-                            add(ReachStep::Field(ARRAY_ELEMENT.into()));
+                        Some(Sym::AsArray(bb)) => {
+                            add(ReachStep::ArrayElem);
                             id = *bb;
                         }
                         _ => {

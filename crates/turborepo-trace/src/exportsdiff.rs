@@ -217,13 +217,17 @@ fn pattern_wins(a: &str, b: &str) -> bool {
     (base(a), a.len()) > (base(b), b.len())
 }
 
-/// The key that answers `request` and the text its `*` matched: the exact key,
-/// else the best pattern (a legacy `./dir/` key counts as `./dir/*`).
-fn best_key<'a>(keys: impl Iterator<Item = &'a str>, request: &str) -> Option<(&'a str, String)> {
+/// The key that answers `request` and the text its `*` matched: the exact key
+/// (with `None`: its targets are taken as written), else the best pattern (a
+/// legacy `./dir/` key counts as `./dir/*`).
+fn best_key<'a>(
+    keys: impl Iterator<Item = &'a str>,
+    request: &str,
+) -> Option<(&'a str, Option<String>)> {
     let mut best: Option<(&'a str, String, String)> = None;
     for key in keys {
         if key == request && !key.contains('*') && !key.ends_with('/') {
-            return Some((key, String::new()));
+            return Some((key, None));
         }
         let pattern = if key.ends_with('/') {
             format!("{key}*")
@@ -246,7 +250,7 @@ fn best_key<'a>(keys: impl Iterator<Item = &'a str>, request: &str) -> Option<(&
             best = Some((key, matched, pattern));
         }
     }
-    best.map(|(k, m, _)| (k, m))
+    best.map(|(k, m, _)| (k, Some(m)))
 }
 
 /// `tree` with `*` replaced by `matched` in every target.
@@ -277,11 +281,15 @@ fn runtime_view(tree: &Json) -> Json {
     }
 }
 
-/// The target tree a map gives `request`, with the pattern match substituted.
+/// The target tree a map gives `request`, with the pattern match substituted
+/// (an exact key's targets are taken as written: a literal `*` stays).
 fn lookup(map: &[(String, Json)], request: &str) -> Option<Json> {
     let (key, matched) = best_key(map.iter().map(|(k, _)| k.as_str()), request)?;
     let tree = map.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)?;
-    Some(substitute(tree, &matched))
+    Some(match matched {
+        Some(matched) => substitute(tree, &matched),
+        None => tree.clone(),
+    })
 }
 
 /// What each `typesVersions` range maps `request` (a subpath without `./`) to.
@@ -365,6 +373,58 @@ pub fn request_changed(old: &Json, new: &Json, request: &str) -> Result<Outcome,
         out.types |= tv(old)? != tv(new)?;
     }
     Ok(out)
+}
+
+/// Whether the manifests `old` and `new` give a runtime resolver a different
+/// target for any request: the runtime views of `exports` and `imports` plus
+/// the runtime entry fields. Type-only fields and `types` conditions do not
+/// count. Shapes outside the model are reported as [`Shape`], so callers keep
+/// the whole-file treatment.
+pub fn runtime_changed(old: &Json, new: &Json) -> Result<bool, Shape> {
+    match (old.get("exports"), new.get("exports")) {
+        (None, None) => {}
+        (Some(a), Some(b)) => {
+            let (a, b) = (subpath_map(a)?, subpath_map(b)?);
+            if runtime_view(&Json::Obj(a)) != runtime_view(&Json::Obj(b)) {
+                return Ok(true);
+            }
+        }
+        _ => {
+            return Err(Shape(
+                "`exports` exists at one revision only: every request of the package changes \
+                 meaning"
+                    .into(),
+            ));
+        }
+    }
+    match (old.get("imports"), new.get("imports")) {
+        (None, None) => {}
+        (Some(a), Some(b)) => {
+            let (a, b) = (imports_map(a)?, imports_map(b)?);
+            if runtime_view(&Json::Obj(a)) != runtime_view(&Json::Obj(b)) {
+                return Ok(true);
+            }
+        }
+        _ => {
+            return Err(Shape(
+                "`imports` exists at one revision only: every request of the package changes \
+                 meaning"
+                    .into(),
+            ));
+        }
+    }
+    for f in ["main", "module"] {
+        let (a, b) = (old.get(f), new.get(f));
+        if a != b {
+            if !matches!(a, None | Some(Json::Str(_))) || !matches!(b, None | Some(Json::Str(_))) {
+                return Err(Shape(format!("`{f}` is not a path")));
+            }
+            return Ok(true);
+        }
+    }
+    // A string names the browser entry point; an object remaps files. Both
+    // decide what a runtime loader gets.
+    Ok(old.get("browser") != new.get("browser"))
 }
 
 /// Whether any of [`FIELDS`] differs between the two manifests, as written (key
@@ -461,13 +521,34 @@ mod tests {
         );
         assert_eq!(
             best_key(["./*", "./a/*"].into_iter(), "./a/b").unwrap(),
-            ("./a/*", "b".to_owned())
+            ("./a/*", Some("b".to_owned()))
         );
         assert_eq!(
             best_key(["./dir/"].into_iter(), "./dir/x").unwrap(),
-            ("./dir/", "x".to_owned())
+            ("./dir/", Some("x".to_owned()))
         );
+        assert_eq!(best_key(["./a"].into_iter(), "./a").unwrap(), ("./a", None));
         assert!(best_key(["./a/*"].into_iter(), "./a/").is_none());
+    }
+
+    #[test]
+    fn exact_key_targets_keep_literal_asterisks() {
+        // A `*` in the target of an exact key is part of the path, not a
+        // placeholder: adding one changes what the request resolves to.
+        let old = r#"{"exports":{"./a":"./src/a.js"}}"#;
+        let new = r#"{"exports":{"./a":"./src/a*.js"}}"#;
+        assert_eq!(changed(old, new, "./a"), Ok(BOTH));
+        assert_eq!(changed(new, old, "./a"), Ok(BOTH));
+        assert_eq!(changed(new, new, "./a"), Ok(SAME));
+        let old = r##"{"imports":{"#a":"./src/a.js"}}"##;
+        let new = r##"{"imports":{"#a":"./src/a*.js"}}"##;
+        assert_eq!(changed(old, new, "#a"), Ok(BOTH));
+        assert_eq!(changed(new, old, "#a"), Ok(BOTH));
+        assert_eq!(changed(new, new, "#a"), Ok(SAME));
+        // A pattern still substitutes the text it captured.
+        let old = r#"{"exports":{"./a*":"./src/a*"}}"#;
+        let new = r#"{"exports":{"./a*":"./src/a.js"}}"#;
+        assert_eq!(changed(old, new, "./ab"), Ok(BOTH));
     }
 
     #[test]
@@ -608,6 +689,29 @@ mod tests {
             changed(r#"{"exports":null}"#, r#"{"exports":null}"#, "."),
             Ok(SAME)
         );
+    }
+
+    #[test]
+    fn runtime_changed_ignores_type_only_fields() {
+        let old = Json::parse_object(
+            r#"{"exports":{".":{"types":"./a.d.ts","default":"./a.js"}},"main":"./a.js"}"#,
+        )
+        .unwrap();
+        let nested_types = Json::parse_object(
+            r#"{"exports":{".":{"types":"./b.d.ts","default":"./a.js"}},"main":"./a.js"}"#,
+        )
+        .unwrap();
+        let top_level_types = Json::parse_object(
+            r#"{"exports":{".":{"types":"./a.d.ts","default":"./a.js"}},"main":"./a.js","types":"./b.d.ts"}"#,
+        )
+        .unwrap();
+        let runtime = Json::parse_object(
+            r#"{"exports":{".":{"types":"./a.d.ts","default":"./b.js"}},"main":"./a.js"}"#,
+        )
+        .unwrap();
+        assert_eq!(runtime_changed(&old, &nested_types), Ok(false));
+        assert_eq!(runtime_changed(&old, &top_level_types), Ok(false));
+        assert_eq!(runtime_changed(&old, &runtime), Ok(true));
     }
 
     #[test]

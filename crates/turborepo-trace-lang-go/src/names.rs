@@ -336,12 +336,18 @@ struct Group {
 }
 
 /// The variables that hold the caller file: the second target of every
-/// `pc, file, line, ok := runtime.Caller(…)`, with the token (an index into the
-/// significant tokens `sig`) where it is declared and the token of that
-/// `Caller`.
-fn caller_files<'s>(src: &'s [u8], toks: &[Tok], sig: &[usize]) -> Vec<(&'s [u8], usize, usize)> {
+/// `pc, file, line, ok := runtime.Caller(…)`, indexed by variable name,
+/// declaration token, and `Caller` token (indices into `sig`).
+#[derive(Default)]
+struct CallerFiles<'s> {
+    names: std::collections::HashSet<&'s [u8]>,
+    decls: std::collections::HashSet<usize>,
+    callers: std::collections::HashSet<usize>,
+}
+
+fn caller_files<'s>(src: &'s [u8], toks: &[Tok], sig: &[usize]) -> CallerFiles<'s> {
     let tok = |k: usize| toks[sig[k]];
-    let mut out = Vec::new();
+    let mut out = CallerFiles::default();
     for k in 3..sig.len() {
         if !(tok(k).is_ident(src, b"Caller")
             && tok(k - 1).is_punct(src, b'.')
@@ -369,7 +375,9 @@ fn caller_files<'s>(src: &'s [u8], toks: &[Tok], sig: &[usize]) -> Vec<(&'s [u8]
         if let Some(&file) = targets.get(1)
             && tok(file).text(src) != b"_"
         {
-            out.push((tok(file).text(src), file, k));
+            out.names.insert(tok(file).text(src));
+            out.decls.insert(file);
+            out.callers.insert(k);
         }
     }
     out
@@ -389,7 +397,7 @@ fn location_literal(
     toks: &[Tok],
     sig: &[usize],
     open: usize,
-    files: &[(&[u8], usize, usize)],
+    files: &CallerFiles<'_>,
 ) -> Option<usize> {
     let tok = |k: usize| sig.get(k).map(|&i| toks[i]);
     let punct = |k: usize, c: u8| tok(k).is_some_and(|t| t.is_punct(src, c));
@@ -400,7 +408,7 @@ fn location_literal(
         && word(open + 3, b"Dir")
         && punct(open + 4, b'(')
         && tok(open + 5)
-            .is_some_and(|t| t.kind == Kind::Ident && files.iter().any(|f| f.0 == t.text(src)))
+            .is_some_and(|t| t.kind == Kind::Ident && files.names.contains(t.text(src)))
         && punct(open + 6, b')'))
     {
         return None;
@@ -506,7 +514,7 @@ fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
     let files = if memchr::memmem::find(src, b"runtime.Caller").is_some() {
         caller_files(src, &toks, &sig)
     } else {
-        Vec::new()
+        CallerFiles::default()
     };
     // The closing parenthesis of the literal location path the scan is inside of.
     let mut literal_until: Option<usize> = None;
@@ -561,7 +569,7 @@ fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
                         && roots
                             .as_ref()
                             .is_some_and(|r| r.call_below_temp(src, &toks, sig[k]));
-                    if name == b"Join" && !in_literal && !files.is_empty() {
+                    if name == b"Join" && !in_literal && !files.names.is_empty() {
                         literal_until = location_literal(src, &toks, &sig, here, &files);
                     }
                     groups.push(Group {
@@ -606,7 +614,7 @@ fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
                 let name = t.text(src);
                 match name {
                     // A call whose file is not bound to a variable is the use itself.
-                    b"Caller" if after(b"runtime") && !files.iter().any(|f| f.2 == here) => {
+                    b"Caller" if after(b"runtime") && !files.callers.contains(&here) => {
                         out.location.get_or_insert(line);
                     }
                     b"Getwd" if after(b"os") => {
@@ -633,8 +641,8 @@ fn scan(src: &[u8], followed: Option<&Followed>) -> Strings {
                     // A use of the caller file outside a literal path from it (and not its
                     // declaration, a field or a method of that name).
                     _ if !in_literal
-                        && files.iter().any(|f| f.0 == name)
-                        && !files.iter().any(|f| f.1 == here)
+                        && files.names.contains(name)
+                        && !files.decls.contains(&here)
                         && !prev(1).is_some_and(|p| p.is_punct(src, b'.')) =>
                     {
                         out.location.get_or_insert(line);

@@ -13,6 +13,7 @@ mod affected_alias;
 mod affected_anchors;
 mod affected_barrels;
 mod affected_base;
+mod affected_cargo;
 mod affected_changed_exports;
 mod affected_configs;
 mod affected_cwd_frameworks;
