@@ -218,8 +218,8 @@ impl TaskSource for Nx {
             return Vec::new();
         }
         // Project files of this package (its own root and non-package subdirectories).
-        let mut dirs: Vec<PathBuf> = cx
-            .find_files(4, &|n| n == "project.json")
+        let (found, incomplete) = cx.find_files_capped(4, &|n| n == "project.json");
+        let mut dirs: Vec<PathBuf> = found
             .into_iter()
             .filter_map(|p| p.parent().map(Path::to_path_buf))
             .collect();
@@ -246,7 +246,31 @@ impl TaskSource for Nx {
             }
         }
         crate::sources::gha::script::sanitize_lines(&mut out);
+        if incomplete {
+            note_incomplete_discovery(cx, &mut out);
+        }
         out
+    }
+}
+
+/// A stopped project walk may have missed a `project.json`. The package
+/// directory covers it. With no task yet, one discovery task carries the signal
+/// so the package is still selected.
+fn note_incomplete_discovery(cx: &SourceCx<'_>, out: &mut Vec<DiscoveredTask>) {
+    if out.is_empty() {
+        out.push(DiscoveredTask::new(
+            target_id(&cx.workspace.rel(&cx.package.dir), ".discovery"),
+            ".discovery",
+            cx.package.dir.clone(),
+        ));
+    }
+    for task in out {
+        task.spec.uncertain(
+            UncertaintyKind::ParseIncomplete,
+            "nx project discovery incomplete",
+        );
+        task.spec
+            .membership(cx.package.dir.clone(), "**", "nx discovery incomplete");
     }
 }
 
@@ -1415,6 +1439,56 @@ mod tests {
             covers_project(spec),
             "declared tail dropped: {:?}",
             spec.uncertainties
+        );
+    }
+
+    #[test]
+    fn incomplete_project_discovery_widens_the_package() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("nx.json"), "{}").unwrap();
+        std::fs::write(
+            root.join("project.json"),
+            r#"{"name":"web","targets":{"build":{"executor":"nx:noop"}}}"#,
+        )
+        .unwrap();
+        let ws = crate::sources::Workspace::from_roots(root, ["."]);
+        let cx = SourceCx {
+            workspace: &ws,
+            package: &ws.packages[0],
+        };
+        let found = Nx.discover(&cx);
+        assert!(
+            found.iter().all(|t| {
+                t.spec
+                    .uncertainties
+                    .iter()
+                    .all(|u| u.kind != UncertaintyKind::ParseIncomplete)
+            }),
+            "{:?}",
+            found[0].spec.uncertainties
+        );
+
+        for i in 0..super::super::MAX_DISCOVERY_DIRS {
+            std::fs::create_dir(root.join(format!("d{i:04}"))).unwrap();
+        }
+        let capped = Nx.discover(&cx);
+        assert!(
+            capped.iter().any(|t| {
+                t.spec.uncertainties.iter().any(|u| {
+                    u.kind == UncertaintyKind::ParseIncomplete
+                        && u.detail.contains("nx project discovery incomplete")
+                }) && t
+                    .spec
+                    .memberships
+                    .iter()
+                    .any(|m| m.dir == ws.packages[0].dir && m.pattern == "**")
+            }),
+            "{:?}",
+            capped
+                .iter()
+                .map(|t| &t.spec.uncertainties)
+                .collect::<Vec<_>>()
         );
     }
 }

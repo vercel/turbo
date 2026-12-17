@@ -886,7 +886,7 @@ impl TaskSource for MakeSource {
                         if walk_incomplete {
                             t.spec.uncertain(
                                 UncertaintyKind::ParseIncomplete,
-                                "make discovery walk exceeded its budget",
+                                "make discovery walk incomplete",
                             );
                             t.spec.membership(
                                 cx.package.dir.clone(),
@@ -908,7 +908,7 @@ impl TaskSource for MakeSource {
             );
             t.spec.uncertain(
                 UncertaintyKind::ParseIncomplete,
-                "make discovery walk exceeded its budget",
+                "make discovery walk incomplete",
             );
             t.spec
                 .membership(cx.package.dir.clone(), "**", "make discovery incomplete");

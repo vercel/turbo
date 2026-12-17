@@ -574,8 +574,6 @@ const MAX_DISCOVERY_FILES: usize = 20_000;
 
 #[derive(Default)]
 struct DiscoveryWalk {
-    dirs: usize,
-    files: usize,
     seen: HashSet<PathBuf>,
     incomplete: bool,
 }
@@ -621,15 +619,11 @@ impl SourceCx<'_> {
         walk: &mut DiscoveryWalk,
         out: &mut Vec<PathBuf>,
     ) {
-        if walk.incomplete {
-            return;
-        }
-        if !walk.seen.insert(fsx::normalize(dir)) {
-            return;
-        }
-        walk.dirs += 1;
-        if walk.dirs > MAX_DISCOVERY_DIRS {
+        if walk.seen.len() >= MAX_DISCOVERY_DIRS || out.len() >= MAX_DISCOVERY_FILES {
             walk.incomplete = true;
+            return;
+        }
+        if !walk.seen.insert(fsx::dir_identity(dir)) {
             return;
         }
         let Some(entries) = fsx::read_dir_links(dir) else {
@@ -638,8 +632,10 @@ impl SourceCx<'_> {
         for (p, is_dir, is_link) in entries {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if is_dir {
-                // A directory symlink is entered only through its canonical
-                // identity, and only once. Alias fan-out does not multiply visits.
+                // Alias fan-out is collapsed by canonical identity. Ownership stays
+                // lexical: a symlinked checkout root must not make an in-package
+                // directory look unowned. A link that leaves the repo, or lands in
+                // another package, is not followed, and the walk is incomplete.
                 if depth < max
                     && !fsx::skip_dir(name)
                     && name != "dist"
@@ -648,21 +644,26 @@ impl SourceCx<'_> {
                     && self.owns(&p)
                 {
                     if is_link {
-                        let canon = fsx::dir_identity(&p);
-                        if !self.owns(&canon) || walk.seen.contains(&fsx::normalize(&canon)) {
+                        let root = fsx::dir_identity(&self.workspace.root);
+                        let Some(target) = fsx::realpath(&p) else {
+                            walk.incomplete = true;
+                            continue;
+                        };
+                        if !target
+                            .strip_prefix(root)
+                            .is_ok_and(|rel| self.owns(&self.workspace.root.join(rel)))
+                        {
+                            walk.incomplete = true;
                             continue;
                         }
-                        self.find_in(&canon, depth + 1, max, pred, walk, out);
-                    } else {
-                        self.find_in(&p, depth + 1, max, pred, walk, out);
                     }
+                    self.find_in(&p, depth + 1, max, pred, walk, out);
                 }
             } else if pred(name) {
-                if walk.files >= MAX_DISCOVERY_FILES {
+                if out.len() >= MAX_DISCOVERY_FILES {
                     walk.incomplete = true;
                     return;
                 }
-                walk.files += 1;
                 out.push(p);
             }
         }
@@ -778,4 +779,87 @@ fn read_manifests(
             .flat_map(|(n, h)| h.join().unwrap_or_else(|_| vec![None; n]))
             .collect()
     })
+}
+
+#[cfg(all(test, unix))]
+mod discovery_walk_tests {
+    use std::{fs, os::unix::fs::symlink};
+
+    use super::{SourceCx, Workspace};
+
+    #[test]
+    fn linked_root_still_finds_files_under_an_in_package_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let real = base.join("real/repo/app/nested");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("marker.txt"), b"x").unwrap();
+        symlink(base.join("real"), base.join("link")).unwrap();
+        symlink("nested", base.join("link/repo/app/sub")).unwrap();
+        let root = base.join("link/repo");
+        let ws = Workspace::from_roots(&root, ["app"]);
+        let pkg = ws.packages.iter().find(|p| p.rel == "app").unwrap();
+        let cx = SourceCx {
+            workspace: &ws,
+            package: pkg,
+        };
+        let (files, incomplete) = cx.find_files_capped(4, &|n| n == "marker.txt");
+        assert!(
+            !incomplete,
+            "an in-package link behind a symlinked root is owned"
+        );
+        assert!(
+            files.iter().any(|p| p.ends_with("marker.txt")),
+            "lexical walk should still see the file, got {files:?}"
+        );
+    }
+
+    #[test]
+    fn cross_package_link_is_refused_and_incomplete() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("apps/a")).unwrap();
+        fs::create_dir_all(root.join("pkg")).unwrap();
+        fs::write(root.join("apps/a/local.txt"), b"a").unwrap();
+        fs::write(root.join("pkg/secret.txt"), b"s").unwrap();
+        symlink("../../pkg", root.join("apps/a/jump")).unwrap();
+        let ws = Workspace::from_roots(root, ["apps/a", "pkg"]);
+        let pkg = ws.packages.iter().find(|p| p.rel == "apps/a").unwrap();
+        let cx = SourceCx {
+            workspace: &ws,
+            package: pkg,
+        };
+        let (files, incomplete) = cx.find_files_capped(4, &|n| n.ends_with(".txt"));
+        assert!(incomplete, "refusing a cross-package link must widen");
+        assert!(files.iter().any(|p| p.ends_with("local.txt")));
+        assert!(
+            files.iter().all(|p| !p.ends_with("secret.txt")),
+            "another package's files must not be discovered here: {files:?}"
+        );
+    }
+
+    #[test]
+    fn link_outside_the_repo_is_not_followed() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let root = base.join("repo");
+        let outside = base.join("outside");
+        fs::create_dir_all(root.join("app")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("app/local.txt"), b"a").unwrap();
+        fs::write(outside.join("secret.txt"), b"s").unwrap();
+        symlink(&outside, root.join("app/out")).unwrap();
+        let ws = Workspace::from_roots(&root, ["app"]);
+        let pkg = ws.packages.iter().find(|p| p.rel == "app").unwrap();
+        let cx = SourceCx {
+            workspace: &ws,
+            package: pkg,
+        };
+        let (files, incomplete) = cx.find_files_capped(4, &|n| n.ends_with(".txt"));
+        assert!(incomplete);
+        assert!(
+            files.iter().all(|p| !p.ends_with("secret.txt")),
+            "{files:?}"
+        );
+    }
 }
