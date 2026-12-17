@@ -221,28 +221,29 @@ fn registries_enforce_the_declaration_limit() {
         "{duplicate:?}"
     );
 
-    let error = parse(json!({"registries": entries(MAX_REGISTRIES + 1)})).unwrap_err();
-    let Error::SetupInvalidRegistry {
-        reason,
-        span: Some(span),
-        text,
-    } = error
-    else {
-        panic!("expected a registry limit diagnostic: {error:?}");
+    let assert_limit_error = |error: Error| {
+        let Error::SetupInvalidRegistry {
+            reason,
+            span: Some(span),
+            text,
+        } = error
+        else {
+            panic!("expected a registry limit diagnostic: {error:?}");
+        };
+        assert_eq!(
+            reason,
+            format!("`setup.registries` declares at most {MAX_REGISTRIES} registries")
+        );
+        let labeled = &text.inner()[span.offset()..span.offset() + span.len()];
+        assert!(
+            labeled.contains(&format!("\"r{MAX_REGISTRIES}\"")),
+            "{labeled}"
+        );
     };
-    assert!(reason.contains(&MAX_REGISTRIES.to_string()), "{reason}");
-    let labeled = &text.inner()[span.offset()..span.offset() + span.len()];
-    assert!(
-        labeled.contains(&format!("\"r{MAX_REGISTRIES}\"")),
-        "{labeled}"
-    );
+
+    assert_limit_error(parse(json!({"registries": entries(MAX_REGISTRIES + 1)})).unwrap_err());
 
     let mut invalid_before_limit = entries(MAX_REGISTRIES + 1);
     invalid_before_limit[0] = json!({"name": "INVALID", "path": "tools/registry.yaml"});
-    let excess_first = parse(json!({"registries": invalid_before_limit})).unwrap_err();
-    assert!(
-        matches!(&excess_first, Error::SetupInvalidRegistry { reason, span: Some(_), .. }
-            if reason.contains(&MAX_REGISTRIES.to_string())),
-        "{excess_first:?}"
-    );
+    assert_limit_error(parse(json!({"registries": invalid_before_limit})).unwrap_err());
 }
