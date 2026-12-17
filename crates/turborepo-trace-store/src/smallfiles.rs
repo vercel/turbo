@@ -212,7 +212,9 @@ impl SmallFiles {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        crate::write_atomic(path, &out)
+        // Unlike shared graph outputs, manifest copies must be private from creation.
+        let dir = path.parent().unwrap_or(Path::new("."));
+        crate::persist_bytes(tempfile::NamedTempFile::new_in(dir)?, path, &out)
     }
 }
 
