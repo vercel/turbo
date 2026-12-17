@@ -54,9 +54,9 @@ pub struct Parsed {
     /// that keep a shell, such as `.ONESHELL`).
     pub final_cwd: PathBuf,
     /// Whether an expansion hit [`MAX_WORD`], [`MAX_EXPANSION`], or
-    /// [`MAX_RECOVERY_EXPANSION`]. Budget exhaustion drops later expansions
-    /// (including paths), so callers conservatively cover more than the
-    /// package directory.
+    /// [`MAX_RECOVERY_EXPANSION`], or the environment snapshot limit. Budget
+    /// exhaustion drops later expansions (including paths), so callers
+    /// conservatively cover more than the package directory.
     pub expansion_budget_exhausted: bool,
 }
 
@@ -167,8 +167,31 @@ struct ExpansionBudget {
     /// Bytes of expanded values written into redirection targets and
     /// assignment values so far ([`MAX_RECOVERY_EXPANSION`]).
     recovery_used: Cell<usize>,
+    snapshot_bytes: Cell<usize>,
     /// Whether any expansion limit was reached.
     exhausted: Cell<bool>,
+}
+
+impl ExpansionBudget {
+    /// Retained recovery state outlives the command. Charge both the strings
+    /// and the map entries before cloning, even for unexpanded literal values.
+    fn reserve_snapshot(&self, sizes: impl Iterator<Item = usize>) -> bool {
+        const LIMIT: usize = 4 * 1024 * 1024;
+        let mut used = self.snapshot_bytes.get();
+        if used > LIMIT {
+            return false;
+        }
+        for size in sizes {
+            used = used.saturating_add(size);
+            if used > LIMIT {
+                self.snapshot_bytes.set(used);
+                self.exhausted.set(true);
+                return false;
+            }
+        }
+        self.snapshot_bytes.set(used);
+        true
+    }
 }
 
 const MAX_NEST: usize = 64;
@@ -1391,18 +1414,39 @@ impl Parser {
             prog.rsplit('/').next().unwrap_or(""),
             "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash"
         );
-        if c.argv.iter().any(|w| w.dynamic) || shell_prog {
-            if c.argv.iter().any(|w| w.dynamic) {
-                c.shell_env = Some(self.env.clone());
-                c.shell_unknown = Box::new(self.lx.unknown.clone());
-            }
-            let exports: BTreeMap<_, _> = self
-                .changed_exports
+        let dynamic = c.argv.iter().any(|w| w.dynamic);
+        if dynamic || shell_prog {
+            let bindings = self
+                .env
                 .iter()
-                .map(|name| (name.clone(), self.env.get(name).cloned()))
-                .collect();
-            if !exports.is_empty() {
-                c.shell_exports = Some(exports);
+                .map(|(k, v)| size_of::<(String, String)>() + k.len() + v.len());
+            let unknown = self
+                .lx
+                .unknown
+                .iter()
+                .map(|k| size_of::<String>() + k.len());
+            let exports = self.changed_exports.iter().map(|k| {
+                size_of::<(String, Option<String>)>()
+                    + k.len()
+                    + self.env.get(k).map_or(0, String::len)
+            });
+            let outer = dynamic
+                .then_some(bindings.chain(unknown))
+                .into_iter()
+                .flatten();
+            if self.lx.budget.reserve_snapshot(outer.chain(exports)) {
+                if dynamic {
+                    c.shell_env = Some(self.env.clone());
+                    c.shell_unknown = Box::new(self.lx.unknown.clone());
+                }
+                if !self.changed_exports.is_empty() {
+                    c.shell_exports = Some(
+                        self.changed_exports
+                            .iter()
+                            .map(|name| (name.clone(), self.env.get(name).cloned()))
+                            .collect(),
+                    );
+                }
             }
         }
         match prog.as_str() {
@@ -1475,6 +1519,20 @@ mod tests {
 
     fn argv(c: &Command) -> Vec<&str> {
         c.argv.iter().map(|w| w.text.as_str()).collect()
+    }
+
+    #[test]
+    fn dynamic_commands_bound_retained_environments() {
+        let value = "a".repeat(2048);
+        let env = (0..64)
+            .map(|i| (format!("KEY{i}"), value.clone()))
+            .collect();
+        let parsed = parse(&"echo $UNKNOWN;".repeat(64), Path::new("/r"), &env);
+        assert_eq!(parsed.commands.len(), 64);
+        assert!(parsed.expansion_budget_exhausted);
+        assert!(!parsed.uncertainties.is_empty());
+        assert!(parsed.commands[0].shell_env.is_some());
+        assert!(parsed.commands.last().unwrap().shell_env.is_none());
     }
 
     #[test]
