@@ -175,11 +175,16 @@ impl Framework for Jest {
 
     fn discover(&self, root: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        fsx::walk_dirs(root, &mut |d| {
+        let mut visit = |d: &Path| {
             if let Some(c) = config_in_dir(d) {
                 out.push(c);
             }
-        });
+        };
+        if !fsx::walk_dirs(root, &mut visit) {
+            fsx::walk_real_dirs(root, &mut visit);
+            out.sort();
+            out.dedup();
+        }
         out
     }
 
@@ -541,15 +546,7 @@ fn fallback_discovery(d: &TestDiscovery, root: &Path) -> TestDiscovery {
 
 /// Whether `d` matches a file below its roots.
 fn finds_a_test(d: &TestDiscovery) -> bool {
-    let m = d.matcher();
-    let mut found = false;
-    for r in &d.roots {
-        if found {
-            break;
-        }
-        fsx::walk_files(r, &mut |p| found = found || m.is_test(p));
-    }
-    found
+    d.any_test()
 }
 
 /// The directories, extensions and patterns of the discovery that the config

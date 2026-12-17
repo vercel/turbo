@@ -356,21 +356,22 @@ impl Workspace {
         let (exclude, include): (Vec<_>, Vec<_>) =
             patterns.iter().partition(|p| p.starts_with('!'));
         let exclude: Vec<String> = exclude.iter().map(|p| norm_rel(&p[1..])).collect();
+        let include: Vec<String> = include.iter().map(|p| norm_rel(p)).collect();
         let mut rels = Vec::new();
-        for pat in include {
-            let pat = norm_rel(pat);
-            let (prefix, _) = crate::glob::split_static_prefix(&pat);
+        let mut truncated = false;
+        for pat in &include {
+            let (prefix, _) = crate::glob::split_static_prefix(pat);
             let base = if prefix.is_empty() {
                 root.to_path_buf()
             } else {
                 root.join(prefix)
             };
-            fsx::walk_dirs(&base, &mut |d| {
+            truncated |= !fsx::walk_dirs(&base, &mut |d| {
                 let Ok(rel) = d.strip_prefix(root) else {
                     return;
                 };
                 let rel = rel.to_string_lossy().replace('\\', "/");
-                if rel.is_empty() || !crate::glob::matches(&pat, &rel) {
+                if rel.is_empty() || !crate::glob::matches(pat, &rel) {
                     return;
                 }
                 if exclude.iter().any(|e| crate::glob::matches(e, &rel)) {
@@ -381,6 +382,75 @@ impl Workspace {
                 }
             });
         }
+        if truncated {
+            // A bounded walk could not finish replaying alias paths. Walk again
+            // with one canonical directory visit per link, pruning universally
+            // excluded prefixes, so the workspace patterns still select
+            // alias-only packages without admitting excluded fixtures.
+            for pat in &include {
+                for expanded in crate::glob::expand_braces(pat) {
+                    let pat = expanded.as_str();
+                    let (prefix, _) = crate::glob::split_static_prefix(pat);
+                    let base = if prefix.is_empty() {
+                        root.to_path_buf()
+                    } else {
+                        root.join(prefix)
+                    };
+                    let mut visit = |d: &Path| {
+                        let Ok(rel) = d.strip_prefix(root) else {
+                            return;
+                        };
+                        let rel = rel.to_string_lossy().replace('\\', "/");
+                        if rel.is_empty()
+                            || !crate::glob::matches(pat, &rel)
+                            || exclude.iter().any(|e| crate::glob::matches(e, &rel))
+                        {
+                            return;
+                        }
+                        if fsx::is_file(&d.join("package.json")) {
+                            rels.push(rel);
+                        }
+                    };
+                    let mut prune = |d: &Path| {
+                        let Ok(rel) = d.strip_prefix(root) else {
+                            return false;
+                        };
+                        let rel = rel.to_string_lossy().replace('\\', "/");
+                        if rel.is_empty() {
+                            return false;
+                        }
+                        let probe = format!("{rel}/x");
+                        exclude.iter().any(|e| {
+                            (e == "**" || e.ends_with("/**")) && crate::glob::matches(e, &probe)
+                        })
+                    };
+                    let include_glob = crate::glob::GlobMatcher::new(pat);
+                    let exclude_globs: Vec<_> = exclude
+                        .iter()
+                        .map(|e| crate::glob::GlobMatcher::new(e))
+                        .collect();
+                    let mut filter = |d: &Path| {
+                        let Ok(rel) = d.strip_prefix(root) else {
+                            return Some(fsx::RouteFilter::rank_only(0));
+                        };
+                        let rel = rel.to_string_lossy().replace('\\', "/");
+                        let (include_rank, mut state) = include_glob.eval(&rel);
+                        let include_rank = include_rank?;
+                        let mut partial_exclude = false;
+                        for e in &exclude_globs {
+                            let (rank, exclude_state) = e.eval(&rel);
+                            partial_exclude |= rank.is_some();
+                            state.extend(exclude_state);
+                        }
+                        let rank = include_rank.saturating_mul(2) + usize::from(!partial_exclude);
+                        Some(fsx::RouteFilter::new(rank, state))
+                    };
+                    fsx::walk_dirs_dedup(&base, &mut prune, &mut filter, &mut visit);
+                }
+            }
+        }
+        rels.sort();
+        rels.dedup();
         Workspace::from_roots(root, rels)
     }
 

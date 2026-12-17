@@ -75,11 +75,16 @@ impl Framework for Playwright {
 
     fn discover(&self, root: &Path) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        fsx::walk_dirs(root, &mut |d| {
+        let mut visit = |d: &Path| {
             if let Some(c) = fsx::first_existing(d, CONFIG_NAMES) {
                 out.push(c);
             }
-        });
+        };
+        if !fsx::walk_dirs(root, &mut visit) {
+            fsx::walk_real_dirs(root, &mut visit);
+            out.sort();
+            out.dedup();
+        }
         out
     }
 
