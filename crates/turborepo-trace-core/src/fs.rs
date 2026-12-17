@@ -492,38 +492,6 @@ pub fn spec_exceeds_lookup_budget(spec: &str) -> bool {
     false
 }
 
-/// Ancestors of `dir` from the root (or `.`) down to `dir`. `None` when the
-/// chain is deeper than [`MAX_LOOKUP_COMPONENTS`].
-fn exact_ancestors(dir: &Path) -> Option<Vec<PathBuf>> {
-    let mut chain = Vec::new();
-    let mut cur = dir.to_path_buf();
-    loop {
-        if chain.len() >= MAX_LOOKUP_COMPONENTS {
-            return None;
-        }
-        let base = cur.parent().is_none()
-            || cur.file_name().is_none()
-            || cur.as_os_str().is_empty()
-            || cur == Path::new(".");
-        chain.push(cur.clone());
-        if base {
-            break;
-        }
-        let parent = cur.parent()?;
-        let parent = if parent.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            parent.to_path_buf()
-        };
-        if parent == cur {
-            break;
-        }
-        cur = parent;
-    }
-    chain.reverse();
-    Some(chain)
-}
-
 /// One file or directory of the repository that a path may name which leaves
 /// the repository by the way it is written ([`seen_from_elsewhere`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1172,63 +1140,54 @@ impl DirCache {
     /// spelling. Memoized per directory; costs one binary search per
     /// component on first use.
     pub fn dir_exact(&self, dir: &Path) -> bool {
-        // The graph builder already canonicalized the checkout root. Stop
-        // here rather than listing its parents to check their spelling.
         #[cfg(windows)]
-        if self.confined() {
-            if !self.permits_lookup(dir) {
-                return false;
-            }
-            if self.base() == Some(dir) {
-                return true;
-            }
+        if !self.permits_lookup(dir) {
+            return false;
         }
         if exceeds_lookup_budget(dir) {
             return false;
         }
-        let key = dir.as_os_str().as_bytes();
-        if let Some(v) = self.exact_dirs.get(key) {
-            return *v;
-        }
-        let Some(chain) = exact_ancestors(dir) else {
-            return false;
-        };
-        let mut parent_ok = true;
-        let mut result = false;
-        for (i, dir) in chain.iter().enumerate() {
-            let key = dir.as_os_str().as_bytes();
-            if let Some(v) = self.exact_dirs.get(key) {
-                parent_ok = *v;
-                result = *v;
-                continue;
+        // The builder already canonicalized the checkout. Its parent cannot
+        // be listed by a confined Windows trace, even to check spelling.
+        let mut pending = Vec::new();
+        let mut current = dir;
+        let mut exact = loop {
+            if self.base() == Some(current) {
+                break true;
             }
-            let ok = if i == 0 {
-                // Root, `.` or empty: trust the OS. Do not walk a parent of `.`.
-                self.list_quiet(dir).is_some()
-            } else {
-                let parent = &chain[i - 1];
-                let name = dir.file_name().map(|n| n.as_bytes()).unwrap_or_default();
-                parent_ok
-                    && self.list_quiet(parent).is_some_and(|l| match l.get(name) {
-                        Some(e) => match e.kind {
-                            EntryKind::Dir => true,
-                            EntryKind::Symlink => matches!(
-                                self.link_info(dir),
-                                Some(LinkInfo {
-                                    kind: FileKind::Dir,
-                                    ..
-                                })
-                            ),
-                            _ => false,
-                        },
-                        None => false,
-                    })
+            if let Some(hit) = self.exact_dirs.get(current.as_os_str().as_bytes()) {
+                break *hit;
+            }
+            let (Some(parent), Some(name)) = (current.parent(), current.file_name()) else {
+                break self.list_quiet(current).is_some();
             };
-            self.exact_dirs.insert(key.into(), ok);
-            parent_ok = ok;
-            result = ok;
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            pending.push((current, parent, name));
+            current = parent;
+        };
+        for (child, parent, name) in pending.into_iter().rev() {
+            exact = exact
+                && self.list_quiet(parent).is_some_and(|listing| {
+                    match listing.get(name.as_bytes()).map(|entry| entry.kind) {
+                        Some(EntryKind::Dir) => true,
+                        Some(EntryKind::Symlink) => matches!(
+                            self.link_info(child),
+                            Some(LinkInfo {
+                                kind: FileKind::Dir,
+                                ..
+                            })
+                        ),
+                        _ => false,
+                    }
+                });
+            self.exact_dirs
+                .insert(child.as_os_str().as_bytes().into(), exact);
         }
-        result
+        exact
     }
 
     /// Whether `path` exists exactly as spelled (following symlinks).
@@ -1836,6 +1795,19 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn exact_lookup_starts_at_the_checkout_when_confined() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("repo");
+        let src = base.join("member/src");
+        fs::create_dir_all(&src).unwrap();
+        let cache = DirCache::new();
+        cache.confine(&base, []);
+        assert!(cache.dir_exact(&src));
+        assert!(cache.cached_listing(tmp.path()).is_none());
+        assert!(!cache.dir_exact(&base.join("member/SRC")));
+    }
 
     #[cfg(windows)]
     #[test]

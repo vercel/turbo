@@ -1040,7 +1040,7 @@ fn walk_glob(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, depth: usize, wa
         return;
     };
     let pattern = segs.join("/");
-    if !walk.seen.insert((fsx::normalize(dir), pattern)) {
+    if !walk.seen.insert((fsx::dir_identity(dir), pattern)) {
         return;
     }
     walk.dirs += 1;
@@ -1060,10 +1060,10 @@ fn walk_glob(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, depth: usize, wa
         }
         return;
     }
-    let Some(entries) = fsx::read_dir_links(dir) else {
+    let Some(entries) = fsx::read_dir(dir) else {
         return;
     };
-    for (p, is_dir, is_link) in entries {
+    for (p, is_dir) in entries {
         walk.steps += 1;
         if walk.steps > MAX_GLOB_STEPS {
             walk.limited = true;
@@ -1079,8 +1079,7 @@ fn walk_glob(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>, depth: usize, wa
         if rest.is_empty() {
             out.push(p);
         } else if is_dir {
-            let next = if is_link { fsx::dir_identity(&p) } else { p };
-            walk_glob(&next, rest, out, depth + 1, walk);
+            walk_glob(&p, rest, out, depth + 1, walk);
         }
     }
 }
@@ -1358,13 +1357,15 @@ mod tests {
 
     #[test]
     fn wildcard_alias_is_not_expanded_twice() {
-        let root = std::env::temp_dir().join(format!("make-wild-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        let linked = tmp.path().join("linked");
         std::fs::create_dir_all(root.join("real")).unwrap();
         std::fs::write(root.join("real/a.c"), b"int x;").unwrap();
         std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
-        let (matches, glob, limited) = wildcard_word(&root, "*/*.c");
-        let _ = std::fs::remove_dir_all(&root);
+        // The temp directory itself may be reached through a link, as on macOS.
+        std::os::unix::fs::symlink(&root, &linked).unwrap();
+        let (matches, glob, limited) = wildcard_word(&linked, "*/*.c");
         assert!(
             !limited,
             "one alias of a directory is within the walk budget"
