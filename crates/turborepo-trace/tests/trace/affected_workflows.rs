@@ -292,6 +292,50 @@ fn a_nested_local_docker_action_copied_input_selects_the_dependent_job() {
 }
 
 #[test]
+fn sibling_docker_actions_with_one_dockerfile_keep_distinct_contexts() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    let write = |rel: &str, s: &str| {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, s).unwrap();
+    };
+    write(".gitignore", ".turbo/trace\n");
+    write("package.json", r#"{"name":"root","private":true}"#);
+    write(
+        "actions/Dockerfile",
+        "FROM alpine\nCOPY check.sh /check.sh\n",
+    );
+    for name in ["a", "b"] {
+        write(
+            &format!("actions/{name}/action.yml"),
+            "runs:\n  using: docker\n  image: ../Dockerfile\n",
+        );
+        write(
+            &format!("actions/{name}/check.sh"),
+            "#!/bin/sh\necho check\n",
+        );
+    }
+    write(
+        ".github/workflows/ci.yml",
+        "on: [push]\njobs:\n  job-a:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: \
+         ./actions/a\n  job-b:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: \
+         ./actions/b\n  job-both:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: \
+         ./actions/a\n      - uses: ./actions/b\n",
+    );
+    git(r, &["init", "-q", "-b", "main"]);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "base"]);
+    edit(r, "actions/a/check.sh", "echo check", "echo changed");
+    let (_, jobs) = since(r);
+    assert_eq!(jobs, ["ci.yml#job-a", "ci.yml#job-both"]);
+    git(r, &["checkout", "-q", "."]);
+    edit(r, "actions/b/check.sh", "echo check", "echo changed");
+    let (_, jobs) = since(r);
+    assert_eq!(jobs, ["ci.yml#job-b", "ci.yml#job-both"]);
+}
+
+#[test]
 fn a_job_with_mapped_tests_only() {
     let d = repo();
     let r = d.path();

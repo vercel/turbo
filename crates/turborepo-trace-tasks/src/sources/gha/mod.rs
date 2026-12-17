@@ -81,7 +81,7 @@ const MAX_DOCKER_ACTION_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
 struct DockerActions {
-    cache: RefCell<BTreeMap<PathBuf, Arc<DockerActionInput>>>,
+    cache: RefCell<BTreeMap<(PathBuf, PathBuf), Arc<DockerActionInput>>>,
     analyses: Cell<usize>,
     retained: Cell<usize>,
 }
@@ -120,10 +120,11 @@ fn uncertainty_bytes(u: &TaskUncertainty) -> usize {
 }
 
 impl DockerActions {
-    /// The cached explicit-context analysis of `df`, or a conservative
+    /// The cached explicit-context analysis of `df` in `dir`, or a conservative
     /// action-directory fallback when the shared work or byte budget is spent.
     fn input(&self, ws: &Workspace, df: &Path, dir: &Path) -> Arc<DockerActionInput> {
-        if let Some(a) = self.cache.borrow().get(df).cloned() {
+        let key = (fsx::normalize(df), fsx::normalize(dir));
+        if let Some(a) = self.cache.borrow().get(&key).cloned() {
             return a;
         }
         let input = if self.analyses.get() >= MAX_DOCKER_ACTION_ANALYSES {
@@ -132,9 +133,9 @@ impl DockerActions {
             self.analyses.set(self.analyses.get() + 1);
             let a = crate::sources::docker::analyze(
                 ws,
-                df,
+                &key.0,
                 None,
-                Some(dir),
+                Some(&key.1),
                 &crate::sources::docker::dockerfile::BuildVars::new(),
             );
             match a.stages.len().checked_sub(1) {
@@ -169,9 +170,7 @@ impl DockerActions {
             }
         };
         if !input.conservative || self.analyses.get() < MAX_DOCKER_ACTION_ANALYSES {
-            self.cache
-                .borrow_mut()
-                .insert(df.to_path_buf(), input.clone());
+            self.cache.borrow_mut().insert(key, input.clone());
         }
         input
     }
@@ -586,8 +585,8 @@ fn reusable_workflow(root: &Path, uses: &str, t: &mut DiscoveredTask) {
 struct StepsCx<'a> {
     ws: &'a Workspace,
     actions: &'a DockerActions,
-    /// Docker action Dockerfiles already contributed to the current job.
-    docker_actions: BTreeSet<PathBuf>,
+    /// `(Dockerfile, context)` already contributed to the current job.
+    docker_actions: BTreeSet<(PathBuf, PathBuf)>,
     root: &'a Path,
     id: &'a TaskId,
     name: &'a str,
@@ -783,7 +782,8 @@ impl StepsCx<'_> {
                     base.spec.tool("docker", img);
                 } else if !image.is_empty() {
                     let df = fsx::join(&dir, &image);
-                    if self.docker_actions.insert(df.clone()) {
+                    let key = (fsx::normalize(&df), fsx::normalize(&dir));
+                    if self.docker_actions.insert(key) {
                         base.spec.defines(df.clone());
                         base.spec.input(df.clone());
                         base.spec.dep(
