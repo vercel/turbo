@@ -217,13 +217,17 @@ fn pattern_wins(a: &str, b: &str) -> bool {
     (base(a), a.len()) > (base(b), b.len())
 }
 
-/// The key that answers `request` and the text its `*` matched: the exact key,
-/// else the best pattern (a legacy `./dir/` key counts as `./dir/*`).
-fn best_key<'a>(keys: impl Iterator<Item = &'a str>, request: &str) -> Option<(&'a str, String)> {
+/// The key that answers `request` and the text its `*` matched: the exact key
+/// (with `None`: its targets are taken as written), else the best pattern (a
+/// legacy `./dir/` key counts as `./dir/*`).
+fn best_key<'a>(
+    keys: impl Iterator<Item = &'a str>,
+    request: &str,
+) -> Option<(&'a str, Option<String>)> {
     let mut best: Option<(&'a str, String, String)> = None;
     for key in keys {
         if key == request && !key.contains('*') && !key.ends_with('/') {
-            return Some((key, String::new()));
+            return Some((key, None));
         }
         let pattern = if key.ends_with('/') {
             format!("{key}*")
@@ -246,7 +250,7 @@ fn best_key<'a>(keys: impl Iterator<Item = &'a str>, request: &str) -> Option<(&
             best = Some((key, matched, pattern));
         }
     }
-    best.map(|(k, m, _)| (k, m))
+    best.map(|(k, m, _)| (k, Some(m)))
 }
 
 /// `tree` with `*` replaced by `matched` in every target.
@@ -277,11 +281,15 @@ fn runtime_view(tree: &Json) -> Json {
     }
 }
 
-/// The target tree a map gives `request`, with the pattern match substituted.
+/// The target tree a map gives `request`, with the pattern match substituted
+/// (an exact key's targets are taken as written: a literal `*` stays).
 fn lookup(map: &[(String, Json)], request: &str) -> Option<Json> {
     let (key, matched) = best_key(map.iter().map(|(k, _)| k.as_str()), request)?;
     let tree = map.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)?;
-    Some(substitute(tree, &matched))
+    Some(match matched {
+        Some(matched) => substitute(tree, &matched),
+        None => tree.clone(),
+    })
 }
 
 /// What each `typesVersions` range maps `request` (a subpath without `./`) to.
@@ -513,13 +521,34 @@ mod tests {
         );
         assert_eq!(
             best_key(["./*", "./a/*"].into_iter(), "./a/b").unwrap(),
-            ("./a/*", "b".to_owned())
+            ("./a/*", Some("b".to_owned()))
         );
         assert_eq!(
             best_key(["./dir/"].into_iter(), "./dir/x").unwrap(),
-            ("./dir/", "x".to_owned())
+            ("./dir/", Some("x".to_owned()))
         );
+        assert_eq!(best_key(["./a"].into_iter(), "./a").unwrap(), ("./a", None));
         assert!(best_key(["./a/*"].into_iter(), "./a/").is_none());
+    }
+
+    #[test]
+    fn exact_key_targets_keep_literal_asterisks() {
+        // A `*` in the target of an exact key is part of the path, not a
+        // placeholder: adding one changes what the request resolves to.
+        let old = r#"{"exports":{"./a":"./src/a.js"}}"#;
+        let new = r#"{"exports":{"./a":"./src/a*.js"}}"#;
+        assert_eq!(changed(old, new, "./a"), Ok(BOTH));
+        assert_eq!(changed(new, old, "./a"), Ok(BOTH));
+        assert_eq!(changed(new, new, "./a"), Ok(SAME));
+        let old = r##"{"imports":{"#a":"./src/a.js"}}"##;
+        let new = r##"{"imports":{"#a":"./src/a*.js"}}"##;
+        assert_eq!(changed(old, new, "#a"), Ok(BOTH));
+        assert_eq!(changed(new, old, "#a"), Ok(BOTH));
+        assert_eq!(changed(new, new, "#a"), Ok(SAME));
+        // A pattern still substitutes the text it captured.
+        let old = r#"{"exports":{"./a*":"./src/a*"}}"#;
+        let new = r#"{"exports":{"./a*":"./src/a.js"}}"#;
+        assert_eq!(changed(old, new, "./ab"), Ok(BOTH));
     }
 
     #[test]
