@@ -537,7 +537,9 @@ fn probes(cx: &NormCx<'_>, obs: &Observations, memo: &mut Located) -> Vec<ProbeR
     for name in names {
         let mut levels: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
         for &p in &walkish {
-            if let Some((dir, suffix)) = walkup_level(p, name) {
+            if let Some((dir, suffix)) = walkup_level(p, name)
+                && dir.starts_with(cx.repo)
+            {
                 let set = levels.entry(dir).or_default();
                 if let Some(s) = suffix.filter(|s| !s.is_empty()) {
                     set.insert(s);
@@ -661,8 +663,352 @@ fn configs(cx: &NormCx<'_>, reads: &[PathBuf], memo: &mut Located) -> Vec<String
         .collect()
 }
 
+/// Maximum ancestor levels allowed in a single [`WalkUpRec`].
+pub(crate) const MAX_WALKUP_LEVELS: usize = 256;
+/// Maximum expanded paths allowed from a single [`ProbeRec`] across probes,
+/// guards, and above-level expansion combined.
+pub(crate) const MAX_PROBE_EXPANDED_PATHS: usize = 4_096;
+/// Maximum expanded path bytes allowed from a single [`ProbeRec`] across
+/// probes, guards, and above-level expansion combined.
+pub(crate) const MAX_PROBE_EXPANDED_BYTES: usize = 1024 * 1024;
+/// Maximum aggregate expanded paths allowed across one shard's probe table.
+pub(crate) const MAX_SHARD_EXPANDED_PATHS: usize = 2_000_000;
+/// Maximum aggregate expanded path bytes allowed across one shard's probe
+/// table.
+pub(crate) const MAX_SHARD_EXPANDED_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WalkUpDir {
+    /// Canonical Unix absolute path (`/` or `/a/b`) with `depth` normal
+    /// segments.
+    Absolute { depth: usize },
+    /// Canonical relative path (`""`, `"a/b"`, `".."`, `"../a/b"`): `up`
+    /// leading `".."` segments followed by `down` normal segments.
+    Relative { up: usize, down: usize },
+}
+
+fn parse_walkup_dir(dir: &str) -> Result<WalkUpDir, String> {
+    if dir.contains('\0') {
+        return Err("walk-up dir contains NUL".to_owned());
+    }
+    if dir.is_empty() {
+        return Ok(WalkUpDir::Relative { up: 0, down: 0 });
+    }
+    if dir == "/" {
+        return Ok(WalkUpDir::Absolute { depth: 0 });
+    }
+    if let Some(rest) = dir.strip_prefix('/') {
+        let mut depth = 0usize;
+        for seg in rest.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(format!("non-canonical absolute walk-up dir {dir:?}"));
+            }
+            depth += 1;
+        }
+        return Ok(WalkUpDir::Absolute { depth });
+    }
+    let mut up = 0usize;
+    let mut down = 0usize;
+    for seg in dir.split('/') {
+        if seg.is_empty() || seg == "." {
+            return Err(format!("non-canonical relative walk-up dir {dir:?}"));
+        }
+        if seg == ".." {
+            if down > 0 {
+                return Err(format!("non-canonical relative walk-up dir {dir:?}"));
+            }
+            up += 1;
+        } else {
+            down += 1;
+        }
+    }
+    Ok(WalkUpDir::Relative { up, down })
+}
+
+fn parse_package_root_depth(root: &str) -> Result<usize, String> {
+    if root.contains('\0') {
+        return Err("package root contains NUL".to_owned());
+    }
+    if root.is_empty() || root == "/" {
+        return Ok(0);
+    }
+    if let Some(rest) = root.strip_prefix('/') {
+        let mut depth = 0usize;
+        for seg in rest.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(format!("non-canonical package root {root:?}"));
+            }
+            depth += 1;
+        }
+        return Ok(depth);
+    }
+    // Windows absolute roots from external third-party packages (`C:\a\b`,
+    // `\\?\C:\a\b`): count normal path segments separated by `\`.
+    let bytes = root.as_bytes();
+    let win_rest = if let Some(r) = root.strip_prefix(r"\\?\") {
+        let rb = r.as_bytes();
+        if rb.len() >= 3 && rb[0].is_ascii_alphabetic() && rb[1] == b':' && rb[2] == b'\\' {
+            Some(&r[3..])
+        } else {
+            None
+        }
+    } else if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes[2] == b'\\'
+    {
+        Some(&root[3..])
+    } else {
+        None
+    };
+    if let Some(rest) = win_rest {
+        if rest.is_empty() {
+            return Ok(0);
+        }
+        let mut depth = 0usize;
+        for seg in rest.split('\\') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err(format!("non-canonical package root {root:?}"));
+            }
+            depth += 1;
+        }
+        return Ok(depth);
+    }
+    let mut depth = 0usize;
+    for seg in root.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("non-canonical package root {root:?}"));
+        }
+        depth += 1;
+    }
+    Ok(depth)
+}
+
+/// Validates a single archived [`WalkUpRec`] without allocating and returns an
+/// upper bound on `(expanded_paths, expanded_bytes)` across [`expand_probe`],
+/// [`expand_guards`], and [`expand_above`].
+fn validate_walkup(
+    w: &crate::shard::ArchivedWalkUpRec,
+    root_depth: Option<usize>,
+) -> Result<(usize, usize), String> {
+    let dir = parse_walkup_dir(w.dir.as_str())?;
+    let marker = w.marker.as_str();
+    if marker.is_empty() || marker.contains('/') || marker.contains('\0') {
+        return Err(format!("invalid walk-up marker {marker:?}"));
+    }
+    let name = w.name.as_str();
+    if name.is_empty() || name.contains('\0') {
+        return Err(format!("invalid walk-up package name {name:?}"));
+    }
+    let levels = usize::try_from(w.levels.to_native())
+        .map_err(|_| "walk-up levels exceeds addressable range".to_owned())?;
+    if levels == 0 {
+        return Err("walk-up levels must be at least 1".to_owned());
+    }
+    if levels > MAX_WALKUP_LEVELS {
+        return Err(format!(
+            "walk-up levels {levels} exceeds limit {MAX_WALKUP_LEVELS}"
+        ));
+    }
+    let max_up = match dir {
+        WalkUpDir::Absolute { depth } => {
+            let max_levels = depth.saturating_add(1);
+            if levels > max_levels {
+                return Err(format!(
+                    "walk-up levels {levels} exceeds absolute path depth {max_levels}"
+                ));
+            }
+            0
+        }
+        WalkUpDir::Relative { up, down } => {
+            let extra_up = (levels - 1).saturating_sub(down);
+            let max_up = up
+                .checked_add(extra_up)
+                .ok_or_else(|| "walk-up ancestor depth overflow".to_owned())?;
+            if let Some(root_depth) = root_depth {
+                if up > root_depth {
+                    return Err(format!(
+                        "walk-up dir climbs {up} levels above package root of depth {root_depth}"
+                    ));
+                }
+                if max_up > root_depth {
+                    return Err(format!(
+                        "walk-up levels {levels} climbs {max_up} levels above package root of \
+                         depth {root_depth}"
+                    ));
+                }
+            }
+            max_up
+        }
+    };
+
+    let up_str_len = if max_up == 0 {
+        0
+    } else {
+        max_up
+            .checked_mul(3)
+            .and_then(|n| n.checked_sub(1))
+            .ok_or_else(|| "walk-up path length overflow".to_owned())?
+    };
+    let max_d_len = w.dir.len().max(up_str_len);
+
+    // `expand_probe`: `base` plus `base + s` for each suffix at every level.
+    let per_level_probes = w
+        .suffixes
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| "walk-up probe count overflow".to_owned())?;
+    let probe_paths = levels
+        .checked_mul(per_level_probes)
+        .ok_or_else(|| "walk-up probe count overflow".to_owned())?;
+    // `expand_guards`: `<d>/<marker>` and (for scoped names)
+    // `<d>/<marker>/<scope>`.
+    let scope_len = name.split_once('/').map(|(s, _)| s.len());
+    let guard_paths = levels
+        .checked_mul(if scope_len.is_some() { 2 } else { 1 })
+        .ok_or_else(|| "walk-up guard count overflow".to_owned())?;
+    let total_paths = probe_paths
+        .checked_add(guard_paths)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| "walk-up expansion count overflow".to_owned())?;
+    if total_paths > MAX_PROBE_EXPANDED_PATHS {
+        return Err(format!(
+            "walk-up expands to {total_paths} paths (limit {MAX_PROBE_EXPANDED_PATHS})"
+        ));
+    }
+
+    let base_len = max_d_len
+        .checked_add(1)
+        .and_then(|n| n.checked_add(marker.len()))
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(name.len()))
+        .ok_or_else(|| "walk-up probe byte size overflow".to_owned())?;
+    let mut suffix_bytes = 0usize;
+    for s in w.suffixes.iter() {
+        suffix_bytes = suffix_bytes
+            .checked_add(s.len())
+            .ok_or_else(|| "walk-up suffix byte size overflow".to_owned())?;
+    }
+    let per_level_probe_bytes = base_len
+        .checked_mul(per_level_probes)
+        .and_then(|n| n.checked_add(suffix_bytes))
+        .ok_or_else(|| "walk-up probe byte size overflow".to_owned())?;
+    let probe_bytes = levels
+        .checked_mul(per_level_probe_bytes)
+        .ok_or_else(|| "walk-up probe byte size overflow".to_owned())?;
+
+    let guard_base_len = max_d_len
+        .checked_add(1)
+        .and_then(|n| n.checked_add(marker.len()))
+        .ok_or_else(|| "walk-up guard byte size overflow".to_owned())?;
+    let per_level_guard_bytes = match scope_len {
+        Some(sl) => guard_base_len
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_add(sl)),
+        None => Some(guard_base_len),
+    }
+    .ok_or_else(|| "walk-up guard byte size overflow".to_owned())?;
+    let guard_bytes = levels
+        .checked_mul(per_level_guard_bytes)
+        .ok_or_else(|| "walk-up guard byte size overflow".to_owned())?;
+
+    let above_bytes = base_len
+        .checked_add(3)
+        .ok_or_else(|| "walk-up above byte size overflow".to_owned())?;
+
+    let total_bytes = probe_bytes
+        .checked_add(guard_bytes)
+        .and_then(|n| n.checked_add(above_bytes))
+        .ok_or_else(|| "walk-up expansion byte size overflow".to_owned())?;
+    if total_bytes > MAX_PROBE_EXPANDED_BYTES {
+        return Err(format!(
+            "walk-up expands to {total_bytes} bytes (limit {MAX_PROBE_EXPANDED_BYTES})"
+        ));
+    }
+    Ok((total_paths, total_bytes))
+}
+
+fn validate_probe(
+    p: &crate::shard::ArchivedProbeRec,
+    root_depth: Option<usize>,
+) -> Result<(usize, usize), String> {
+    use crate::shard::ArchivedProbeRec as P;
+    match p {
+        P::Path(s) => {
+            if s.len() > MAX_PROBE_EXPANDED_BYTES {
+                return Err(format!(
+                    "probe path is {} bytes (limit {MAX_PROBE_EXPANDED_BYTES})",
+                    s.len()
+                ));
+            }
+            Ok((1, s.len()))
+        }
+        P::Stem(st) => {
+            let count = st.suffixes.len();
+            if count > MAX_PROBE_EXPANDED_PATHS {
+                return Err(format!(
+                    "stem probe expands to {count} paths (limit {MAX_PROBE_EXPANDED_PATHS})"
+                ));
+            }
+            let mut suffix_bytes = 0usize;
+            for s in st.suffixes.iter() {
+                suffix_bytes = suffix_bytes
+                    .checked_add(s.len())
+                    .ok_or_else(|| "stem probe suffix byte size overflow".to_owned())?;
+            }
+            let bytes = count
+                .checked_mul(st.path.len())
+                .and_then(|n| n.checked_add(suffix_bytes))
+                .ok_or_else(|| "stem probe byte size overflow".to_owned())?;
+            if bytes > MAX_PROBE_EXPANDED_BYTES {
+                return Err(format!(
+                    "stem probe expands to {bytes} bytes (limit {MAX_PROBE_EXPANDED_BYTES})"
+                ));
+            }
+            Ok((count, bytes))
+        }
+        P::WalkUp(w) => validate_walkup(w, root_depth),
+    }
+}
+
+/// Validates every probe record of a shard against its package root and
+/// aggregate expansion budgets without allocating expanded paths.
+pub(crate) fn validate_probes(
+    package_root: &str,
+    probes: &[crate::shard::ArchivedProbeRec],
+) -> Result<(), String> {
+    let root_depth = parse_package_root_depth(package_root)?;
+    let mut total_paths = 0usize;
+    let mut total_bytes = 0usize;
+    for (i, p) in probes.iter().enumerate() {
+        let (paths, bytes) =
+            validate_probe(p, Some(root_depth)).map_err(|e| format!("probes[{i}]: {e}"))?;
+        total_paths = total_paths
+            .checked_add(paths)
+            .filter(|&n| n <= MAX_SHARD_EXPANDED_PATHS)
+            .ok_or_else(|| {
+                format!(
+                    "shard probe table exceeds expanded path limit ({MAX_SHARD_EXPANDED_PATHS})"
+                )
+            })?;
+        total_bytes = total_bytes
+            .checked_add(bytes)
+            .filter(|&n| n <= MAX_SHARD_EXPANDED_BYTES)
+            .ok_or_else(|| {
+                format!(
+                    "shard probe table exceeds expanded byte limit ({MAX_SHARD_EXPANDED_BYTES})"
+                )
+            })?;
+    }
+    Ok(())
+}
+
 /// Expands a probe record into package-relative (or absolute) paths.
 pub fn expand_probe(p: &crate::shard::ArchivedProbeRec, out: &mut Vec<String>) {
+    if validate_probe(p, None).is_err() {
+        return;
+    }
     use crate::shard::ArchivedProbeRec as P;
     match p {
         P::Path(s) => out.push(s.to_string()),
@@ -710,6 +1056,9 @@ pub fn expand_guards(p: &crate::shard::ArchivedProbeRec, out: &mut Vec<String>) 
     let crate::shard::ArchivedProbeRec::WalkUp(w) = p else {
         return;
     };
+    if validate_walkup(w, None).is_err() {
+        return;
+    }
     let marker = w.marker.as_str();
     // As `walkup_level` reads a name: everything before the first `/` is its scope.
     let scope = w.name.split_once('/').map(|(s, _)| s);
@@ -814,6 +1163,9 @@ pub fn expand_above(p: &crate::shard::ArchivedProbeRec, out: &mut Vec<String>) {
     let crate::shard::ArchivedProbeRec::WalkUp(w) = p else {
         return;
     };
+    if validate_walkup(w, None).is_err() {
+        return;
+    }
     let (marker, name) = (w.marker.as_str(), w.name.as_str());
     let mut d = w.dir.to_string();
     for _ in 0..w.levels.to_native() {
@@ -1115,5 +1467,274 @@ mod tests {
         assert_eq!(stem_split("src/é.js"), ("src/é", ".js"));
         assert_eq!(stem_split("é"), ("é", ""));
         assert_eq!(stem_split("src/"), ("src/", ""));
+    }
+
+    fn archive_probes(probes: &[ProbeRec]) -> rkyv::util::AlignedVec {
+        rkyv::to_bytes::<rkyv::rancor::Error>(&probes.to_vec()).unwrap()
+    }
+
+    fn validate_slice(root: &str, probes: &[ProbeRec]) -> Result<(), String> {
+        let bytes = archive_probes(probes);
+        let arch =
+            rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Error>(&bytes).unwrap();
+        validate_probes(root, arch.as_slice())
+    }
+
+    #[test]
+    fn validate_probes_accepts_canonical_bounded_walkups() {
+        let w = |dir: &str, levels: u32| {
+            ProbeRec::WalkUp(WalkUpRec {
+                dir: dir.into(),
+                levels,
+                marker: "node_modules".into(),
+                name: "@scope/pkg".into(),
+                suffixes: vec![".js".into(), ".ts".into()],
+            })
+        };
+        assert!(validate_slice("", &[w("", 1), w("src/a", 3)]).is_ok());
+        assert!(
+            validate_slice(
+                "packages/b",
+                &[w("", 3), w("src", 4), w("../a/src", 4), w("../..", 1)]
+            )
+            .is_ok()
+        );
+        assert!(validate_slice("packages/b", &[w("/x/y", 3), w("/", 1)]).is_ok());
+        assert!(validate_slice(r"C:\ext\a\b", &[w("../../../r/src", 3)]).is_ok());
+        assert!(validate_slice(r"C:\ext\a\b", &[w("../../../r/src", 4)]).is_err());
+    }
+
+    #[test]
+    fn validate_probes_rejects_invalid_walkups_and_budgets() {
+        let w = |dir: &str, levels: u32, marker: &str, name: &str, suffixes: Vec<String>| {
+            ProbeRec::WalkUp(WalkUpRec {
+                dir: dir.into(),
+                levels,
+                marker: marker.into(),
+                name: name.into(),
+                suffixes,
+            })
+        };
+        let deep_dir = vec!["a"; MAX_WALKUP_LEVELS + 2].join("/");
+        let bad_walkups = [
+            (
+                "u32::MAX levels",
+                "packages/b",
+                w("src", u32::MAX, "node_modules", "x", vec![]),
+            ),
+            (
+                "zero levels",
+                "packages/b",
+                w("src", 0, "node_modules", "x", vec![]),
+            ),
+            (
+                "exceeds MAX_WALKUP_LEVELS",
+                "",
+                w(
+                    &deep_dir,
+                    (MAX_WALKUP_LEVELS + 1) as u32,
+                    "node_modules",
+                    "x",
+                    vec![],
+                ),
+            ),
+            (
+                "past repo root from pkg root",
+                "packages/b",
+                w("", 4, "node_modules", "x", vec![]),
+            ),
+            (
+                "past repo root from subdir",
+                "packages/b",
+                w("src", 5, "node_modules", "x", vec![]),
+            ),
+            (
+                "past repo root from sibling",
+                "packages/b",
+                w("../a/src", 5, "node_modules", "x", vec![]),
+            ),
+            (
+                "starts above repo root",
+                "packages/b",
+                w("../../..", 1, "node_modules", "x", vec![]),
+            ),
+            (
+                "absolute past /",
+                "packages/b",
+                w("/x/y", 4, "node_modules", "x", vec![]),
+            ),
+            (
+                "root absolute past /",
+                "packages/b",
+                w("/", 2, "node_modules", "x", vec![]),
+            ),
+            (
+                "dot dir",
+                "packages/b",
+                w(".", 1, "node_modules", "x", vec![]),
+            ),
+            (
+                "leading dot",
+                "packages/b",
+                w("./src", 1, "node_modules", "x", vec![]),
+            ),
+            (
+                "trailing dot",
+                "packages/b",
+                w("src/.", 1, "node_modules", "x", vec![]),
+            ),
+            (
+                "trailing slash",
+                "packages/b",
+                w("src/", 1, "node_modules", "x", vec![]),
+            ),
+            (
+                "empty segment",
+                "packages/b",
+                w("src//a", 1, "node_modules", "x", vec![]),
+            ),
+            (
+                "embedded parent",
+                "packages/b",
+                w("src/../a", 2, "node_modules", "x", vec![]),
+            ),
+            (
+                "abs trailing slash",
+                "packages/b",
+                w("/x/", 1, "node_modules", "x", vec![]),
+            ),
+            (
+                "abs empty segment",
+                "packages/b",
+                w("//x", 1, "node_modules", "x", vec![]),
+            ),
+            (
+                "abs embedded parent",
+                "packages/b",
+                w("/x/../y", 2, "node_modules", "x", vec![]),
+            ),
+            (
+                "nul in dir",
+                "packages/b",
+                w("src\0a", 1, "node_modules", "x", vec![]),
+            ),
+            ("empty marker", "packages/b", w("src", 1, "", "x", vec![])),
+            (
+                "slash in marker",
+                "packages/b",
+                w("src", 1, "a/b", "x", vec![]),
+            ),
+            (
+                "empty name",
+                "packages/b",
+                w("src", 1, "node_modules", "", vec![]),
+            ),
+            (
+                "nul in name",
+                "packages/b",
+                w("src", 1, "node_modules", "a\0b", vec![]),
+            ),
+            (
+                "per-probe path budget",
+                "packages/b",
+                w(
+                    "a/b/c",
+                    5,
+                    "node_modules",
+                    "x",
+                    (0..1000).map(|i| format!(".s{i}")).collect(),
+                ),
+            ),
+            (
+                "per-probe byte budget",
+                "packages/b",
+                w(
+                    "src",
+                    3,
+                    "node_modules",
+                    &"x".repeat(4000),
+                    vec![".js".into(); 100],
+                ),
+            ),
+        ];
+        for (label, root, probe) in bad_walkups {
+            assert!(
+                validate_slice(root, &[probe]).is_err(),
+                "{label}: expected rejection"
+            );
+        }
+
+        for bad_root in [".", "packages/..", "packages//a", "packages/a/", "a\0b"] {
+            assert!(
+                validate_slice(bad_root, &[]).is_err(),
+                "root {bad_root:?}: expected rejection"
+            );
+        }
+
+        let big_stem = ProbeRec::Stem(StemRec {
+            path: "a".repeat(16 * 1024),
+            suffixes: vec![".js".into(); 100],
+        });
+        assert!(validate_slice("packages/b", &[big_stem]).is_err());
+
+        // Aggregate shard byte budget across individually-valid probe records.
+        let near_limit = ProbeRec::Stem(StemRec {
+            path: "a".repeat(1024),
+            suffixes: vec![".js".into(); 900],
+        });
+        assert!(validate_slice("packages/b", std::slice::from_ref(&near_limit)).is_ok());
+        let many = vec![near_limit; 150];
+        assert!(validate_slice("packages/b", &many).is_err());
+    }
+
+    #[test]
+    fn direct_expanders_refuse_invalid_walkup_records() {
+        let bad = vec![
+            ProbeRec::WalkUp(WalkUpRec {
+                dir: "src".into(),
+                levels: u32::MAX,
+                marker: "node_modules".into(),
+                name: "@s/pkg".into(),
+                suffixes: vec![".js".into()],
+            }),
+            ProbeRec::WalkUp(WalkUpRec {
+                dir: "src/../a".into(),
+                levels: 3,
+                marker: "node_modules".into(),
+                name: "@s/pkg".into(),
+                suffixes: vec![".js".into()],
+            }),
+            ProbeRec::WalkUp(WalkUpRec {
+                dir: "src".into(),
+                levels: 0,
+                marker: "node_modules".into(),
+                name: "@s/pkg".into(),
+                suffixes: vec![],
+            }),
+            ProbeRec::WalkUp(WalkUpRec {
+                dir: "/x/y".into(),
+                levels: 4,
+                marker: "node_modules".into(),
+                name: "@s/pkg".into(),
+                suffixes: vec![],
+            }),
+            ProbeRec::WalkUp(WalkUpRec {
+                dir: "a/b/c".into(),
+                levels: 5,
+                marker: "node_modules".into(),
+                name: "@s/pkg".into(),
+                suffixes: (0..1000).map(|i| format!(".s{i}")).collect(),
+            }),
+        ];
+        let bytes = archive_probes(&bad);
+        let arch =
+            rkyv::access::<rkyv::Archived<Vec<ProbeRec>>, rkyv::rancor::Error>(&bytes).unwrap();
+        for p in arch.iter() {
+            let mut out = Vec::new();
+            expand_probe(p, &mut out);
+            expand_guards(p, &mut out);
+            expand_above(p, &mut out);
+            assert!(out.is_empty(), "invalid walk-up should expand to nothing");
+        }
     }
 }

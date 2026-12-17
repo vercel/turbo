@@ -804,6 +804,8 @@ fn validate(s: LoadedShard, name: &str) -> Result<LoadedShard, ShardError> {
     let shard = rkyv::access::<ArchivedShard, rkyv::rancor::Error>(&s.buf[s.start..s.end])
         .map_err(|e| ShardError::Archive(name.into(), e.to_string()))?;
     check_refs(shard).map_err(|e| ShardError::Archive(name.into(), e))?;
+    crate::normalize::validate_probes(shard.package.root.as_str(), shard.probes.as_slice())
+        .map_err(|e| ShardError::Archive(name.into(), e))?;
     Ok(s)
 }
 

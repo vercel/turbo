@@ -2436,6 +2436,10 @@ pub fn build(opts: &GraphOptions, langs: &[Arc<dyn Language>]) -> Result<BuildRe
             old: old_first.get(def.root.as_str()).and_then(|k| {
                 shard::load_from(&store, pack, k)
                     .ok()
+                    .filter(|s| {
+                        s.get().package.kind == crate::shard::kind::FIRST_PARTY
+                            && s.get().package.root.as_str() == def.root
+                    })
                     .map(|s| ((*k).to_owned(), s))
             }),
             def,

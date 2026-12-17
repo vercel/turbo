@@ -414,3 +414,131 @@ fn crafted_cross_table_indexes_are_traced_again() {
         );
     }
 }
+
+/// A walk-up probe record stores a starting directory and a level count. With
+/// unchecked `levels` on a relative directory, `parent_rel` grows `..` segments
+/// indefinitely without hitting the `/` sentinel, causing quadratic memory
+/// exhaustion when refresh validates or expands the cached shard.
+#[test]
+fn crafted_walkup_records_are_traced_again() {
+    let (_t, r) = repo();
+    let fresh = build(&opts(&r), &langs()).unwrap();
+    let out = out(&r);
+    let store = out.join("store");
+
+    let b_idx = fresh
+        .manifest
+        .shards
+        .iter()
+        .position(|s| s.root == "packages/b")
+        .unwrap();
+    let b_key = fresh.manifest.shards[b_idx].key.clone();
+
+    let mk_walkup = |dir: &str, levels: u32, suffixes: Vec<String>| {
+        shard::ProbeRec::WalkUp(shard::WalkUpRec {
+            dir: dir.into(),
+            levels,
+            marker: "node_modules".into(),
+            name: "react".into(),
+            suffixes,
+        })
+    };
+
+    let cases: Vec<(&str, shard::ProbeRec)> = vec![
+        ("u32::MAX levels", mk_walkup("src", u32::MAX, Vec::new())),
+        ("zero levels", mk_walkup("src", 0, Vec::new())),
+        ("levels past repository root", mk_walkup("", 4, Vec::new())),
+        (
+            "dir starting above repository root",
+            mk_walkup("../../..", 1, Vec::new()),
+        ),
+        (
+            "non-canonical embedded parent",
+            mk_walkup("src/../a", 2, Vec::new()),
+        ),
+        ("non-canonical dot dir", mk_walkup("./src", 1, Vec::new())),
+        (
+            "non-canonical trailing slash",
+            mk_walkup("src/", 1, Vec::new()),
+        ),
+        (
+            "absolute path levels past root",
+            mk_walkup("/x/y", 4, Vec::new()),
+        ),
+        (
+            "walk-up expansion count budget",
+            mk_walkup("a/b/c", 5, (0..1000).map(|i| format!(".ext{i}")).collect()),
+        ),
+    ];
+
+    for (what, crafted) in cases {
+        let mut b_shard = Pack::open(&store).unwrap().get(&b_key).unwrap().to_owned();
+        b_shard.probes.push(crafted);
+        let stale_key = "00000000000000000000000000000000";
+        b_shard.key = stale_key.to_owned();
+        let encoded = shard::encode(&b_shard);
+        assert!(
+            shard::decode(&encoded, "crafted").is_err(),
+            "{what}: crafted walk-up record was accepted by shard::decode"
+        );
+        for f in ["pack", "pack.log"] {
+            let _ = std::fs::remove_file(store.join(f));
+        }
+        std::fs::write(store.join(stale_key), &encoded).unwrap();
+        tamper(&out, |v| {
+            v["shards"][b_idx]["key"] = serde_json::Value::String(stale_key.to_owned());
+        });
+
+        let again = build(&opts(&r), &langs()).unwrap();
+        assert_eq!(keys(&again.manifest), keys(&fresh.manifest), "{what}");
+    }
+}
+
+/// A tampered manifest can point a shallow package at a structurally valid
+/// shard whose own `package.root` claims a much deeper path so its walk-up
+/// levels appear within bounds. Refresh must reject shards whose package root
+/// does not match the workspace package before expanding probes.
+#[test]
+fn mismatched_package_root_shard_is_traced_again() {
+    let (_t, r) = repo();
+    let fresh = build(&opts(&r), &langs()).unwrap();
+    let out = out(&r);
+    let store = out.join("store");
+
+    let b_idx = fresh
+        .manifest
+        .shards
+        .iter()
+        .position(|s| s.root == "packages/b")
+        .unwrap();
+    let b_key = fresh.manifest.shards[b_idx].key.clone();
+
+    let mut b_shard = Pack::open(&store).unwrap().get(&b_key).unwrap().to_owned();
+    b_shard.package.root = "a/b/c/d/e/f/g/h".into();
+    b_shard
+        .probes
+        .push(shard::ProbeRec::WalkUp(shard::WalkUpRec {
+            dir: String::new(),
+            levels: 9,
+            marker: "node_modules".into(),
+            name: "react".into(),
+            suffixes: Vec::new(),
+        }));
+    let stale_key = "00000000000000000000000000000000";
+    b_shard.key = stale_key.to_owned();
+    let encoded = shard::encode(&b_shard);
+    // Valid on its own against its declared 8-segment package root, but rejected
+    // when refresh loads it for `packages/b`.
+    assert!(shard::decode(&encoded, "mismatched").is_ok());
+    for f in ["pack", "pack.log"] {
+        let _ = std::fs::remove_file(store.join(f));
+    }
+    std::fs::write(store.join(stale_key), &encoded).unwrap();
+    tamper(&out, |v| {
+        v["shards"][b_idx]["key"] = serde_json::Value::String(stale_key.to_owned());
+    });
+
+    let again = build(&opts(&r), &langs()).unwrap();
+    assert_eq!(again.reused_extractions, 0);
+    assert_eq!(keys(&again.manifest), keys(&fresh.manifest));
+}
