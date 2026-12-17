@@ -50,12 +50,91 @@ pub struct Ignore {
 }
 
 /// `{p,p/**}`: `p` itself and everything below it.
-fn and_below(p: &str) -> String {
-    if p == "**" || p.ends_with("/**") {
-        p.to_string()
+///
+/// Docker patterns treat `,`, `{` and `}` as literals. Those bytes are escaped
+/// before they are placed in a brace alternative, so a `COPY` of
+/// `notes,extra.go` stays that file instead of the brace split `notes` /
+/// `extra.go`. `None` when the translation would not match the literal path and
+/// its children: the caller then covers the whole context, which keeps every
+/// file the build might copy.
+fn and_below(p: &str) -> Option<String> {
+    let atom = escape_brace_atom(p);
+    let pat = if atom == "**" || atom.ends_with("/**") {
+        atom
     } else {
-        format!("{{{p},{p}/**}}")
+        format!("{{{atom},{atom}/**}}")
+    };
+    if !docker_has_wild(p) {
+        let child = format!("{p}/child");
+        if !crate::glob::matches(&pat, p) || !crate::glob::matches(&pat, &child) {
+            return None;
+        }
     }
+    Some(pat)
+}
+
+/// Escapes Docker-literal bytes that brace expansion would treat as syntax.
+fn escape_brace_atom(p: &str) -> String {
+    let b = p.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            out.push(b'\\');
+            out.push(b[i + 1]);
+            i += 2;
+            continue;
+        }
+        if b[i] == b'[' {
+            if let Some(end) = class_end(b, i) {
+                out.extend_from_slice(&b[i..=end]);
+                i = end + 1;
+                continue;
+            }
+            out.push(b'\\');
+            out.push(b'[');
+            i += 1;
+            continue;
+        }
+        if matches!(b[i], b'{' | b'}' | b',') {
+            out.push(b'\\');
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Index of the closing `]` of a character class starting at `open`, if it has
+/// one.
+fn class_end(b: &[u8], open: usize) -> Option<usize> {
+    let mut j = open + 1;
+    if matches!(b.get(j), Some(b'!' | b'^')) {
+        j += 1;
+    }
+    let start = j;
+    while j < b.len() {
+        if b[j] == b']' && j != start {
+            return Some(j);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Whether `p` has an unescaped Docker wildcard (`*`, `?`, or a character
+/// class).
+fn docker_has_wild(p: &str) -> bool {
+    let b = p.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if i + 1 < b.len() => i += 2,
+            b'*' | b'?' | b'[' => return true,
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// Takes `cost` bytes from `budget`; `false`, with the budget spent, when it
@@ -180,12 +259,27 @@ impl Ignore {
         reason: &str,
         budget: &mut usize,
     ) -> Expansion {
-        let s_pat = src.map_or_else(|| "**".to_string(), and_below);
+        let Some(s_pat) = src.map_or(Some("**".to_string()), and_below) else {
+            // The source cannot be named without dropping a literal comma or brace.
+            // The whole context keeps every file the build might copy.
+            return Expansion {
+                memberships: vec![Membership::new(ctx.to_path_buf(), "**", reason)],
+                truncated: true,
+            };
+        };
         let whole_source = || Expansion {
             memberships: vec![Membership::new(ctx.to_path_buf(), s_pat.clone(), reason)],
             truncated: true,
         };
-        let extra: Vec<String> = extra.iter().map(|e| and_below(&clean(e))).collect();
+        let mut unsound_exclude = false;
+        let mut keep = |p: &str| match and_below(p) {
+            Some(g) => Some(g),
+            None => {
+                unsound_exclude = true;
+                None
+            }
+        };
+        let extra: Vec<String> = extra.iter().filter_map(|e| keep(&clean(e))).collect();
         if self.patterns.is_empty() {
             // Only `extra` can exceed the budget, and one dropped `--exclude`
             // covers more of the source than the build copies, never less.
@@ -193,7 +287,7 @@ impl Ignore {
             let fits = push_excludes(&mut exclude, extra.iter().map(String::as_str), budget);
             return Expansion {
                 memberships: vec![finish(ctx, s_pat, exclude, reason)],
-                truncated: !fits,
+                truncated: !fits || unsound_exclude,
             };
         }
         if *budget == 0 {
@@ -201,7 +295,9 @@ impl Ignore {
         }
         // Each pattern's `{p,p/**}` is built once; every membership that
         // repeats it is charged for its own copy.
-        let expanded: Vec<String> = self.patterns.iter().map(|(_, p)| and_below(p)).collect();
+        // Parallel to `patterns`. `None` is an exclude that could not be named;
+        // it is dropped, which keeps more files than the build copies.
+        let expanded: Vec<Option<String>> = self.patterns.iter().map(|(_, p)| keep(p)).collect();
         let exclusions: Vec<usize> = self
             .patterns
             .iter()
@@ -217,7 +313,11 @@ impl Ignore {
             fits = push_excludes(&mut exclude, extra.iter().map(String::as_str), budget);
         }
         if fits {
-            fits = push_excludes(&mut exclude, expanded.iter().map(String::as_str), budget);
+            fits = push_excludes(
+                &mut exclude,
+                expanded.iter().filter_map(|p| p.as_deref()),
+                budget,
+            );
         }
         if !fits {
             return whole_source();
@@ -228,7 +328,10 @@ impl Ignore {
                 continue;
             }
             let pattern = match src {
-                None => and_below(n),
+                None => match and_below(n) {
+                    Some(p) => p,
+                    None => return whole_source(),
+                },
                 Some(s) => {
                     let (np, sp) = (static_prefix(n), static_prefix(s));
                     let under = |a: &str, b: &str| {
@@ -236,7 +339,10 @@ impl Ignore {
                     };
                     if under(&np, &sp) && !crate::glob::is_glob(s) {
                         // The exception lies within the source.
-                        and_below(n)
+                        match and_below(n) {
+                            Some(p) => p,
+                            None => return whole_source(),
+                        }
                     } else if under(&sp, &np) || under(&np, &sp) {
                         s_pat.clone()
                     } else {
@@ -256,7 +362,7 @@ impl Ignore {
                     exclusions[exclusions.partition_point(|&k| k <= i)..]
                         .iter()
                         .copied()
-                        .map(|k| expanded[k].as_str()),
+                        .filter_map(|k| expanded[k].as_deref()),
                     budget,
                 );
             }
@@ -267,6 +373,11 @@ impl Ignore {
         }
         out.sort();
         out.dedup();
+        if unsound_exclude {
+            // A dropped exclude keeps files the build does not copy. Say so, and
+            // cover the source rather than invent a pattern that misses it.
+            return whole_source();
+        }
         Expansion {
             memberships: out,
             truncated: false,
@@ -353,7 +464,9 @@ mod tests {
                 for f in files {
                     let in_source = match source {
                         None => true,
-                        Some(s) => crate::glob::matches(&and_below(s), f),
+                        Some(s) => {
+                            crate::glob::matches(&and_below(s).unwrap_or_else(|| "**".into()), f)
+                        }
                     };
                     let want = in_source && !ig.excluded(f);
                     // Sound: everything wanted is a member.
@@ -465,5 +578,44 @@ mod tests {
         assert!(next.truncated);
         assert_eq!(retained(&next.memberships), retained(&e.memberships));
         assert_eq!(budget, 0);
+    }
+
+    /// A literal comma or brace in a `COPY` source is the file, not a brace
+    /// alternative. The same bytes in an ignore pattern still exclude that
+    /// file.
+    #[test]
+    fn comma_and_brace_literals_stay_in_the_copy() {
+        let ctx = Path::new("/ctx");
+        let ig = Ignore::default();
+        let mut budget = MAX_MEMBERSHIP_BYTES;
+        for src in ["notes,extra.go", "dir,name", "file{a,b}.txt", "plain.txt"] {
+            let e = ig.memberships(ctx, Some(src), &[], "COPY", &mut budget);
+            assert!(!e.truncated, "{src} {:?}", e.memberships);
+            assert!(member(&e.memberships, src), "{src} {:?}", e.memberships);
+            assert!(
+                member(&e.memberships, &format!("{src}/child.ts")),
+                "{src} child {:?}",
+                e.memberships
+            );
+        }
+        let braced = ig
+            .memberships(ctx, Some("file{a,b}.txt"), &[], "COPY", &mut budget)
+            .memberships;
+        assert!(!member(&braced, "filea.txt"));
+        assert!(!member(&braced, "fileb.txt"));
+        let split = ig
+            .memberships(ctx, Some("notes,extra.go"), &[], "COPY", &mut budget)
+            .memberships;
+        assert!(!member(&split, "notes"));
+        assert!(!member(&split, "extra.go"));
+
+        let ig = Ignore::parse("notes,extra.go\ndir,name\n");
+        let e = ig.memberships(ctx, None, &["file{a,b}.txt".into()], "COPY .", &mut budget);
+        assert!(!e.truncated, "{:?}", e.memberships);
+        assert!(!member(&e.memberships, "notes,extra.go"));
+        assert!(!member(&e.memberships, "dir,name/child.ts"));
+        assert!(!member(&e.memberships, "file{a,b}.txt"));
+        assert!(member(&e.memberships, "README.md"));
+        assert!(member(&e.memberships, "dir,name-other/a.ts"));
     }
 }

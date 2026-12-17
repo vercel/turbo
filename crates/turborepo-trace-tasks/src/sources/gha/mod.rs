@@ -398,6 +398,10 @@ fn workflow(root: &Path, file: &Path, out: &mut Vec<DiscoveredTask>) {
             matrix: &matrix,
             files: vec![file.to_path_buf()],
             depth: 0,
+            work: 0,
+            emitted: 0,
+            exhausted: false,
+            seen: BTreeMap::new(),
         };
         if let Some(Value::Array(steps)) = job.get("steps") {
             cx.steps(
@@ -455,6 +459,20 @@ fn reusable_workflow(root: &Path, uses: &str, t: &mut DiscoveredTask) {
     }
 }
 
+/// Steps one composite-action expansion may visit, and contributions it may
+/// emit.
+///
+/// Depth alone leaves the work unbounded: an action of `n` steps that uses
+/// itself, or `n` distinct actions, costs `n ^ depth` cloned steps. The budget
+/// is shared by every expansion of one job. Past it the job is uncertain and
+/// the repository is a membership, which keeps every file a step might read.
+const MAX_ACTION_WORK: u32 = 1024;
+const MAX_ACTION_EMITTED: u32 = 512;
+
+/// `(action file, inputs, env)` of an expansion already performed or in
+/// progress.
+type ActionKey = (PathBuf, BTreeMap<String, String>, BTreeMap<String, String>);
+
 struct StepsCx<'a> {
     root: &'a Path,
     id: &'a TaskId,
@@ -462,11 +480,52 @@ struct StepsCx<'a> {
     matrix: &'a BTreeMap<String, String>,
     files: Vec<PathBuf>,
     depth: usize,
+    work: u32,
+    emitted: u32,
+    exhausted: bool,
+    /// `false` while the expansion is on the stack, `true` once its
+    /// contribution is on the job. A repeat of a finished key adds nothing:
+    /// the inputs are already recorded.
+    seen: BTreeMap<ActionKey, bool>,
 }
 
 impl StepsCx<'_> {
     /// Adds the contributions of `steps` (each `run:` step is its own
     /// contribution, with its own directory and environment).
+    fn note_exhausted(&mut self, base: &mut DiscoveredTask) {
+        if self.exhausted {
+            return;
+        }
+        self.exhausted = true;
+        base.spec.uncertain(
+            UncertaintyKind::UnknownCommand,
+            "composite action expansion exceeded its budget",
+        );
+        base.spec.membership(
+            self.root.to_path_buf(),
+            "**",
+            "composite action expansion exceeded its budget",
+        );
+    }
+
+    fn charge(&mut self, base: &mut DiscoveredTask) -> bool {
+        if self.exhausted || self.work >= MAX_ACTION_WORK {
+            self.note_exhausted(base);
+            return false;
+        }
+        self.work += 1;
+        true
+    }
+
+    fn emit(&mut self, base: &mut DiscoveredTask) -> bool {
+        if self.exhausted || self.emitted >= MAX_ACTION_EMITTED {
+            self.note_exhausted(base);
+            return false;
+        }
+        self.emitted += 1;
+        true
+    }
+
     fn steps(
         &mut self,
         steps: &[Value],
@@ -477,6 +536,9 @@ impl StepsCx<'_> {
         out: &mut Vec<DiscoveredTask>,
     ) {
         for step in steps {
+            if !self.charge(base) {
+                return;
+            }
             let mut senv = env.clone();
             static_env(step.get("env"), &mut senv);
             let ecx = ExprCx {
@@ -511,6 +573,9 @@ impl StepsCx<'_> {
                 let prog = shell.split_whitespace().next().unwrap_or("bash");
                 let prog = prog.rsplit('/').next().unwrap_or(prog);
                 if matches!(prog, "bash" | "sh" | "zsh" | "dash" | "ksh") {
+                    if !self.emit(base) {
+                        return;
+                    }
                     t.lines.push(subst_exprs(&run, &ecx));
                 } else {
                     t.spec.uncertain(
@@ -624,17 +689,33 @@ impl StepsCx<'_> {
         match using.as_str() {
             "composite" => {
                 if self.depth >= 8 {
+                    self.note_exhausted(base);
                     base.spec.uncertain(
                         UncertaintyKind::UnknownCommand,
                         format!("local action `{uses}` nested too deeply"),
                     );
                     return;
                 }
+                let key = (file.clone(), inputs.clone(), env.clone());
+                match self.seen.get(&key) {
+                    Some(true) => return,
+                    Some(false) => {
+                        self.note_exhausted(base);
+                        base.spec.uncertain(
+                            UncertaintyKind::UnknownCommand,
+                            format!("local action `{uses}` reentered while expanding"),
+                        );
+                        return;
+                    }
+                    None => {}
+                }
                 if let Some(Value::Array(steps)) = runs.get("steps") {
+                    self.seen.insert(key.clone(), false);
                     self.depth += 1;
                     let steps = steps.clone();
                     self.steps(&steps, env, &RunDefaults::default(), &inputs, base, out);
                     self.depth -= 1;
+                    self.seen.insert(key, true);
                 }
             }
             u if u.starts_with("node") => {
@@ -698,5 +779,91 @@ mod tests {
         let mut out = Vec::new();
         hash_files(&v, &mut out);
         assert_eq!(out, ["**/pnpm-lock.yaml", "a.txt"]);
+    }
+
+    fn write_tree(root: &Path, files: &[(&str, &str)]) {
+        for (rel, body) in files {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+    }
+
+    /// An action that uses itself must not clone a step tree per occurrence.
+    #[test]
+    fn self_referential_action_stops() {
+        let root = std::env::temp_dir().join(format!("tt-gha-fan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        write_tree(
+            &root,
+            &[
+                (
+                    ".github/workflows/ci.yml",
+                    "name: CI\non: [push]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      \
+                     - uses: ./.github/actions/fan\n",
+                ),
+                (
+                    ".github/actions/fan/action.yml",
+                    "runs:\n  using: composite\n  steps:\n    - uses: ./.github/actions/fan\n    - \
+                     uses: ./.github/actions/fan\n    - run: echo hi\n",
+                ),
+            ],
+        );
+        let mut out = Vec::new();
+        workflow(&root, &root.join(".github/workflows/ci.yml"), &mut out);
+        let t = out.iter().find(|t| t.name == "t").expect("job");
+        assert!(
+            t.spec
+                .uncertainties
+                .iter()
+                .any(|u| { u.detail.contains("reentered") || u.detail.contains("budget") }),
+            "{:?}",
+            t.spec.uncertainties
+        );
+        assert!(
+            t.spec.memberships.iter().any(|m| m.pattern == "**"),
+            "{:?}",
+            t.spec.memberships
+        );
+        assert!(out.len() < 8, "emitted {}", out.len());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A wide composite action stops at the shared step budget.
+    #[test]
+    fn action_fan_out_is_bounded() {
+        let root = std::env::temp_dir().join(format!("tt-gha-wide-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut action_src = String::from("runs:\n  using: composite\n  steps:\n");
+        for i in 0..1200 {
+            action_src.push_str(&format!("    - run: echo {i}\n"));
+        }
+        write_tree(
+            &root,
+            &[(
+                ".github/workflows/ci.yml",
+                "name: CI\non: [push]\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      \
+                 - uses: ./.github/actions/wide\n",
+            )],
+        );
+        let action = root.join(".github/actions/wide/action.yml");
+        std::fs::create_dir_all(action.parent().unwrap()).unwrap();
+        std::fs::write(&action, action_src).unwrap();
+        let mut out = Vec::new();
+        workflow(&root, &root.join(".github/workflows/ci.yml"), &mut out);
+        let t = out.iter().find(|t| t.name == "t").expect("job");
+        assert!(
+            t.spec
+                .uncertainties
+                .iter()
+                .any(|u| u.detail.contains("budget")),
+            "{:?}",
+            t.spec.uncertainties
+        );
+        assert!(t.spec.memberships.iter().any(|m| m.pattern == "**"));
+        let lines = out.iter().map(|t| t.lines.len()).sum::<usize>();
+        assert!(lines < 1200, "{lines}");
+        assert!(lines <= MAX_ACTION_EMITTED as usize, "{lines}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
