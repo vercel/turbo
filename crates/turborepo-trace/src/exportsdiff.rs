@@ -28,7 +28,8 @@
 //! caller keeps the whole-file treatment: `exports` or `imports` present at one
 //! revision only (every deep import changes meaning), keys that mix subpaths
 //! and conditions, a `browser` object (file remapping), leaves that are neither
-//! strings, `null`, arrays nor condition objects.
+//! strings, `null`, arrays nor condition objects, or wildcard expansions past
+//! the byte budget.
 
 use serde::{
     Deserialize, Deserializer,
@@ -253,17 +254,87 @@ fn best_key<'a>(
     best.map(|(k, m, _)| (k, Some(m)))
 }
 
+/// The most expanded target-string bytes one [`request_changed`] comparison may
+/// allocate across wildcard substitutions.
+const MAX_SUBSTITUTION_BYTES: usize = 256 * 1024;
+
+/// Cumulative byte budget for wildcard substitution across one
+/// [`request_changed`] call.
+struct SubstitutionBudget {
+    remaining: usize,
+}
+
+impl SubstitutionBudget {
+    fn new() -> Self {
+        Self {
+            remaining: MAX_SUBSTITUTION_BYTES,
+        }
+    }
+
+    fn exceeded() -> Shape {
+        Shape(format!(
+            "wildcard target expansion exceeds {MAX_SUBSTITUTION_BYTES} bytes"
+        ))
+    }
+
+    fn charge_replacement(
+        &mut self,
+        template_len: usize,
+        stars: usize,
+        matched_len: usize,
+    ) -> Result<usize, Shape> {
+        let literal_len = template_len.checked_sub(stars).ok_or_else(Self::exceeded)?;
+        let expanded = stars
+            .checked_mul(matched_len)
+            .and_then(|replacement| literal_len.checked_add(replacement))
+            .ok_or_else(Self::exceeded)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(expanded)
+            .ok_or_else(Self::exceeded)?;
+        Ok(expanded)
+    }
+}
+
+/// Substitutes `matched` for every `*` in `template`, charging the expanded
+/// byte length against `budget` before allocating.
+fn substitute_str(
+    template: &str,
+    matched: &str,
+    budget: &mut SubstitutionBudget,
+) -> Result<String, Shape> {
+    let stars = template.bytes().filter(|&b| b == b'*').count();
+    let expanded = budget.charge_replacement(template.len(), stars, matched.len())?;
+    if stars == 0 {
+        return Ok(template.to_owned());
+    }
+    let mut out = String::with_capacity(expanded);
+    let mut first = true;
+    for part in template.split('*') {
+        if !first {
+            out.push_str(matched);
+        }
+        first = false;
+        out.push_str(part);
+    }
+    Ok(out)
+}
+
 /// `tree` with `*` replaced by `matched` in every target.
-fn substitute(tree: &Json, matched: &str) -> Json {
+fn substitute(tree: &Json, matched: &str, budget: &mut SubstitutionBudget) -> Result<Json, Shape> {
     match tree {
-        Json::Str(s) => Json::Str(s.replace('*', matched)),
-        Json::Arr(a) => Json::Arr(a.iter().map(|x| substitute(x, matched)).collect()),
-        Json::Obj(m) => Json::Obj(
-            m.iter()
-                .map(|(k, v)| (k.clone(), substitute(v, matched)))
-                .collect(),
-        ),
-        other => other.clone(),
+        Json::Str(s) => substitute_str(s, matched, budget).map(Json::Str),
+        Json::Arr(a) => a
+            .iter()
+            .map(|x| substitute(x, matched, budget))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Json::Arr),
+        Json::Obj(m) => m
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), substitute(v, matched, budget)?)))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Json::Obj),
+        other => Ok(other.clone()),
     }
 }
 
@@ -283,17 +354,29 @@ fn runtime_view(tree: &Json) -> Json {
 
 /// The target tree a map gives `request`, with the pattern match substituted
 /// (an exact key's targets are taken as written: a literal `*` stays).
-fn lookup(map: &[(String, Json)], request: &str) -> Option<Json> {
-    let (key, matched) = best_key(map.iter().map(|(k, _)| k.as_str()), request)?;
-    let tree = map.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)?;
-    Some(match matched {
-        Some(matched) => substitute(tree, &matched),
+fn lookup(
+    map: &[(String, Json)],
+    request: &str,
+    budget: &mut SubstitutionBudget,
+) -> Result<Option<Json>, Shape> {
+    let Some((key, matched)) = best_key(map.iter().map(|(k, _)| k.as_str()), request) else {
+        return Ok(None);
+    };
+    let Some(tree) = map.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v) else {
+        return Ok(None);
+    };
+    Ok(Some(match matched {
+        Some(matched) => substitute(tree, &matched, budget)?,
         None => tree.clone(),
-    })
+    }))
 }
 
 /// What each `typesVersions` range maps `request` (a subpath without `./`) to.
-fn types_versions_lookup(tv: &Json, request: &str) -> Result<Vec<(String, Option<Json>)>, Shape> {
+fn types_versions_lookup(
+    tv: &Json,
+    request: &str,
+    budget: &mut SubstitutionBudget,
+) -> Result<Vec<(String, Option<Json>)>, Shape> {
     let Json::Obj(ranges) = tv else {
         return Err(Shape("`typesVersions` is not an object".into()));
     };
@@ -302,7 +385,7 @@ fn types_versions_lookup(tv: &Json, request: &str) -> Result<Vec<(String, Option
         let Json::Obj(paths) = paths else {
             return Err(Shape("a `typesVersions` range is not a path map".into()));
         };
-        out.push((range.clone(), lookup(paths, request)));
+        out.push((range.clone(), lookup(paths, request, budget)?));
     }
     Ok(out)
 }
@@ -329,16 +412,19 @@ fn both<'a, T>(
 /// `request` is `.`, a subpath `./x`, or an `imports` specifier `#x`.
 pub fn request_changed(old: &Json, new: &Json, request: &str) -> Result<Outcome, Shape> {
     let mut out = Outcome::default();
+    let mut budget = SubstitutionBudget::new();
     if request.starts_with('#') {
         if let Some((a, b)) = both(old, new, "imports", imports_map)? {
-            let (ta, tb) = (lookup(&a, request), lookup(&b, request));
+            let ta = lookup(&a, request, &mut budget)?;
+            let tb = lookup(&b, request, &mut budget)?;
             out.types = ta != tb;
             out.runtime = ta.as_ref().map(runtime_view) != tb.as_ref().map(runtime_view);
         }
         return Ok(out);
     }
     if let Some((a, b)) = both(old, new, "exports", subpath_map)? {
-        let (ta, tb) = (lookup(&a, request), lookup(&b, request));
+        let ta = lookup(&a, request, &mut budget)?;
+        let tb = lookup(&b, request, &mut budget)?;
         out.types |= ta != tb;
         out.runtime |= ta.as_ref().map(runtime_view) != tb.as_ref().map(runtime_view);
     }
@@ -366,11 +452,13 @@ pub fn request_changed(old: &Json, new: &Json, request: &str) -> Result<Outcome,
             return Err(Shape("`browser` remaps files".into()));
         }
         let sub = request.strip_prefix("./").unwrap_or(request);
-        let tv = |m: &Json| match m.get("typesVersions") {
-            Some(tv) => types_versions_lookup(tv, sub).map(Some),
+        let mut tv = |m: &Json| match m.get("typesVersions") {
+            Some(tv) => types_versions_lookup(tv, sub, &mut budget).map(Some),
             None => Ok(None),
         };
-        out.types |= tv(old)? != tv(new)?;
+        let old_tv = tv(old)?;
+        let new_tv = tv(new)?;
+        out.types |= old_tv != new_tv;
     }
     Ok(out)
 }
@@ -728,5 +816,64 @@ mod tests {
         assert!(fields_differ(&a, &a).is_empty());
         assert!(Json::parse_object("[]").is_none());
         assert!(Json::parse_object("{").is_none());
+    }
+
+    #[test]
+    fn wildcard_substitution_rejects_oversized_expansion() {
+        let capture = "a".repeat(100_000);
+        let stars = "*".repeat(100_000);
+        // 100 KB capture * 100,000 asterisks (~10 GB) inside an inactive condition
+        // branch must fail before allocation.
+        let old = r#"{"exports":{"./*":"./src/*.js"}}"#;
+        let new =
+            format!(r#"{{"exports":{{"./*":{{"inactive":"{stars}","default":"./src/*.js"}}}}}}"#);
+        let req = format!("./{capture}");
+        assert!(changed(old, &new, &req).is_err());
+
+        // Same limit applies to `#` imports.
+        let old_imp = r##"{"imports":{"#*":"./src/*.js"}}"##;
+        let new_imp = format!(r##"{{"imports":{{"#*":"{stars}"}}}}"##);
+        let imp_req = format!("#{capture}");
+        assert!(changed(old_imp, &new_imp, &imp_req).is_err());
+
+        // Checked arithmetic handles `usize` multiplication overflow without panicking.
+        let mut budget = SubstitutionBudget::new();
+        assert!(
+            budget
+                .charge_replacement(usize::MAX, usize::MAX, 2)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn wildcard_substitution_bounds_aggregate_target_tree() {
+        // Individual strings are small, but the combined target tree across array
+        // entries, conditions, or `typesVersions` ranges exceeds the byte budget.
+        let capture = "a".repeat(4096);
+        let req = format!("./{capture}");
+        let entries = vec!["\"*\""; 100].join(",");
+        let old = r#"{"exports":{"./*":"./src/*.js"}}"#;
+        let new = format!(r#"{{"exports":{{"./*":[{entries}]}}}}"#);
+        assert!(changed(old, &new, &req).is_err());
+
+        let ranges = (0..100)
+            .map(|i| format!(r#""{i}.0":{{"*":["*"]}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let old_tv = r#"{"typesVersions":{"*":{"*":["dist/*"]}}}"#;
+        let new_tv = format!(r#"{{"typesVersions":{{{ranges}}}}}"#);
+        assert!(changed(old_tv, &new_tv, &req).is_err());
+
+        // Exact boundary: both revisions combined equal `MAX_SUBSTITUTION_BYTES`
+        // succeeds, while one extra byte fails.
+        let half = MAX_SUBSTITUTION_BYTES / 2;
+        let exact_req = format!("./{}", "a".repeat(half));
+        let exact_manifest = r#"{"exports":{"./*":"*"}}"#;
+        assert_eq!(
+            changed(exact_manifest, exact_manifest, &exact_req),
+            Ok(SAME)
+        );
+        let over_req = format!("./{}", "a".repeat(half + 1));
+        assert!(changed(exact_manifest, exact_manifest, &over_req).is_err());
     }
 }

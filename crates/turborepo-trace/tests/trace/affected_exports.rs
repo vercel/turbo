@@ -518,3 +518,33 @@ fn shapes_outside_the_model_are_whole_file_changes() {
         }
     }
 }
+
+#[test]
+fn oversized_wildcard_expansion_falls_back_to_whole_file() {
+    let d = repo();
+    let r = d.path();
+    let long_subpath = "a".repeat(32 * 1024);
+    write(
+        r,
+        "packages/app/src/feat.js",
+        &format!("module.exports = require('@acme/lib/feature/{long_subpath}');\n"),
+    );
+    git(r, &["add", "packages/app/src/feat.js"]);
+    git(r, &["commit", "-q", "-m", "long-subpath-import"]);
+
+    let stars = "*".repeat(100_000);
+    edit(
+        r,
+        r#""./feature/*": "./src/feature/*.js""#,
+        &format!(r#""./feature/*": {{"inactive": "{stars}", "default": "./src/feature/*.js"}}"#),
+    );
+    let got = since(r);
+    for t in [ROOT, UTIL, FEAT, OWN_CFG, PLAIN] {
+        assert!(got.iter().any(|g| g == t), "{t} in {got:?}");
+    }
+    let err = stats(r);
+    assert!(
+        err.contains("whole-file change: exports changed: wildcard target expansion exceeds"),
+        "{err}"
+    );
+}
