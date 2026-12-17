@@ -291,15 +291,24 @@ fn local_sources_scanned(df: &dockerfile::Dockerfile) -> (Vec<String>, bool) {
             }
             "ENV" if in_stage => {
                 if let DArgs::Shell(s) = &ins.args {
-                    for (k, v) in dockerfile::env_pairs(s) {
-                        let e = substitute(&v, &vars, df.escape);
-                        let value = if e.known() {
-                            dockerfile::VarValue::Known(e.text)
-                        } else if e.nonempty {
-                            dockerfile::VarValue::UnknownNonEmpty
-                        } else {
-                            dockerfile::VarValue::Unknown
-                        };
+                    // Every binding in one ENV instruction expands against the
+                    // environment before the instruction, not against earlier
+                    // bindings of the same instruction.
+                    let assigned: Vec<(String, dockerfile::VarValue)> = dockerfile::env_pairs(s)
+                        .into_iter()
+                        .map(|(k, v)| {
+                            let e = substitute(&v, &vars, df.escape);
+                            let value = if e.known() {
+                                dockerfile::VarValue::Known(e.text)
+                            } else if e.nonempty {
+                                dockerfile::VarValue::UnknownNonEmpty
+                            } else {
+                                dockerfile::VarValue::Unknown
+                            };
+                            (k, value)
+                        })
+                        .collect();
+                    for (k, value) in assigned {
                         vars.insert(k, value);
                     }
                 }
@@ -818,18 +827,28 @@ impl Cx<'_> {
             }
             "ENV" => {
                 if let DArgs::Shell(s) = &ins.args {
-                    for (k, v) in dockerfile::env_pairs(s) {
-                        let e = substitute(&v, &state.vars, self.escape);
-                        let v = if e.known() {
-                            dockerfile::VarValue::Known(e.text)
-                        } else if e.nonempty {
-                            // The expansion may be unknown, but known text or a
-                            // known non-empty value guarantees it is non-empty.
-                            dockerfile::VarValue::UnknownNonEmpty
-                        } else {
-                            dockerfile::VarValue::Unknown
-                        };
-                        self.store(&mut state.vars, k, v);
+                    // Every binding in one ENV instruction expands against the
+                    // environment before the instruction, then the resulting
+                    // assignments are applied through the variable budget.
+                    let assigned: Vec<(String, dockerfile::VarValue)> = dockerfile::env_pairs(s)
+                        .into_iter()
+                        .map(|(k, v)| {
+                            let e = substitute(&v, &state.vars, self.escape);
+                            let value = if e.known() {
+                                dockerfile::VarValue::Known(e.text)
+                            } else if e.nonempty {
+                                // The expansion may be unknown, but known text
+                                // or a known non-empty value guarantees it is
+                                // non-empty.
+                                dockerfile::VarValue::UnknownNonEmpty
+                            } else {
+                                dockerfile::VarValue::Unknown
+                            };
+                            (k, value)
+                        })
+                        .collect();
+                    for (k, value) in assigned {
+                        self.store(&mut state.vars, k, value);
                     }
                 }
             }
@@ -2327,6 +2346,95 @@ mod tests {
                 .any(|m| m.pattern == "{other,other/**}"),
             "{:?}",
             a.stages[2].spec.memberships
+        );
+    }
+
+    /// Every binding in one `ENV` instruction expands against the environment
+    /// before the instruction, so `KEEP=$SRC` keeps the previous `SRC` value
+    /// and context inference selects `apps/web`.
+    #[test]
+    fn multiple_env_bindings_expand_against_the_previous_environment_for_context() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-env-previous-context-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("apps/web/client")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/package.json"), "{}").unwrap();
+        std::fs::write(root.join("apps/web/config.json"), "{}").unwrap();
+        std::fs::write(root.join("config.json"), "{}").unwrap();
+        let ws = Workspace::from_roots(&root, vec!["apps/web".to_string()]);
+        let src = "FROM alpine\nENV SRC=client\nENV SRC=src KEEP=$SRC\nCOPY config.json \
+                   /out/config.json\nCOPY $KEEP /out/src\n";
+        let df = dockerfile::parse(src);
+        let dockerfile = root.join("apps/web/Dockerfile");
+        assert_eq!(
+            local_sources(&df),
+            vec!["config.json".to_string(), "client".to_string()]
+        );
+        assert_eq!(infer_context(&ws, &dockerfile, &df), root.join("apps/web"));
+        let a = analyze(&ws, &dockerfile, Some(src), None, &BuildVars::new());
+        assert_eq!(a.context, root.join("apps/web"));
+        let memberships = &a.stages[0].spec.memberships;
+        assert!(
+            memberships
+                .iter()
+                .any(|m| m.pattern == "{config.json,config.json/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            memberships
+                .iter()
+                .any(|m| m.pattern == "{client,client/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            memberships.iter().all(|m| !m.pattern.contains("src")),
+            "{memberships:?}"
+        );
+        assert!(
+            a.stages[0].spec.uncertainties.is_empty(),
+            "{:?}",
+            a.stages[0].spec.uncertainties
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// One `ENV` instruction expands all of its bindings against the previous
+    /// environment before applying any: an existing value is read, and a later
+    /// binding does not see one created earlier in the same instruction.
+    #[test]
+    fn multiple_env_bindings_expand_against_the_previous_environment_for_stage_values() {
+        let ws = Workspace::from_roots(Path::new("/nonexistent-docker"), Vec::<String>::new());
+        let src = "FROM alpine\nENV A=old\nENV A=new B=$A C=${B:-fallback}\nCOPY $A /a\nCOPY $B \
+                   /b\nCOPY $C /c\n";
+        let a = analyze(
+            &ws,
+            Path::new("/nonexistent-docker/Dockerfile"),
+            Some(src),
+            Some(Path::new("/nonexistent-docker")),
+            &BuildVars::new(),
+        );
+        let memberships = &a.stages[0].spec.memberships;
+        assert!(
+            memberships.iter().any(|m| m.pattern == "{new,new/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            memberships.iter().any(|m| m.pattern == "{old,old/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            memberships
+                .iter()
+                .any(|m| m.pattern == "{fallback,fallback/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            a.stages[0].spec.uncertainties.is_empty(),
+            "{:?}",
+            a.stages[0].spec.uncertainties
         );
     }
 
