@@ -91,7 +91,9 @@ const DOCKERFILE: &str = "\
 FROM golang:1.24-alpine AS builder
 WORKDIR /build
 COPY services/ingest/app services/ingest/app
+COPY services/ingest/app/notes,extra.go services/ingest/app/notes,extra.go
 COPY pkg/schema pkg/schema
+COPY pkg/schema,v2 pkg/schema,v2
 RUN go build -o /out/ingestd ./services/ingest/app
 
 FROM alpine:3.20
@@ -149,6 +151,16 @@ fn repo() -> tempfile::TempDir {
         r,
         "pkg/schema/schema.go",
         "package schema\n\nconst Version = 1\n",
+    );
+    write(
+        r,
+        "services/ingest/app/notes,extra.go",
+        "package main\n\nconst Extra = 1\n",
+    );
+    write(
+        r,
+        "pkg/schema,v2/types.go",
+        "package schema\n\nconst Version = 2\n",
     );
     write(
         r,
@@ -287,6 +299,10 @@ fn a_job_that_starts_a_compose_project_runs_its_tests_against_it() {
         INGEST
     );
     assert_eq!(selected(r, "pkg/schema/schema.go"), INGEST);
+    // A comma is a literal in the COPY source, not a brace alternative. The
+    // directory form covers a file created under it.
+    assert_eq!(selected(r, "services/ingest/app/notes,extra.go"), INGEST);
+    assert_eq!(selected(r, "pkg/schema,v2/types.go"), INGEST);
     // An added source file.
     write(r, "services/ingest/app/new.go", "package main\n");
     assert_eq!(selected(r, "services/ingest/app/new.go"), INGEST);

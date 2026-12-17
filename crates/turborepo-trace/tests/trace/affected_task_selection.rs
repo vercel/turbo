@@ -303,3 +303,62 @@ fn a_wildcard_leaves_out_tasks_run_by_hand() {
     assert!(has(&sel, fix), "{sel:?}");
     assert!(!has(&sel, dev), "{sel:?}");
 }
+
+fn git(root: &Path, args: &[&str]) {
+    let o = Command::new("git")
+        .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+        .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
+        .args(args)
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+}
+
+/// Deleting the last file of an own directory, next to a nested workspace
+/// package, still selects the root task whose fallback is the root package's
+/// own files. The graph is refreshed (the default) and uncertainty stays at
+/// the default policy.
+#[test]
+fn deleting_the_last_file_of_an_own_directory_selects_the_root_task() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        r#"{ "name": "acme", "private": true, "scripts": { "notify": "curl -fsS https://hooks.example.test/deployed" } }
+"#,
+    );
+    write(r, "pnpm-workspace.yaml", "packages:\n  - 'apps/*'\n");
+    write(
+        r,
+        "apps/web/package.json",
+        r#"{ "name": "@acme/web", "private": true }
+"#,
+    );
+    write(r, "apps/web/src/index.ts", "export const n = 1;\n");
+    write(r, "scripts/only.js", "module.exports = 1;\n");
+    git(r, &["init", "-q"]);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-q", "-m", "base"]);
+    std::fs::remove_file(r.join("scripts/only.js")).unwrap();
+    std::fs::remove_dir(r.join("scripts")).unwrap();
+    let sel = harness(r, &["affected", "--since", "HEAD", "--tasks", "**"])
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert!(has(&sel, "task:.#notify"), "deleted own directory: {sel:?}");
+    // A nested package file is not an own file of the root task.
+    std::fs::write(r.join("scripts/only.js"), "module.exports = 1;\n").ok();
+    git(r, &["checkout", "-q", "--", "."]);
+    std::fs::remove_file(r.join("apps/web/src/index.ts")).unwrap();
+    let sel = harness(r, &["affected", "--since", "HEAD", "--tasks", "**"])
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    assert!(!has(&sel, "task:.#notify"), "nested package file: {sel:?}");
+}

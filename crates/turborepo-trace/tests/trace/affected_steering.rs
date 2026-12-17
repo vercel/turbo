@@ -1,7 +1,7 @@
 //! `affected`: repo steering files (`.github/**`, `CODEOWNERS`,
 //! `.vercel.approvers`, ...) can't change what an application does. A changed
 //! one affects only the entries that reference it explicitly; it does not flow
-//! through whole-directory task inputs, task nodes or the uncertainty floor of
+//! through whole-directory task inputs or the uncertainty floor of
 //! application code.
 // Test code: helpers outside `#[test]` functions unwrap and expect as the tests do.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -444,4 +444,32 @@ fn steering_globs_and_reporting() {
         .code()
             != Some(0)
     );
+}
+
+#[test]
+fn explicit_steering_input_reaches_consumers_of_generated_files() {
+    let d = repo();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        r#"{"name":"root","private":true,"scripts":{"generate":"node generate.js"}}"#,
+    );
+    write(r, "generate.js", "require('./.github/config.json');");
+    write(
+        r,
+        "turbo.json",
+        r#"{"tasks":{"//#generate":{"inputs":[".github/config.json"],"outputs":["dist/**"]}}}"#,
+    );
+    write(r, ".github/config.json", "{}");
+    write(r, "consumer.test.js", "require('./dist/generated.js');");
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "generator"]);
+    write(r, ".github/config.json", r#"{"enabled":true}"#);
+    for extra in [&["--on-uncertain", "ignore"][..], &["--strict"]] {
+        let mut args = vec!["affected", "--since", "HEAD", "consumer.test.js"];
+        args.extend_from_slice(extra);
+        let got = ok(r, &args);
+        assert_eq!(got.trim(), "consumer.test.js");
+    }
 }

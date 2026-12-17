@@ -78,6 +78,77 @@ fn workspace(files: &[(&str, &str)]) -> tempfile::TempDir {
     d
 }
 
+/// A workspace JSX provider publishes production and development runtimes as
+/// different files. A test that compiles with `@jsxImportSource` depends on
+/// both, so a change that touches only the development file still selects it.
+#[test]
+fn a_development_jsx_runtime_change_selects_the_test() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    write(
+        r,
+        "package.json",
+        r#"{"name":"root","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+    write(r, "jest.config.js", "module.exports = {};\n");
+    write(
+        r,
+        "packages/jsx-provider/package.json",
+        r#"{"name":"jsx-provider","version":"1.0.0","exports":{"./jsx-runtime":"./prod.js","./jsx-dev-runtime":"./dev.js"}}"#,
+    );
+    write(
+        r,
+        "packages/jsx-provider/prod.js",
+        "module.exports = { runtime: 'prod' };\n",
+    );
+    write(
+        r,
+        "packages/jsx-provider/dev.js",
+        "module.exports = { runtime: 'dev' };\n",
+    );
+    write(
+        r,
+        "packages/jsx-provider/other.js",
+        "module.exports = { runtime: 'other' };\n",
+    );
+    write(
+        r,
+        "packages/app/package.json",
+        r#"{"name":"app","version":"1.0.0","dependencies":{"jsx-provider":"*"}}"#,
+    );
+    write(r, "packages/app/jest.config.js", "module.exports = {};\n");
+    write(
+        r,
+        "packages/app/src/button.jsx",
+        "/** @jsxImportSource jsx-provider */\nmodule.exports = () => <button>ok</button>;\n",
+    );
+    write(
+        r,
+        "packages/app/test/button.test.js",
+        "require('../src/button.jsx');\ntest('b', () => {});\n",
+    );
+    write(
+        r,
+        "packages/app/test/plain.test.js",
+        "test('p', () => {});\n",
+    );
+    std::fs::create_dir_all(r.join("node_modules")).unwrap();
+    turborepo_trace_core::os::symlink(
+        "../packages/jsx-provider",
+        r.join("node_modules/jsx-provider"),
+    )
+    .unwrap();
+    assert_eq!(
+        affected(r, "packages/jsx-provider/dev.js"),
+        ["packages/app/test/button.test.js"]
+    );
+    assert_eq!(
+        affected(r, "packages/jsx-provider/prod.js"),
+        ["packages/app/test/button.test.js"]
+    );
+    assert!(affected(r, "packages/jsx-provider/other.js").is_empty());
+}
+
 /// `require('p' + name)`: the start of a package name is in the helper, the
 /// rest comes from the caller, and the module is a workspace package. The
 /// pattern is not expanded (it would span `node_modules`), so the site keeps an
@@ -331,4 +402,68 @@ fn a_pattern_that_a_module_mapper_may_match_is_open() {
     let r = d.path();
     assert_eq!(affected(r, "shared/a.js"), [USER.0]);
     assert_eq!(affected(r, "README.md"), [USER.0]);
+}
+
+/// A change of only the dependency keeps the unchanged test that loads it, in
+/// the enforced selection document. The load is written so a naive scan would
+/// hide it (a comment ended by U+2028/U+2029, an escaped `require`, division
+/// after a contextual word used as a binding).
+#[test]
+fn a_dependency_edit_keeps_the_unchanged_consuming_test() {
+    let cases = [
+        (
+            "unicode line terminator",
+            "require('./dep');\u{2028}// still\u{2029}require('./dep');\n",
+        ),
+        ("escaped loader", "req\\u0075ire('./dep');\n"),
+        (
+            "contextual binding",
+            "const of = require;\nof / require('./dep') / 1;\n",
+        ),
+    ];
+    for (name, load) in cases {
+        let body =
+            format!("const dep = (() => {{ {load} return 1; }})();\ntest('t', () => dep);\n");
+        let d = workspace(&[
+            ("pkgs/p1/dep.js", "module.exports = 1;\n"),
+            ("pkgs/p1/use.test.js", &body),
+        ]);
+        let root = d.path();
+        assert_eq!(
+            affected(root, "pkgs/p1/dep.js"),
+            ["pkgs/p1/use.test.js"],
+            "{name}"
+        );
+        let o = Command::new(support::harness())
+            .args([
+                "affected",
+                "--tests",
+                "jest",
+                "--changed",
+                "pkgs/p1/dep.js",
+                "--format",
+                "selection",
+                "--mode",
+                "enforce",
+            ])
+            .current_dir(root)
+            .output()
+            .expect("run the harness");
+        assert!(
+            o.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        let selected = doc["packages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|pkg| pkg["selected"].as_array().into_iter().flatten())
+            .any(|s| s["path"] == "pkgs/p1/use.test.js");
+        assert!(
+            selected,
+            "{name}: the unchanged test is not selected: {doc}"
+        );
+    }
 }

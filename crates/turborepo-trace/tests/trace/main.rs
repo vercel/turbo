@@ -51,6 +51,7 @@ mod affected_scopes;
 mod affected_services;
 mod affected_shaders;
 mod affected_sharedlibs;
+mod affected_shell_budget;
 mod affected_steering;
 mod affected_task_cwd;
 mod affected_task_selection;

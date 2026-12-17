@@ -518,6 +518,73 @@ fn a_module_only_route_functions_use_is_not_an_input() {
     assert_eq!(since(r, &[]), SITE_TEST);
 }
 
+/// A computed call of a route function, a static getter read while a route-only
+/// helper loads, a renamed export, and a require destructuring default are
+/// load-time changes of the jest tests.
+#[test]
+fn load_time_calls_and_links_select_the_jest_tests() {
+    let d = loading_app();
+    let r = d.path();
+    let computed = LOADING_CONFIG.replace(
+        "export default withPlugin(nextConfig);",
+        "const key = 're' + 'writes';\nvoid nextConfig[key];\nexport default \
+         withPlugin(nextConfig);\n",
+    );
+    write(r, "apps/site/next.config.mjs", &computed);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-q", "-m", "computed route key"]);
+    let head = computed.replace(
+        "return [...flagged, ...lazy];",
+        "return [...flagged, ...lazy, { source: '/z', destination: '/z' }];",
+    );
+    write(r, "apps/site/next.config.mjs", &head);
+    assert_eq!(since(r, &[]), SITE_TEST);
+    reset(r);
+
+    let getter = "class Paths {\n  static get old() { return '/a'; }\n}\nexport const paths = { \
+                  old: Paths.old };\nexport function routes() {\n  return [{ source: paths.old, \
+                  destination: '/b', permanent: false }];\n}\n";
+    write(r, ROUTES, getter);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-q", "-m", "static getter"]);
+    write(r, ROUTES, &getter.replace("return '/a'", "return '/a2'"));
+    assert_eq!(since(r, &[]), SITE_TEST);
+    reset(r);
+
+    let linked = "export function routes() {\n  return [{ source: '/a', destination: '/b', \
+                  permanent: false }];\n}\nexport function extra() { return 1; }\n";
+    write(r, ROUTES, linked);
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-q", "-m", "extra export"]);
+    write(
+        r,
+        ROUTES,
+        &linked.replace("function extra()", "function other()"),
+    );
+    assert_eq!(since(r, &[]), SITE_TEST);
+    reset(r);
+
+    write(
+        r,
+        "apps/site/config/extra.cjs",
+        "module.exports = { extra: 1 };\n",
+    );
+    write(
+        r,
+        "apps/site/next.config.mjs",
+        "const { extra = 1 } = require('./config/extra.cjs');\nconst nextConfig = {\n  async \
+         redirects() { return []; },\n};\nexport default nextConfig;\n",
+    );
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-q", "-m", "require default"]);
+    write(
+        r,
+        "apps/site/config/extra.cjs",
+        "module.exports = { extra: 2 };\n",
+    );
+    assert_eq!(since(r, &[]), SITE_TEST);
+}
+
 /// A helper of an application's config: it takes its own
 /// location when it loads, and a function that only `rewrites()` calls reads a
 /// file and lists the application's directories with a class of a package.
