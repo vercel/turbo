@@ -583,6 +583,95 @@ mod tests {
     }
 
     #[test]
+    fn bun_nested_child_of_a_duplicate_install_invalidates_its_consumer() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let knowledge = test_repository(root);
+        // `foo@1.0.0` is installed twice with the same checksum: hoisted, with
+        // `child@1.0.0`, and nested under `parent`, with the resolved child of
+        // the install `transitive` reaches.
+        let lockfile_for = |nested_child: &str| -> BunLockfile {
+            serde_json::json!({
+                "lockfileVersion": 1,
+                "workspaces": {
+                    "": { "name": "root" },
+                    "direct": { "name": "direct" },
+                    "transitive": { "name": "transitive" },
+                    "unrelated": { "name": "unrelated" }
+                },
+                "packages": {
+                    "foo": ["foo@1.0.0", "", { "dependencies": { "child": "1.0.0" } }, "sha512-foo"],
+                    "parent": ["parent@1.0.0", "", { "dependencies": { "foo": "^1.0.0" } }, "sha512-parent"],
+                    "parent/foo": ["foo@1.0.0", "", { "dependencies": { "child": nested_child } }, "sha512-foo"],
+                    "child": ["child@1.0.0", "", {}, "sha512-child1"],
+                    "parent/child": [format!("child@{nested_child}"), "", {}, "sha512-child2"],
+                    "bar": ["bar@1.0.0", "", {}, "sha512-bar"]
+                }
+            })
+            .to_string()
+            .parse()
+            .unwrap()
+        };
+        let resolve = |nested_child: &str| {
+            let dependencies: HashMap<String, BTreeMap<String, String>> = [
+                ("direct", "foo"),
+                ("transitive", "parent"),
+                ("unrelated", "bar"),
+            ]
+            .into_iter()
+            .map(|(workspace, dependency)| {
+                (
+                    workspace.to_string(),
+                    BTreeMap::from([(dependency.to_string(), "1.0.0".to_string())]),
+                )
+            })
+            .collect();
+            let snapshot = resolve_dependencies(
+                root,
+                &knowledge,
+                Vec::new(),
+                &lockfile_for(nested_child),
+                dependencies,
+                false,
+                AnchoredSystemPathBuf::from_raw("bun.lock").unwrap(),
+            )
+            .unwrap();
+            resolution_data(&snapshot.generation).unwrap().clone()
+        };
+
+        let before = resolve("2.0.0");
+        let after = resolve("3.0.0");
+        let keys = |data: &ExternalResolutionData, workspace: &str| -> Vec<String> {
+            data.package_resolution(workspace)
+                .unwrap()
+                .identities()
+                .iter()
+                .map(|identity| identity.key().to_string())
+                .collect()
+        };
+        assert!(
+            keys(&before, "transitive").contains(&"child@2.0.0".to_string()),
+            "transitive must resolve the child of the install it reaches"
+        );
+        assert!(
+            keys(&after, "transitive").contains(&"child@3.0.0".to_string()),
+            "an update beneath that install must reach its consumer"
+        );
+
+        let ExternalResolutionChanges::Packages(changes) =
+            compare_resolution_data(&after, &before, false, ROOT_PKG_NAME).unwrap()
+        else {
+            panic!("a nested dependency change must not invalidate every workspace");
+        };
+        let changed: Vec<&str> = changes
+            .iter()
+            .map(|change| change.package.as_str())
+            .collect();
+        assert!(changed.contains(&"transitive"), "{changed:?}");
+        assert!(!changed.contains(&"unrelated"), "{changed:?}");
+    }
+
+    #[test]
     fn bun_patch_bytes_change_only_consuming_fingerprints() {
         let temp = tempfile::tempdir().unwrap();
         let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();

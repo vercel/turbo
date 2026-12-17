@@ -310,6 +310,7 @@ fn facts_survive_the_cache_format() {
         (WRAPPED, "get-key.ts"),
         (WRAP, "wrap.ts"),
         (ROUTES, "start-service.ts"),
+        (ARRAY_READS, "pick.ts"),
     ] {
         let f = file_facts(src.as_bytes(), Path::new(name)).expect(name);
         let bytes = encode(&f);
@@ -702,6 +703,47 @@ fn a_module_path_parameter_is_bound_to_its_callers() {
     assert!(b.contains("closed framework/generate.ts record"), "{b}");
     assert!(
         b.contains("dep framework/generate.test.ts:0 require open param"),
+        "{b}"
+    );
+}
+
+/// An array method over a parameter: the receiver it needs and the elements it
+/// hands out are reads of their own, not property names.
+const ARRAY_READS: &str = r#"export function pick(o: { list: string[] }) {
+  let found;
+  o.list.map((x: string) => {
+    found = x;
+  });
+  return found;
+}
+"#;
+
+/// A helper that loads the module a property of its options names. The key
+/// reads like the tracer's name for an array read, and is a property like any
+/// other.
+const MARKED: &str = r#"export function loadConfig(options: { configPath: string }) {
+  return require(options['\u0000array']);
+}
+"#;
+
+#[test]
+fn a_property_named_like_the_array_marker_is_a_property() {
+    let r = Repo::new(&[
+        ("framework/load.ts", MARKED),
+        (
+            "framework/load.test.ts",
+            "import { join } from 'path';\nimport { loadConfig } from './load';\nconst configPath \
+             = join(__dirname, 'fixtures/routes.ts');\nloadConfig({ '\\u0000array': configPath \
+             });\n",
+        ),
+    ]);
+    let b = r.bound(&["framework/load.ts"], LOADS);
+    println!("{b}");
+    assert!(
+        b.contains(
+            "dep framework/load.test.ts:4 require path framework/fixtures/routes.ts <- \
+             framework/load.ts:2"
+        ),
         "{b}"
     );
 }
