@@ -3907,4 +3907,50 @@ mod tests {
             spec.memberships
         );
     }
+
+    /// Quoted fallback and alternate words in ARG parameter expressions use
+    /// Docker lexical rules, including in explicit-context Compose analysis.
+    #[test]
+    fn quoted_arg_fallback_words_keep_real_sources() {
+        let root = std::env::temp_dir().join(format!(
+            "turbo-docker-compose-arg-fallback-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        let src = "FROM alpine\nARG A=${EMPTY:-\"\"}\nCOPY ${A:+src/}file /out\nARG \
+                   B=${EMPTY:-\"src\"}\nCOPY $B/file /out\n";
+        let inline = src
+            .lines()
+            .map(|l| format!("        {l}\n"))
+            .collect::<String>();
+        let yaml = format!(
+            "services:\n  app:\n    build:\n      context: ./app\n      dockerfile_inline: \
+             |\n{inline}"
+        );
+        std::fs::write(root.join("compose.yaml"), yaml).unwrap();
+        let ws = Workspace::from_roots(&root, Vec::<String>::new());
+        let tasks = compose::tasks(&ws, &root.join("compose.yaml"));
+        let service = tasks
+            .iter()
+            .find(|t| t.name == "app")
+            .expect("compose service task");
+        let memberships = &service.spec.memberships;
+        assert!(
+            memberships.iter().any(|m| m.pattern == "{file,file/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            memberships
+                .iter()
+                .any(|m| m.pattern == "{src/file,src/file/**}"),
+            "{memberships:?}"
+        );
+        assert!(
+            service.spec.uncertainties.is_empty(),
+            "{:?}",
+            service.spec.uncertainties
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
 }

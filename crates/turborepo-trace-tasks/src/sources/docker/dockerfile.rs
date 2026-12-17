@@ -540,6 +540,8 @@ pub fn substitute(s: &str, vars: &BuildVars, escape: char) -> Substitution {
         &mut nonempty,
         0,
         &mut out,
+        false,
+        None,
     );
     Substitution {
         text: out.text,
@@ -593,8 +595,10 @@ fn subst_into(
     nonempty: &mut bool,
     depth: usize,
     out: &mut Capped,
+    lexical: bool,
+    initial_quote: Option<char>,
 ) -> bool {
-    if !s.contains('$') {
+    if !lexical && !s.contains('$') {
         if !s.is_empty() {
             *nonempty = true;
         }
@@ -607,9 +611,43 @@ fn subst_into(
         return out.push(s);
     }
     let chars: Vec<char> = s.chars().collect();
+    let mut quote = initial_quote;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
+        if lexical {
+            if quote == Some('\'') {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    *nonempty = true;
+                    if !out.push_char(c) {
+                        return false;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            if c == escape {
+                *nonempty = true;
+                let next = chars.get(i + 1).copied();
+                if !out.push_char(next.unwrap_or(escape)) {
+                    return false;
+                }
+                i += if next.is_some() { 2 } else { 1 };
+                continue;
+            }
+            if c == '"' && quote == Some('"') {
+                quote = None;
+                i += 1;
+                continue;
+            }
+            if quote.is_none() && (c == '"' || c == '\'') {
+                quote = Some(c);
+                i += 1;
+                continue;
+            }
+        }
         if c == escape && chars.get(i + 1) == Some(&'$') {
             *nonempty = true;
             if !out.push_char('$') {
@@ -678,6 +716,8 @@ fn subst_into(
                             nonempty,
                             depth + 1,
                             out,
+                            lexical,
+                            quote,
                         )
                     } else if let Some(w) = modifier.strip_prefix('+') {
                         subst_into(
@@ -689,6 +729,8 @@ fn subst_into(
                             nonempty,
                             depth + 1,
                             out,
+                            lexical,
+                            quote,
                         )
                     } else {
                         // Pattern removal (`#`, `%`, `/`) can empty a
@@ -718,6 +760,8 @@ fn subst_into(
                             nonempty,
                             depth + 1,
                             out,
+                            lexical,
+                            quote,
                         )
                     }
                 } else if let Some(w) = modifier.strip_prefix('-') {
@@ -736,6 +780,8 @@ fn subst_into(
                             nonempty,
                             depth + 1,
                             out,
+                            lexical,
+                            quote,
                         )
                     }
                 } else if let Some(w) = modifier.strip_prefix(":+") {
@@ -749,6 +795,8 @@ fn subst_into(
                             nonempty,
                             depth + 1,
                             out,
+                            lexical,
+                            quote,
                         )
                     } else {
                         true
@@ -764,6 +812,8 @@ fn subst_into(
                             nonempty,
                             depth + 1,
                             out,
+                            lexical,
+                            quote,
                         )
                     } else {
                         true
@@ -834,122 +884,30 @@ fn subst_into(
 
 /// Docker substitution for an `ARG` default whose syntactic quotes and escapes
 /// are still present: quotes are removed, escaped and single-quoted dollars
-/// stay literal, and variables expand only in unquoted or double-quoted text.
+/// stay literal, and variables expand only where Docker expands them.
 pub fn substitute_arg_default(s: &str, vars: &BuildVars, escape: char) -> Substitution {
     let mut unknown = Vec::new();
     let mut nonempty = false;
     let mut depth_limited = false;
     let mut out = Capped::new(s.len());
-    let chars: Vec<char> = s.chars().collect();
-    let mut i = 0;
-    let mut quote: Option<char> = None;
-    let mut complete = true;
-    while i < chars.len() {
-        let c = chars[i];
-        if quote == Some('\'') {
-            if c == '\'' {
-                quote = None;
-                i += 1;
-            } else {
-                nonempty = true;
-                if !out.push_char(c) {
-                    complete = false;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if c == escape {
-            nonempty = true;
-            let next = chars.get(i + 1).copied();
-            if !out.push_char(next.unwrap_or(escape)) {
-                complete = false;
-                break;
-            }
-            i += if next.is_some() { 2 } else { 1 };
-            continue;
-        }
-        if c == '"' && quote == Some('"') {
-            quote = None;
-            i += 1;
-            continue;
-        }
-        if quote.is_none() && (c == '"' || c == '\'') {
-            quote = Some(c);
-            i += 1;
-            continue;
-        }
-        if c == '$' {
-            if let Some(end) = var_end(&chars, i) {
-                let expr: String = chars[i..end].iter().collect();
-                let fit = subst_into(
-                    &expr,
-                    vars,
-                    escape,
-                    &mut unknown,
-                    &mut depth_limited,
-                    &mut nonempty,
-                    0,
-                    &mut out,
-                );
-                if !fit {
-                    complete = false;
-                    break;
-                }
-                i = end;
-            } else {
-                nonempty = true;
-                if !out.push_char('$') {
-                    complete = false;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        nonempty = true;
-        if !out.push_char(c) {
-            complete = false;
-            break;
-        }
-        i += 1;
-    }
+    let complete = subst_into(
+        s,
+        vars,
+        escape,
+        &mut unknown,
+        &mut depth_limited,
+        &mut nonempty,
+        0,
+        &mut out,
+        true,
+        None,
+    );
     Substitution {
         text: out.text,
         unknown,
         overflow: !complete,
         depth_limited,
         nonempty,
-    }
-}
-
-/// The exclusive end of the variable expression starting at `chars[start] ==
-/// '$'`, when it is `$NAME` or `${…}`.
-fn var_end(chars: &[char], start: usize) -> Option<usize> {
-    match chars.get(start + 1) {
-        Some('{') => {
-            let mut depth = 0usize;
-            let mut j = start + 2;
-            while j < chars.len() {
-                match chars[j] {
-                    '{' => depth += 1,
-                    '}' if depth == 0 => return Some(j + 1),
-                    '}' => depth -= 1,
-                    _ => {}
-                }
-                j += 1;
-            }
-            Some(chars.len())
-        }
-        Some(&n) if n.is_ascii_alphabetic() || n == '_' => {
-            let mut j = start + 2;
-            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
-                j += 1;
-            }
-            Some(j)
-        }
-        _ => None,
     }
 }
 
@@ -1193,6 +1151,25 @@ mod tests {
         assert_eq!(ev("\\\\$APP", '\\').text, "\\web");
         // Escaped whitespace stays one value.
         assert_eq!(ev("a\\ b", '\\').text, "a b");
+    }
+
+    #[test]
+    fn arg_defaults_lex_nested_fallback_quotes() {
+        let mut v = BuildVars::new();
+        v.insert("APP".into(), VarValue::Known("web".into()));
+        let ev = |s: &str| substitute_arg_default(s, &v, '\\');
+        let e = ev("${UNSET:-\"\"}");
+        assert!(e.known(), "{e:?}");
+        assert_eq!(e.text, "");
+        assert!(!e.nonempty);
+        let e = ev("${UNSET:-\"src/app\"}");
+        assert!(e.known(), "{e:?}");
+        assert_eq!(e.text, "src/app");
+        assert!(e.nonempty);
+        assert_eq!(ev("${UNSET:-\"$APP\"}").text, "web");
+        assert_eq!(ev("${UNSET:-'$APP'}").text, "$APP");
+        // Outer double quotes carry into the fallback: single quotes are literal.
+        assert_eq!(ev("\"${UNSET:-'x'}\"").text, "'x'");
     }
 
     #[test]
