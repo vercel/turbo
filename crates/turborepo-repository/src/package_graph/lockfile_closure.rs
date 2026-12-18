@@ -10,13 +10,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rayon::prelude::*;
-use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
+use turbopath::{AbsoluteSystemPath, AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_lockfiles::{Lockfile, Package};
 
-use super::{
-    PackageName,
-    dep_splitter::{DependencySplitter, WorkspaceNameIndex, WorkspacePathIndex},
-};
+use super::dep_splitter::classify_manifests;
 use crate::{
     external_resolution::{DeclaredDependency, PeerDeclarations, external_declarations},
     package_json::PackageJson,
@@ -59,65 +56,54 @@ pub fn external_packages(
         .into_par_iter()
         .map(|path| {
             let package_json = PackageJson::load(&path)?;
-            let directory = repo_root.anchor(path.parent().unwrap_or(repo_root))?;
-            Ok((directory, package_json))
+            let manifest_path = AnchoredSystemPathBuf::relative_path_between(repo_root, &path);
+            Ok((manifest_path, package_json))
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    manifests.push((AnchoredSystemPathBuf::default(), root_package_json.clone()));
-
-    // Name-keyed manifests for `workspace:` alias resolution. Nameless
-    // manifests can't be depended on by name but still declare externals.
-    let workspaces: HashMap<PackageName, PackageJson> = manifests
-        .iter()
-        .filter_map(|(directory, package_json)| {
-            let name = if directory.as_str().is_empty() {
-                PackageName::Root
-            } else {
-                PackageName::Other(package_json.name.as_ref()?.as_inner().clone())
-            };
-            Some((name, package_json.clone()))
-        })
-        .collect();
-    let path_index = WorkspacePathIndex::from_directories(manifests.iter().filter_map(
-        |(directory, package_json)| {
-            let name = if directory.as_str().is_empty() {
-                PackageName::Root
-            } else {
-                PackageName::Other(package_json.name.as_ref()?.as_inner().clone())
-            };
-            Some((directory.as_ref(), name))
-        },
+    // The root manifest is supplied separately and is the only root package.
+    // A workspace glob that matches the repository root must not add a second
+    // entry under its own name.
+    manifests.retain(|(manifest_path, _)| {
+        manifest_path
+            .parent()
+            .is_some_and(|directory| !directory.as_str().is_empty())
+    });
+    manifests.push((
+        AnchoredSystemPathBuf::from_raw("package.json")?,
+        root_package_json.clone(),
     ));
+
+    let relative_paths: Vec<&AnchoredSystemPath> = manifests
+        .iter()
+        .map(|(manifest_path, _)| manifest_path.as_ref())
+        .collect();
+    let inputs: Vec<(&AnchoredSystemPath, &PackageJson)> = relative_paths
+        .iter()
+        .zip(manifests.iter())
+        .map(|(manifest_path, (_, package_json))| (*manifest_path, package_json))
+        .collect();
     let link_workspace_packages = package_manager.link_workspace_packages(repo_root);
     let catalogs = package_manager.read_catalogs(repo_root);
-    // Built once so alias dependency lookups borrow workspace entries instead
-    // of allocating an owned `PackageName` per dependency query.
-    let name_index = WorkspaceNameIndex::from_workspaces(&workspaces);
+    let classified = classify_manifests(
+        repo_root,
+        &inputs,
+        Some(root_package_json),
+        link_workspace_packages,
+        catalogs.as_ref(),
+    );
 
     let external_dependencies: HashMap<String, BTreeMap<String, String>> = manifests
         .iter()
-        .map(|(directory, package_json)| {
-            let workspace_dir = repo_root.resolve(directory);
-            let splitter = DependencySplitter::new(
-                repo_root,
-                &workspace_dir,
-                &workspaces,
-                link_workspace_packages,
-                &path_index,
-                &name_index,
-                catalogs.as_ref(),
-            );
+        .zip(classified)
+        .map(|((manifest_path, _), relationships)| {
+            let directory = manifest_path
+                .parent()
+                .map(AnchoredSystemPath::to_owned)
+                .unwrap_or_default();
             let dependencies = external_declarations(
-                package_json
-                    .dependencies_with_kind()
-                    .map(|(name, specifier, kind)| {
-                        DeclaredDependency::from_manifest(
-                            name,
-                            specifier,
-                            kind,
-                            splitter.is_internal(name, specifier).is_none(),
-                        )
-                    }),
+                relationships
+                    .iter()
+                    .map(DeclaredDependency::from_relationship),
                 PeerDeclarations::Drop,
             )
             .into_iter()
