@@ -7960,8 +7960,6 @@ dependencies = [
 name = "turborepo-boundaries"
 version = "0.1.0"
 dependencies = [
- "biome_deserialize",
- "biome_deserialize_macros",
  "biome_diagnostics",
  "camino",
  "dunce",
@@ -7975,13 +7973,10 @@ dependencies = [
  "oxc_span",
  "oxc_syntax",
  "rayon",
- "schemars",
- "serde",
  "tempfile",
  "test-case",
  "thiserror 2.0.18",
  "tracing",
- "ts-rs",
  "turbo-trace",
  "turbopath",
  "turborepo-errors",
@@ -7990,6 +7985,7 @@ dependencies = [
  "turborepo-rayon-compat",
  "turborepo-repository",
  "turborepo-stdio",
+ "turborepo-turbo-json",
  "turborepo-ui",
  "unrs_resolver",
 ]
@@ -9630,7 +9626,6 @@ dependencies = [
  "tracing",
  "ts-rs",
  "turbopath",
- "turborepo-boundaries",
  "turborepo-errors",
  "turborepo-fixed-map",
  "turborepo-repository",
