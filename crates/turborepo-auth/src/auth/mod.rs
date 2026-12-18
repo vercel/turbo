@@ -173,6 +173,39 @@ pub fn has_vercel_dpop_login_in_dir(vercel_cli_dir: &AbsoluteSystemPath) -> bool
     credentials_path.try_exists().unwrap_or(false)
 }
 
+/// Observed state of Turborepo's dedicated `turborepo/auth.json` file.
+#[derive(Debug, Clone)]
+pub enum AuthFileState {
+    /// File is missing, empty, or malformed JSON.
+    AbsentOrInvalid,
+    /// File is valid JSON with no token (such as `{}` written by `turbo
+    /// logout`).
+    LoggedOut,
+    /// File is valid JSON containing a non-empty token.
+    Tokens(crate::AuthTokens),
+}
+
+/// Classifies `turborepo/auth.json` in one read so callers distinguish an
+/// explicit logout (`{}`) from a missing, truncated, or malformed file.
+pub fn read_auth_file_state(path: &AbsoluteSystemPath) -> Result<AuthFileState, Error> {
+    let Some(contents) = path.read_existing_to_string()? else {
+        return Ok(AuthFileState::AbsentOrInvalid);
+    };
+    if contents.trim().is_empty() {
+        return Ok(AuthFileState::AbsentOrInvalid);
+    }
+
+    match crate::Token::parse_auth_file_contents(path, &contents) {
+        Ok(tokens) if tokens.token.is_some() => Ok(AuthFileState::Tokens(tokens)),
+        Ok(_) => Ok(AuthFileState::LoggedOut),
+        Err(Error::InvalidTokenFileFormat { .. }) => {
+            warn!("Ignoring malformed Turbo auth file at {path}");
+            Ok(AuthFileState::AbsentOrInvalid)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExistingTokenSource {
     TurboAuth,
@@ -235,32 +268,44 @@ fn load_auth_tokens(
     turbo_auth_path: &AbsoluteSystemPath,
     turbo_config_path: &AbsoluteSystemPath,
 ) -> Result<crate::AuthTokens, Error> {
-    let turbo_auth_tokens = load_turbo_auth_tokens_from_paths(turbo_auth_path, turbo_config_path)?;
+    let (tokens, _) = load_auth_tokens_with_logout_state(turbo_auth_path, turbo_config_path)?;
+    Ok(tokens)
+}
+
+fn load_auth_tokens_with_logout_state(
+    turbo_auth_path: &AbsoluteSystemPath,
+    turbo_config_path: &AbsoluteSystemPath,
+) -> Result<(crate::AuthTokens, bool), Error> {
+    let (turbo_auth_tokens, turbo_auth_logged_out) =
+        load_turbo_auth_tokens_from_paths(turbo_auth_path, turbo_config_path)?;
     let Some(turbo_token) = turbo_auth_tokens.token.as_ref() else {
-        return Ok(turbo_auth_tokens);
+        return Ok((turbo_auth_tokens, turbo_auth_logged_out));
     };
 
     if turbo_auth_tokens.refresh_token.is_some() && turbo_auth_tokens.expires_at.is_some() {
-        return Ok(turbo_auth_tokens);
+        return Ok((turbo_auth_tokens, turbo_auth_logged_out));
     }
 
     if !turbo_token.is_saved_vercel() {
-        return Ok(turbo_auth_tokens);
+        return Ok((turbo_auth_tokens, turbo_auth_logged_out));
     }
     let vercel_auth_tokens = load_legacy_auth_tokens(Some(turbo_token))?;
     if vercel_auth_tokens.token.is_none() {
-        return Ok(turbo_auth_tokens);
+        return Ok((turbo_auth_tokens, turbo_auth_logged_out));
     }
 
-    Ok(crate::AuthTokens {
-        token: turbo_auth_tokens.token,
-        refresh_token: turbo_auth_tokens
-            .refresh_token
-            .or(vercel_auth_tokens.refresh_token),
-        expires_at: turbo_auth_tokens
-            .expires_at
-            .or(vercel_auth_tokens.expires_at),
-    })
+    Ok((
+        crate::AuthTokens {
+            token: turbo_auth_tokens.token,
+            refresh_token: turbo_auth_tokens
+                .refresh_token
+                .or(vercel_auth_tokens.refresh_token),
+            expires_at: turbo_auth_tokens
+                .expires_at
+                .or(vercel_auth_tokens.expires_at),
+        },
+        turbo_auth_logged_out,
+    ))
 }
 
 fn load_tokens_from_path(
@@ -293,17 +338,19 @@ fn path_contains_token(
 fn load_turbo_auth_tokens_from_paths(
     turbo_auth_path: &AbsoluteSystemPath,
     turbo_config_path: &AbsoluteSystemPath,
-) -> Result<crate::AuthTokens, Error> {
-    if let Some(tokens) = load_tokens_from_path(turbo_auth_path, "Turbo auth file")? {
-        return Ok(tokens);
-    }
+) -> Result<(crate::AuthTokens, bool), Error> {
+    let turbo_auth_logged_out = match read_auth_file_state(turbo_auth_path)? {
+        AuthFileState::Tokens(tokens) => return Ok((tokens, false)),
+        AuthFileState::LoggedOut => true,
+        AuthFileState::AbsentOrInvalid => false,
+    };
 
     let mut tokens =
         load_tokens_from_path(turbo_config_path, "Turbo config file")?.unwrap_or_default();
     tokens.token = tokens
         .token
         .map(|token| Credential::generic(token.expose().into()));
-    Ok(tokens)
+    Ok((tokens, turbo_auth_logged_out))
 }
 
 pub(crate) fn classify_existing_vercel_token(token: &str) -> Result<ExistingTokenSource, Error> {
@@ -498,7 +545,8 @@ async fn get_token_with_refresh_inner(
 
     let turbo_auth_path = turbo_config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_AUTH_FILE]);
     let turbo_config_path = turbo_config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_TOKEN_FILE]);
-    let auth_tokens = load_auth_tokens(&turbo_auth_path, &turbo_config_path)?;
+    let (auth_tokens, turbo_auth_logged_out) =
+        load_auth_tokens_with_logout_state(&turbo_auth_path, &turbo_config_path)?;
 
     if let Some(token) = &auth_tokens.token {
         if !token.is_saved_vercel() {
@@ -525,7 +573,7 @@ async fn get_token_with_refresh_inner(
         } else {
             Ok(Some(token.clone()))
         }
-    } else if turbo_auth_path.try_exists().unwrap_or(false) {
+    } else if turbo_auth_logged_out {
         Ok(None)
     } else {
         exchange_legacy_auth_token(&turbo_auth_path, None, allow_legacy_token_fallback).await
@@ -596,9 +644,9 @@ mod tests {
     use turborepo_types::{Credential, SecretString};
 
     use super::{
-        ExistingTokenSource, can_refresh_token, classify_existing_vercel_token,
+        AuthFileState, ExistingTokenSource, can_refresh_token, classify_existing_vercel_token,
         get_token_with_refresh, has_vercel_dpop_login_in_dir, is_vercel, load_auth_tokens,
-        recover_token_after_forbidden, should_skip_existing_token_for_login,
+        read_auth_file_state, recover_token_after_forbidden, should_skip_existing_token_for_login,
     };
     use crate::{
         AuthTokens, TURBO_AUTH_FILE, TURBO_TOKEN_DIR, TURBO_TOKEN_FILE, Token,
@@ -942,6 +990,44 @@ mod tests {
             env::remove_var("TURBO_CONFIG_DIR_PATH");
             env::remove_var("VERCEL_CONFIG_DIR_PATH");
         }
+    }
+
+    #[test]
+    fn test_read_auth_file_state_distinguishes_logout_from_malformed_and_empty() {
+        let dir = create_mock_turbo_config_dir();
+        let auth_path = dir.join_component("auth.json");
+
+        assert!(matches!(
+            read_auth_file_state(&auth_path).unwrap(),
+            AuthFileState::AbsentOrInvalid
+        ));
+
+        auth_path.create_with_contents("").unwrap();
+        assert!(matches!(
+            read_auth_file_state(&auth_path).unwrap(),
+            AuthFileState::AbsentOrInvalid
+        ));
+
+        auth_path.create_with_contents("{not-json").unwrap();
+        assert!(matches!(
+            read_auth_file_state(&auth_path).unwrap(),
+            AuthFileState::AbsentOrInvalid
+        ));
+
+        auth_path.create_with_contents("{}").unwrap();
+        assert!(matches!(
+            read_auth_file_state(&auth_path).unwrap(),
+            AuthFileState::LoggedOut
+        ));
+
+        auth_path
+            .create_with_contents(r#"{"token":"turbo-token"}"#)
+            .unwrap();
+        assert!(matches!(
+            read_auth_file_state(&auth_path).unwrap(),
+            AuthFileState::Tokens(tokens)
+                if tokens.token.as_ref().map(Credential::expose) == Some("turbo-token")
+        ));
     }
 
     #[test]

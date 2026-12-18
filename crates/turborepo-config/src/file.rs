@@ -136,25 +136,28 @@ impl ResolvedConfigurationOptions for AuthFile {
                 }
             };
 
-        let has_turbo_auth_file = self
-            .path
-            .as_deref()
-            .is_some_and(|path| path.try_exists().unwrap_or(false));
-
-        let mut token = self
-            .path
-            .as_deref()
-            .map(load_token)
-            .transpose()?
-            .flatten()
-            .map(|token| Credential::saved_vercel(token.into_inner().expose().into()));
+        let (mut token, suppress_legacy_fallback) = match self.path.as_deref() {
+            Some(path) => match turborepo_auth::read_auth_file_state(path) {
+                Ok(turborepo_auth::AuthFileState::Tokens(tokens)) => (tokens.token, false),
+                Ok(turborepo_auth::AuthFileState::LoggedOut) => (None, true),
+                Ok(turborepo_auth::AuthFileState::AbsentOrInvalid) => (None, false),
+                Err(turborepo_auth::Error::Io(error)) => {
+                    return Err(Error::FailedToReadConfig {
+                        config_path: path.to_owned(),
+                        error,
+                    });
+                }
+                Err(e) => return Err(e.into()),
+            },
+            None => (None, false),
+        };
 
         if token.is_none() {
             token = self.fallback.clone();
         }
 
         if token.is_none()
-            && !has_turbo_auth_file
+            && !suppress_legacy_fallback
             && let Some(path) = self.legacy_path.as_ref()
         {
             token = load_token(path)?

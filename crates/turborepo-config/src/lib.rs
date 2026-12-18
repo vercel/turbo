@@ -1981,9 +1981,21 @@ mod test {
             .unwrap();
         inputs.global_auth_path.create_with_contents("{}").unwrap();
         let logged_out_turbo_auth = TurborepoConfigBuilder::new(&repo)
-            .build_with_inputs(HashMap::new(), inputs)
+            .build_with_inputs(HashMap::new(), inputs.clone())
             .unwrap();
         assert!(logged_out_turbo_auth.token().is_none());
         assert!(logged_out_turbo_auth.vercel_dpop_login_detected());
+
+        for broken in ["", "{not-json"] {
+            inputs
+                .global_auth_path
+                .create_with_contents(broken)
+                .unwrap();
+            let with_broken_turbo_auth = TurborepoConfigBuilder::new(&repo)
+                .build_with_inputs(HashMap::new(), inputs.clone())
+                .unwrap();
+            assert_eq!(with_broken_turbo_auth.token(), Some("legacy-vercel-token"));
+            assert!(!with_broken_turbo_auth.vercel_dpop_login_detected());
+        }
     }
 }
