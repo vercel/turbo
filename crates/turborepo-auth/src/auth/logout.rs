@@ -1,14 +1,10 @@
 use tracing::error;
 use turbopath::AbsoluteSystemPath;
 use turborepo_api_client::TokenClient;
-use turborepo_dirs::{config_dir, vercel_config_dir};
 use turborepo_secret::Credential;
 use turborepo_ui::{GREY, cprintln};
 
-use crate::{
-    AuthTokens, Error, LogoutOptions, TURBO_AUTH_FILE, TURBO_TOKEN_DIR, TURBO_TOKEN_FILE, Token,
-    VERCEL_TOKEN_DIR, VERCEL_TOKEN_FILE,
-};
+use crate::{AuthPaths, AuthTokens, Error, LogoutOptions, Token};
 
 pub async fn logout<T: TokenClient>(options: &LogoutOptions<T>) -> Result<(), Error> {
     if let Err(err) = options.remove_tokens().await {
@@ -93,22 +89,17 @@ impl<T: TokenClient> LogoutOptions<T> {
         &self,
         vercel_client: &impl TokenClient,
     ) -> Result<(), Error> {
-        let turbo_auth_path =
-            config_dir()?.map(|dir| dir.join_components(&[TURBO_TOKEN_DIR, TURBO_AUTH_FILE]));
-        let turbo_config_path =
-            config_dir()?.map(|dir| dir.join_components(&[TURBO_TOKEN_DIR, TURBO_TOKEN_FILE]));
-        let legacy_path = vercel_config_dir()?
-            .map(|dir| dir.join_components(&[VERCEL_TOKEN_DIR, VERCEL_TOKEN_FILE]));
+        let paths = AuthPaths::from_environment()?;
         let mut revoked = std::collections::HashMap::<String, bool>::new();
         let mut first_error = None;
         for (path, saved_vercel) in [
-            (turbo_auth_path, true),
-            (legacy_path, true),
-            (turbo_config_path, false),
+            (paths.turbo_auth_path(), true),
+            (paths.legacy_auth_path(), true),
+            (paths.turbo_config_path(), false),
         ] {
             let Some(path) = path else { continue };
             let token = if self.invalidate {
-                match Self::token_at_path(&path) {
+                match Self::token_at_path(path) {
                     Ok(token) => token,
                     Err(Error::InvalidTokenFileFormat { .. }) => None,
                     Err(err) => {
@@ -128,10 +119,10 @@ impl<T: TokenClient> LogoutOptions<T> {
             }
             let invalidate = self.invalidate && previous.is_none();
             let result = if saved_vercel {
-                self.try_remove_token(&path, invalidate, true, vercel_client)
+                self.try_remove_token(path, invalidate, true, vercel_client)
                     .await
             } else {
-                self.try_remove_token(&path, invalidate, false, &self.api_client)
+                self.try_remove_token(path, invalidate, false, &self.api_client)
                     .await
             };
             if let Some(token) = token {
@@ -159,6 +150,7 @@ mod tests {
     use url::Url;
 
     use super::*;
+    use crate::AuthDirs;
 
     struct MockApiClient {
         pub succeed_delete_request: bool,
@@ -443,17 +435,26 @@ mod tests {
         let _lock = crate::auth::tests::ENV_LOCK.lock().await;
         let turbo_dir = tempdir().expect("Failed to create turbo dir");
         let vercel_dir = tempdir().expect("Failed to create vercel dir");
-        let turbo_path =
-            AbsoluteSystemPathBuf::try_from(turbo_dir.path().join("turborepo/config.json"))
-                .expect("could not create turbo path");
-        let legacy_path =
-            AbsoluteSystemPathBuf::try_from(vercel_dir.path().join("com.vercel.cli/auth.json"))
-                .expect("could not create legacy path");
+        let turbo_dir =
+            AbsoluteSystemPathBuf::try_from(turbo_dir.path().to_path_buf()).expect("turbo dir");
+        let vercel_dir =
+            AbsoluteSystemPathBuf::try_from(vercel_dir.path().to_path_buf()).expect("vercel dir");
 
-        fs::create_dir_all(turbo_dir.path().join("turborepo"))
-            .expect("Failed to create turbo auth dir");
-        fs::create_dir_all(vercel_dir.path().join("com.vercel.cli"))
-            .expect("Failed to create legacy auth dir");
+        let paths = AuthPaths::from_dirs(AuthDirs {
+            turbo: Some(&turbo_dir),
+            vercel: Some(&vercel_dir),
+        });
+        let turbo_path = paths
+            .turbo_config_path()
+            .expect("turbo config path")
+            .to_owned();
+        let legacy_path = paths
+            .legacy_auth_path()
+            .expect("legacy auth path")
+            .to_owned();
+
+        turbo_path.ensure_dir().expect("turbo config dir");
+        legacy_path.ensure_dir().expect("legacy auth dir");
         turbo_path
             .create_with_contents(r#"{"token":"turbo-token"}"#)
             .expect("could not create turbo auth file");
@@ -462,8 +463,8 @@ mod tests {
             .expect("could not create legacy auth file");
 
         unsafe {
-            env::set_var("TURBO_CONFIG_DIR_PATH", turbo_dir.path());
-            env::set_var("VERCEL_CONFIG_DIR_PATH", vercel_dir.path());
+            env::set_var("TURBO_CONFIG_DIR_PATH", turbo_dir.as_path());
+            env::set_var("VERCEL_CONFIG_DIR_PATH", vercel_dir.as_path());
         }
 
         let logout_options = LogoutOptions {
