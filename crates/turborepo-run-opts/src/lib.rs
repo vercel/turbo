@@ -747,23 +747,18 @@ impl RunOpts {
         // so as not to have out-of-order log lines
         matches!(self.log_order, ResolvedLogOrder::Grouped) && self.is_github_actions
     }
+
+    pub fn hash_config(&self) -> turborepo_task_hash::HashConfig {
+        turborepo_task_hash::HashConfig {
+            framework_inference: self.framework_inference,
+            single_package: self.single_package,
+            env_mode: self.env_mode,
+            pass_through_args: self.pass_through_args.clone(),
+        }
+    }
 }
 
 // Implement RunOptsInfo for RunOpts to allow use with turborepo-run-summary
-impl turborepo_types::RunOptsHashInfo for RunOpts {
-    fn framework_inference(&self) -> bool {
-        self.framework_inference
-    }
-
-    fn single_package(&self) -> bool {
-        self.single_package
-    }
-
-    fn pass_through_args(&self) -> &[String] {
-        &self.pass_through_args
-    }
-}
-
 impl RunOptsInfo for RunOpts {
     fn dry_run(&self) -> Option<DryRunMode> {
         self.dry_run
@@ -1418,5 +1413,54 @@ mod test {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn run_opts_hash_config_maps_resolved_hashing_fields() {
+        let mut run_opts = RunOpts {
+            tasks: vec!["build".to_string()],
+            concurrency: 4,
+            parallel: false,
+            env_mode: EnvMode::Loose,
+            cache_dir: camino::Utf8PathBuf::from(".turbo/cache"),
+            is_shared_worktree_cache: false,
+            framework_inference: false,
+            profile: None,
+            continue_on_error: ContinueMode::Never,
+            pass_through_args: vec!["--flag".to_string(), "value".to_string()],
+            only: false,
+            dry_run: None,
+            graph: None,
+            daemon: None,
+            single_package: false,
+            log_prefix: ResolvedLogPrefix::Task,
+            log_order: ResolvedLogOrder::Stream,
+            summarize: false,
+            is_github_actions: false,
+            ui_mode: UIMode::Stream,
+        };
+
+        assert_eq!(
+            run_opts.hash_config(),
+            turborepo_task_hash::HashConfig {
+                framework_inference: false,
+                single_package: false,
+                env_mode: EnvMode::Loose,
+                pass_through_args: vec!["--flag".to_string(), "value".to_string()],
+            }
+        );
+
+        run_opts.single_package = true;
+        run_opts.framework_inference = true;
+        run_opts.env_mode = EnvMode::Strict;
+        assert_eq!(
+            run_opts.hash_config(),
+            turborepo_task_hash::HashConfig {
+                framework_inference: true,
+                single_package: true,
+                env_mode: EnvMode::Strict,
+                pass_through_args: vec!["--flag".to_string(), "value".to_string()],
+            }
+        );
     }
 }

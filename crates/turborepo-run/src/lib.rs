@@ -228,7 +228,7 @@ impl RunHashInputs {
         let engine = &run.execution.engine;
         let mut task_hasher = TaskHasher::new(
             self.package_inputs_hashes.clone(),
-            &run.execution.opts.run_opts,
+            run.execution.opts.run_opts.hash_config(),
             &run.execution.env_at_execution_start,
             &self.global_hashes,
             run.repo_root(),
@@ -245,7 +245,6 @@ impl RunHashInputs {
         let mut order = toposort(graph, None).map_err(|_| Error::TaskGraphCycle)?;
         order.reverse();
 
-        let global_env_mode = run.execution.opts.run_opts.env_mode;
         let mut hashes = HashMap::with_capacity(order.len());
         let mut deferred = HashSet::new();
         for node in order {
@@ -263,7 +262,6 @@ impl RunHashInputs {
                 .pkg_dep_graph()
                 .package_task_context(&package_name)
                 .ok_or(Error::MissingTaskGraphEntry)?;
-            let env_mode = definition.env_mode.unwrap_or(global_env_mode);
 
             // A task with inputs that only exist after its dependencies run
             // is hashed at execution time, as a dry run reports it.
@@ -285,7 +283,6 @@ impl RunHashInputs {
                     hash: Some(task_hasher.calculate_task_hash(
                         task_id,
                         definition,
-                        env_mode,
                         &package_context,
                         &dependency_set,
                         telemetry,
@@ -1471,6 +1468,7 @@ impl Run {
             run_tracker,
             &self.execution.task_access,
             &self.execution.opts.run_opts,
+            self.execution.opts.run_opts.hash_config(),
             hash_inputs.package_inputs_hashes.clone(),
             &self.execution.env_at_execution_start,
             &hash_inputs.global_hashes,

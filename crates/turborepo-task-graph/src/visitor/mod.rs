@@ -33,7 +33,7 @@ use turborepo_task_executor::{
     InternalError as TaskInternalError, TaskOutput, command_invokes_turbo,
 };
 use turborepo_task_hash::{
-    DeferredHashInputs, Error as TaskHashError, GlobalHashableInputs, GlobalHashes,
+    DeferredHashInputs, Error as TaskHashError, GlobalHashableInputs, GlobalHashes, HashConfig,
     PackageInputsHashes, TaskHashRequest, TaskHasher,
 };
 use turborepo_task_id::TaskId;
@@ -58,7 +58,7 @@ pub struct Visitor<'a, R: TaskGraphRunOpts> {
     run_cache: Arc<RunCache>,
     run_tracker: RunTracker,
     task_access: &'a TaskAccess,
-    task_hasher: TaskHasher<'a, R>,
+    task_hasher: TaskHasher<'a>,
     _repo_index: Option<&'a RepoGitIndex>,
     is_watch: bool,
     ui_sender: Option<UISender>,
@@ -245,6 +245,7 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
         run_tracker: RunTracker,
         task_access: &'a TaskAccess,
         run_opts: &'a R,
+        hash_config: HashConfig,
         package_inputs_hashes: PackageInputsHashes,
         env_at_execution_start: &'a EnvironmentVariableMap,
         global_hashes: &'a GlobalHashes,
@@ -257,11 +258,12 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
         micro_frontends_configs: Option<&'a MicrofrontendsConfigs>,
         external_deps_hashes: Option<HashMap<String, String>>,
     ) -> Result<Self, Error> {
+        let global_env_mode = hash_config.env_mode;
         let (task_hasher, color_cache, grouping_layer) = {
             let _span = tracing::info_span!("visitor_new").entered();
             let mut task_hasher = TaskHasher::new(
                 package_inputs_hashes,
-                run_opts,
+                hash_config,
                 env_at_execution_start,
                 global_hashes,
                 &repo.repo_root,
@@ -305,7 +307,7 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
         Ok(Self {
             color_cache,
             dry: false,
-            global_env_mode: run_opts.env_mode(),
+            global_env_mode,
             grouping_layer,
             manager,
             repo,
@@ -347,7 +349,7 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
             .task_definition(task_id)
             .ok_or(Error::MissingDefinition)?;
 
-        let task_env_mode = task_definition.env_mode.unwrap_or(self.global_env_mode);
+        let task_env_mode = self.task_hasher.task_env_mode(task_definition);
 
         let dependency_set = engine
             .dependencies(task_id)
@@ -361,15 +363,12 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
         let task_hash = self.task_hasher.calculate_task_hash(
             task_id,
             task_definition,
-            task_env_mode,
             &package_context,
             &dependency_set,
             task_hash_telemetry,
         )?;
 
-        let execution_env = self
-            .task_hasher
-            .env(task_id, task_env_mode, task_definition)?;
+        let execution_env = self.task_hasher.env(task_id, task_definition)?;
 
         Ok(PrecomputedTask::Ready {
             task_hash,
@@ -653,7 +652,6 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
                 let task_definition = engine
                     .task_definition(task_id)
                     .ok_or(Error::MissingDefinition)?;
-                let task_env_mode = task_definition.env_mode.unwrap_or(self.global_env_mode);
 
                 let dependency_set = engine
                     .dependencies(task_id)
@@ -682,7 +680,6 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
                         self.task_hasher.insert_deferred_hash(
                             task_id,
                             task_definition,
-                            task_env_mode,
                             &package_context,
                         )?;
                     }
@@ -835,8 +832,6 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
                             EnvironmentVariableMap::default(),
                         )
                     } else {
-                        let task_env_mode =
-                            task_definition.env_mode.unwrap_or(self.global_env_mode);
                         let dependency_set = match engine.dependencies(&info) {
                             Some(dependency_set) => dependency_set,
                             None => {
@@ -861,7 +856,6 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
                                 TaskHashRequest {
                                     task_id: &info,
                                     task_definition,
-                                    task_env_mode,
                                     package_context: &package_context,
                                     dependency_set: &dependency_set,
                                     telemetry: task_hash_telemetry,
@@ -886,7 +880,6 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
                             match self.task_hasher.calculate_task_hash(
                                 &info,
                                 task_definition,
-                                task_env_mode,
                                 &package_context,
                                 &dependency_set,
                                 task_hash_telemetry,
@@ -898,14 +891,13 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
                                 }
                             }
                         };
-                        let execution_env =
-                            match self.task_hasher.env(&info, task_env_mode, task_definition) {
-                                Ok(env) => env,
-                                Err(err) => {
-                                    dispatch_error = Some(Error::TaskHash(err));
-                                    break;
-                                }
-                            };
+                        let execution_env = match self.task_hasher.env(&info, task_definition) {
+                            Ok(env) => env,
+                            Err(err) => {
+                                dispatch_error = Some(Error::TaskHash(err));
+                                break;
+                            }
+                        };
                         if let Err(err) = self.precompute_unblocked_deferred_hashes(
                             &engine,
                             telemetry,

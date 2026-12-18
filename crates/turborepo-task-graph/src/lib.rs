@@ -2,8 +2,8 @@ mod visitor;
 
 pub use turborepo_task_executor::ManagedEnvironment;
 use turborepo_types::{
-    ContinueMode, EnvMode, ResolvedLogOrder, ResolvedLogPrefix, RunOptsHashInfo, RunOptsInfo,
-    TaskArgs, TaskDefinition, UIMode,
+    ContinueMode, EnvMode, ResolvedLogOrder, ResolvedLogPrefix, RunOptsInfo, TaskArgs,
+    TaskDefinition, UIMode,
 };
 pub use visitor::{Error as VisitorError, Visitor};
 
@@ -14,7 +14,7 @@ type Engine = turborepo_engine::Engine<turborepo_engine::Built, TaskDefinition>;
 /// Keeping this interface in the task-graph crate lets CLI-specific option
 /// types provide execution settings without introducing a dependency on the CLI
 /// crate.
-pub trait TaskGraphRunOpts: RunOptsHashInfo + RunOptsInfo + Sync {
+pub trait TaskGraphRunOpts: RunOptsInfo + Sync {
     fn task_args(&self) -> TaskArgs<'_>;
     fn concurrency(&self) -> u32;
     fn env_mode(&self) -> EnvMode;

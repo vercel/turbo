@@ -19,7 +19,7 @@ use turborepo_repository::{
 };
 use turborepo_run_summary::{GlobalEnvVarSummary, GlobalHashSummary};
 use turborepo_scm::SCM;
-use turborepo_types::{EnvMode, GlobalHashInputs as GlobalHashInputsTrait};
+use turborepo_types::EnvMode;
 
 pub const GLOBAL_CACHE_KEY: &str = "I can’t see ya, but I know you’re here";
 
@@ -332,51 +332,6 @@ impl<'a> TryFrom<GlobalHashableInputs<'a>> for GlobalHashSummary<'a> {
             },
             engines,
         })
-    }
-}
-
-// Implement GlobalHashInputs trait for use with turborepo-run-summary
-impl<'a> GlobalHashInputsTrait for GlobalHashableInputs<'a> {
-    fn root_key(&self) -> &str {
-        self.global_cache_key
-    }
-
-    fn global_cache_key(&self) -> &str {
-        self.global_cache_key
-    }
-
-    fn global_file_hash_map(&self) -> &HashMap<RelativeUnixPathBuf, String> {
-        &self.global_file_hash_map
-    }
-
-    fn root_external_deps_hash(&self) -> &str {
-        self.root_external_dependencies_hash.unwrap_or("")
-    }
-
-    fn env(&self) -> &[String] {
-        self.env
-    }
-
-    fn resolved_env_vars(&self) -> Option<&HashMap<String, String>> {
-        use std::ops::Deref;
-        self.resolved_env_vars.as_ref().map(|d| d.all.deref())
-    }
-
-    fn pass_through_env(&self) -> Option<&[String]> {
-        self.pass_through_env
-    }
-
-    fn env_mode(&self) -> turborepo_types::EnvMode {
-        self.env_mode
-    }
-
-    fn framework_inference(&self) -> bool {
-        self.framework_inference
-    }
-
-    fn dot_env(&self) -> Option<&[RelativeUnixPathBuf]> {
-        // GlobalHashableInputs doesn't track dot_env directly
-        None
     }
 }
 

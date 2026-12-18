@@ -21,6 +21,7 @@ turborepo-ci = { workspace = true }
 turborepo-config = { workspace = true }
 turborepo-task-executor = { workspace = true }
 turborepo-task-graph = { workspace = true }
+turborepo-task-hash = { workspace = true }
 turborepo-turbo-json = { workspace = true }
 turborepo-types = { workspace = true }
 
