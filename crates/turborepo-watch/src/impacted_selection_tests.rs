@@ -2,8 +2,8 @@ use std::{collections::HashSet, fs, sync::Arc};
 
 use serde_json::json;
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
-use turborepo_daemon::PackageChangeEvent;
 use turborepo_engine::Building;
+use turborepo_filewatch::PackageChangeEvent;
 use turborepo_repository::{
     discovery::{DiscoveryResponse, WorkspaceData},
     package_graph::{PackageGraph, PackageName},

@@ -12,12 +12,9 @@ use radix_trie::{Trie, TrieCommon};
 use tokio::sync::{Mutex, Notify, broadcast, oneshot, watch};
 use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf};
 use turborepo_config::{CONFIG_FILE, CONFIG_FILE_JSONC, resolve_turbo_config_path};
-use turborepo_daemon::{
-    PackageChangeEvent, PackageChangesWatcher as PackageChangesWatcherTrait,
-    RepositoryDiscoveryError,
-};
 use turborepo_filewatch::{
-    RepositoryIgnore, WatchScope, WatchSource,
+    PackageChangeEvent, PackageChangesWatcher as PackageChangesWatcherTrait,
+    RepositoryDiscoveryError, RepositoryIgnore, WatchScope, WatchSource,
     hash_watcher::{Error as HashWatcherError, HashSpec, HashWatcher, InputGlobs},
 };
 use turborepo_microfrontends_config::UnifiedTurboJsonLoader;

@@ -17,10 +17,10 @@ use tokio::{
 use tracing::{debug, instrument, trace};
 use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
 use turborepo_config::resolve_turbo_config_path;
-use turborepo_daemon::{PackageChangeEvent, PackageChangesWatcher as PackageChangesWatcherTrait};
 use turborepo_engine::TaskNode;
 use turborepo_filewatch::{
-    FileSystemWatcher, cookies::CookieWriter, globwatcher::GlobWatcher, hash_watcher::HashWatcher,
+    FileSystemWatcher, PackageChangeEvent, PackageChangesWatcher as PackageChangesWatcherTrait,
+    cookies::CookieWriter, globwatcher::GlobWatcher, hash_watcher::HashWatcher,
     package_watcher::PackageWatcher,
 };
 use turborepo_package_watcher::package_changes_watcher::PackageChangesWatcher;
@@ -1128,7 +1128,7 @@ mod test {
 
     use tokio::sync::{Notify, broadcast, oneshot};
     use turbopath::AnchoredSystemPathBuf;
-    use turborepo_daemon::PackageChangeEvent;
+    use turborepo_filewatch::PackageChangeEvent;
     use turborepo_repository::{package_graph::PackageName, toolchain::WatchSpec};
 
     use super::{
