@@ -21,9 +21,19 @@ const TERM_PROGRAM_VERSION_ENV_VAR: &str = "TERM_PROGRAM_VERSION";
 const SHELL_ENV_VAR: &str = "SHELL";
 
 /// The environment `turbo` was started with.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Env {
     vars: Arc<HashMap<OsString, OsString>>,
+    case_insensitive: bool,
+}
+
+impl Default for Env {
+    fn default() -> Self {
+        Self {
+            vars: Arc::new(HashMap::new()),
+            case_insensitive: cfg!(windows),
+        }
+    }
 }
 
 impl Env {
@@ -34,21 +44,43 @@ impl Env {
 
     /// Builds a snapshot from an arbitrary set of variables.
     pub fn from_vars(vars: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        Self::from_vars_with_case(vars, cfg!(windows))
+    }
+
+    fn from_vars_with_case(
+        vars: impl IntoIterator<Item = (OsString, OsString)>,
+        case_insensitive: bool,
+    ) -> Self {
+        let map = vars
+            .into_iter()
+            .map(|(key, value)| {
+                let key = if case_insensitive {
+                    key.to_ascii_lowercase()
+                } else {
+                    key
+                };
+                (key, value)
+            })
+            .collect();
         Self {
-            vars: Arc::new(vars.into_iter().collect()),
+            vars: Arc::new(map),
+            case_insensitive,
         }
     }
 
     /// The value of `name`, when it is set to valid UTF-8.
     pub fn var(&self, name: &str) -> Option<&str> {
-        self.vars
-            .get(OsStr::new(name))
-            .and_then(|value| value.to_str())
+        self.var_os(name).and_then(OsStr::to_str)
     }
 
     /// The value of `name`, whether or not it is valid UTF-8.
     pub fn var_os(&self, name: &str) -> Option<&OsStr> {
-        self.vars.get(OsStr::new(name)).map(OsString::as_os_str)
+        if self.case_insensitive {
+            let lowered = name.to_ascii_lowercase();
+            self.vars.get(OsStr::new(&lowered)).map(OsString::as_os_str)
+        } else {
+            self.vars.get(OsStr::new(name)).map(OsString::as_os_str)
+        }
     }
 
     /// Every variable with its name lowercased, the form the configuration
@@ -129,6 +161,24 @@ mod tests {
         assert!(env(&[("CI", "1")]).ci());
         assert!(!env(&[("CI", "")]).ci());
         assert!(!env(&[]).ci());
+    }
+
+    #[test]
+    fn case_insensitive_mode_matches_mixed_case_names_for_windows() {
+        let env = Env::from_vars_with_case(
+            [
+                (OsString::from("ci"), OsString::from("1")),
+                (OsString::from("Term"), OsString::from("dumb")),
+                (
+                    OsString::from("term_program"),
+                    OsString::from("Windows_Terminal"),
+                ),
+            ],
+            true,
+        );
+        assert!(env.ci());
+        assert_eq!(env.term(), Some("dumb"));
+        assert_eq!(env.term_program(), Some("Windows_Terminal"));
     }
 
     #[test]
