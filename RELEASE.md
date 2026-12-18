@@ -286,13 +286,13 @@ This runs TypeScript type checking and all Jest/Vitest tests for JavaScript pack
 
 **Build Targets**:
 
-| Platform    | Target Triple                | Runner                 | Binary Name |
-| ----------- | ---------------------------- | ---------------------- | ----------- |
-| macOS x64   | `x86_64-apple-darwin`        | `macos-15-xlarge`      | `turbo`     |
-| macOS ARM64 | `aarch64-apple-darwin`       | `macos-15-xlarge`      | `turbo`     |
-| Linux x64   | `x86_64-unknown-linux-musl`  | `ubuntu-24.04`         | `turbo`     |
-| Linux ARM64 | `aarch64-unknown-linux-musl` | `ubuntu-24.04`         | `turbo`     |
-| Windows x64 | `x86_64-pc-windows-msvc`     | `windows-2022`         | `turbo.exe` |
+| Platform    | Target Triple                | Runner            | Binary Name |
+| ----------- | ---------------------------- | ----------------- | ----------- |
+| macOS x64   | `x86_64-apple-darwin`        | `macos-15-xlarge` | `turbo`     |
+| macOS ARM64 | `aarch64-apple-darwin`       | `macos-15-xlarge` | `turbo`     |
+| Linux x64   | `x86_64-unknown-linux-musl`  | `ubuntu-24.04`    | `turbo`     |
+| Linux ARM64 | `aarch64-unknown-linux-musl` | `ubuntu-24.04`    | `turbo`     |
+| Windows x64 | `x86_64-pc-windows-msvc`     | `windows-2022`    | `turbo.exe` |
 
 **Note**: Windows ARM64 (`aarch64-pc-windows-msvc`) is not currently built but the wrapper supports it for future compatibility.
 
