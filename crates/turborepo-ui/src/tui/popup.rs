@@ -95,7 +95,10 @@ mod test {
     #[test]
     fn test_bind_list_names_bound_keys() {
         for hint in BIND_LIST {
-            assert!(!bound_hint_events(hint).is_empty(), "no key labels in {hint:?}");
+            assert!(
+                !bound_hint_events(hint).is_empty(),
+                "no key labels in {hint:?}"
+            );
         }
     }
 

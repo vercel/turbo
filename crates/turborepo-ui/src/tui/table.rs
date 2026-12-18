@@ -185,7 +185,10 @@ mod test {
             MORE_BINDS_INSTRUCTIONS,
             TASK_HEADER,
         ] {
-            assert!(!bound_hint_events(hint).is_empty(), "no key labels in {hint:?}");
+            assert!(
+                !bound_hint_events(hint).is_empty(),
+                "no key labels in {hint:?}"
+            );
         }
     }
 }

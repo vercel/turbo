@@ -187,7 +187,8 @@ mod test {
         let pane = TerminalPane::new(&mut term, "foo", &LayoutSections::TaskList, false, false);
         assert_eq!(
             String::from(pane.footer()),
-            "   u/d - Scroll logs   U/D - Page logs   t/b - Jump to top/bottom   Shift+h - Show task list"
+            "   u/d - Scroll logs   U/D - Page logs   t/b - Jump to top/bottom   Shift+h - Show \
+             task list"
         );
     }
 

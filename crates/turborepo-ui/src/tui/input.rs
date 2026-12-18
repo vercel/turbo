@@ -449,8 +449,8 @@ fn encode_modifiers(mods: KeyModifiers) -> u8 {
     number
 }
 
-/// Checks that every key a hint advertises is bound to a TUI action, and returns
-/// the events those keys produce.
+/// Checks that every key a hint advertises is bound to a TUI action, and
+/// returns the events those keys produce.
 #[cfg(test)]
 pub(super) fn bound_hint_events(hint: &str) -> Vec<Event> {
     hint_key_labels(hint)
