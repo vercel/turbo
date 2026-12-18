@@ -39,7 +39,7 @@ tokio-stream = "0.1.15"
 tracing = { workspace = true }
 turborepo-ai-agents = { workspace = true }
 turborepo-ci = { workspace = true }
+turborepo-secret = { workspace = true }
 turborepo-tls = { workspace = true, optional = true }
-turborepo-types = { workspace = true }
 turborepo-vercel-api = { workspace = true }
 url = { workspace = true }
