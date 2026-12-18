@@ -70,5 +70,5 @@ which = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-turborepo-microfrontends = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+turborepo-microfrontends = { workspace = true }
