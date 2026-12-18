@@ -1,5 +1,4 @@
 use std::{
-    ffi::{OsStr, OsString},
     fs::File,
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -87,15 +86,12 @@ pub fn write_regular_file_replacing(
     contents: impl AsRef<[u8]>,
 ) -> io::Result<()> {
     let path = path.as_ref();
-    let name = path
-        .file_name()
-        .ok_or_else(|| refused(path, "has no file name to write"))?;
     let directory = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    let (temporary, mut file) = create_temporary(directory, name)?;
+    let (temporary, mut file) = create_temporary(directory)?;
     let written = file.write_all(contents.as_ref());
     drop(file);
 
@@ -113,16 +109,15 @@ const TEMPORARY_ATTEMPTS: u32 = 32;
 
 static TEMPORARY_COUNTER: AtomicU32 = AtomicU32::new(0);
 
-fn create_temporary(directory: &Path, name: &OsStr) -> io::Result<(PathBuf, File)> {
+fn create_temporary(directory: &Path) -> io::Result<(PathBuf, File)> {
     for _ in 0..TEMPORARY_ATTEMPTS {
-        let mut temporary_name = OsString::from(".");
-        temporary_name.push(name);
-        temporary_name.push(format!(
-            ".{}.{}.tmp",
+        // Independent of the destination name, so a destination the filesystem
+        // accepts leaves room for it.
+        let temporary = directory.join(format!(
+            ".turbo-write.{}.{}.tmp",
             process::id(),
             TEMPORARY_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        let temporary = directory.join(temporary_name);
 
         match create_exclusively(&temporary) {
             Ok(file) => return Ok((temporary, file)),
@@ -272,6 +267,21 @@ mod test {
     fn writes_a_new_regular_file() -> Result<(), Box<dyn std::error::Error>> {
         let dir = TempDir::with_prefix("turbo_regular_file")?;
         let path = dir.path().join("summary.txt");
+
+        write_regular_file_replacing(&path, "summary\n")?;
+
+        assert_eq!(fs::read_to_string(&path)?, "summary\n");
+        Ok(())
+    }
+
+    // A name the filesystem accepts is long enough to leave no room for the
+    // same name plus a temporary suffix.
+    #[test]
+    fn writes_a_file_near_the_name_limit() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_regular_file")?;
+        let name = format!("{}.summary.json", "a".repeat(240));
+        assert_eq!(name.len(), 253);
+        let path = dir.path().join(&name);
 
         write_regular_file_replacing(&path, "summary\n")?;
 
