@@ -39,11 +39,28 @@ impl LogSinks {
     /// `TerminalSink` never writes to stdout (keeping it clean for `--graph`
     /// or `--dry=json`) while still emitting warnings and errors to stderr.
     pub fn with_stdout_reserved(color_config: ColorConfig, stdout_reserved: bool) -> Self {
+        Self::with_terminal(Arc::new(TerminalSink::stdio(color_config, stdout_reserved)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_writers(
+        color_config: ColorConfig,
+        stdout_reserved: bool,
+        stdout: impl std::io::Write + Send + 'static,
+        stderr: impl std::io::Write + Send + 'static,
+    ) -> Self {
+        Self::with_terminal(Arc::new(TerminalSink::with_writers(
+            color_config,
+            stdout_reserved,
+            false,
+            stdout,
+            stderr,
+        )))
+    }
+
+    fn with_terminal(terminal: Arc<TerminalSink>) -> Self {
         Self {
-            terminal: Arc::new(TerminalSink::with_stdout_reserved(
-                color_config,
-                stdout_reserved,
-            )),
+            terminal,
             tui: Arc::new(TuiSink::new()),
             structured: None,
             terminal_enabled: true,
@@ -98,6 +115,7 @@ mod tests {
     use turborepo_log::{Level, LogEvent, LogSink, Source, Subsystem};
 
     use super::*;
+    use crate::terminal_sink::Recorder;
 
     fn info_event(msg: &str) -> LogEvent {
         LogEvent::new(Level::Info, Source::turbo(Subsystem::Run), msg)
@@ -109,19 +127,13 @@ mod tests {
 
     #[test]
     fn dry_json_sequence_keeps_stdout_reserved_after_enable_for_stream() {
-        let sinks = LogSinks::with_stdout_reserved(ColorConfig::new(true), true);
+        let stdout = Recorder::default();
+        let stderr = Recorder::default();
+        let sinks =
+            LogSinks::with_writers(ColorConfig::new(true), true, stdout.clone(), stderr.clone());
 
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-
-        sinks.terminal.emit_to(
-            &info_event("• Packages in scope: web"),
-            &mut stdout,
-            &mut stderr,
-        );
-        sinks
-            .terminal
-            .emit_to(&warn_event("prelude warning"), &mut stdout, &mut stderr);
+        sinks.terminal.emit(&info_event("• Packages in scope: web"));
+        sinks.terminal.emit(&warn_event("prelude warning"));
 
         sinks.enable_for_stream();
 
@@ -129,18 +141,14 @@ mod tests {
         assert!(sinks.terminal.enabled(Level::Warn));
         assert!(sinks.terminal.enabled(Level::Error));
 
-        sinks
-            .terminal
-            .emit_to(&info_event("post-stream info"), &mut stdout, &mut stderr);
-        sinks
-            .terminal
-            .emit_to(&warn_event("post-stream warning"), &mut stdout, &mut stderr);
+        sinks.terminal.emit(&info_event("post-stream info"));
+        sinks.terminal.emit(&warn_event("post-stream warning"));
 
         assert!(
-            stdout.is_empty(),
+            stdout.bytes().is_empty(),
             "enable_for_stream must not clear stdout_reserved in --dry=json sequence"
         );
-        let stderr_text = String::from_utf8_lossy(&stderr);
+        let stderr_text = stderr.text();
         let first = stderr_text
             .find("prelude warning")
             .expect("prelude warning on stderr");
@@ -152,40 +160,35 @@ mod tests {
 
     #[test]
     fn tui_screen_guard_lifecycle_preserves_ordered_stream_output() {
-        let sinks = LogSinks::new(ColorConfig::new(true));
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
+        let stdout = Recorder::default();
+        let stderr = Recorder::default();
+        let sinks = LogSinks::with_writers(
+            ColorConfig::new(true),
+            false,
+            stdout.clone(),
+            stderr.clone(),
+        );
 
-        sinks
-            .terminal
-            .emit_to(&info_event("prelude"), &mut stdout, &mut stderr);
+        sinks.terminal.emit(&info_event("prelude"));
 
         let mut screen = sinks
             .terminal
             .try_acquire_screen()
             .expect("TUI thread acquires screen");
-        sinks
-            .terminal
-            .emit_to(&info_event("during-tui"), &mut stdout, &mut stderr);
+        sinks.terminal.emit(&info_event("during-tui"));
 
         screen.set_raw_terminal(true);
         screen.stream(None);
-        sinks
-            .terminal
-            .emit_to(&info_event("toggled-stream"), &mut stdout, &mut stderr);
+        sinks.terminal.emit(&info_event("toggled-stream"));
 
         screen.take_screen();
-        sinks
-            .terminal
-            .emit_to(&info_event("back-in-tui"), &mut stdout, &mut stderr);
+        sinks.terminal.emit(&info_event("back-in-tui"));
 
         drop(screen);
-        sinks
-            .terminal
-            .emit_to(&info_event("after-tui"), &mut stdout, &mut stderr);
+        sinks.terminal.emit(&info_event("after-tui"));
 
-        assert_eq!(stdout, b"prelude\ntoggled-stream\r\nafter-tui\n");
-        assert!(stderr.is_empty());
+        assert_eq!(stdout.bytes(), b"prelude\ntoggled-stream\r\nafter-tui\n");
+        assert!(stderr.bytes().is_empty());
     }
 
     #[test]
