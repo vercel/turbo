@@ -9,7 +9,6 @@
 //!
 //! - [`MfeConfigProvider`]: Abstraction for microfrontends configuration
 //! - [`TaskAccessProvider`]: Abstraction for task access tracing
-//! - [`HashTrackerProvider`]: Abstraction for hash tracking
 //! - [`TaskErrorCollector`]: Abstraction for error collection
 //! - [`TaskWarningCollector`]: Abstraction for warning collection
 //!
@@ -18,6 +17,9 @@
 //! - Process spawning and output handling
 //! - Cache saving on success
 //! - Error and warning collection
+//!
+//! A finished task's cache facts come back as a [`CacheRecord`], which the
+//! caller records; this crate names no hash tracker.
 
 mod command;
 mod exec;
@@ -32,8 +34,8 @@ pub use command::{
     ToolchainCommandProvider,
 };
 pub use exec::{
-    DryRunExecutor, ExecOutcome, HashTrackerProvider, InternalError, SuccessOutcome,
-    TaskErrorCollector, TaskExecutor, TaskWarningCollector,
+    CacheRecord, DryRunExecutor, ExecOutcome, InternalError, SuccessOutcome, TaskErrorCollector,
+    TaskExecutor, TaskWarningCollector,
 };
 pub use output::{StdWriter, TaskOutput};
 use serde::Serialize;

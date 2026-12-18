@@ -12,7 +12,6 @@ use turborepo_process::ProcessManager;
 use turborepo_run_cache::TaskCache;
 use turborepo_task_access::TaskAccess;
 use turborepo_task_executor::{DryRunExecutor, TaskExecutor};
-use turborepo_task_hash::TaskHashTracker;
 use turborepo_task_id::TaskId;
 
 use super::{
@@ -22,15 +21,11 @@ use super::{
 use crate::{Engine, TaskGraphRunOpts};
 
 /// Type alias for the concrete TaskExecutor used by task graph execution.
-pub type ExecContext = TaskExecutor<
-    TaskHashTracker,
-    TaskErrorCollectorWrapper,
-    TaskWarningCollectorWrapper,
-    TaskAccess,
->;
+pub type ExecContext =
+    TaskExecutor<TaskErrorCollectorWrapper, TaskWarningCollectorWrapper, TaskAccess>;
 
 /// Type alias for the concrete DryRunExecutor used by task graph execution.
-pub type DryRunExecContext = DryRunExecutor<TaskHashTracker>;
+pub type DryRunExecContext = DryRunExecutor;
 
 /// Factory for creating task execution contexts.
 ///
@@ -152,7 +147,6 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
             is_github_actions: self.visitor.run_opts.is_github_actions(),
             pretty_prefix,
             task_cache,
-            hash_tracker: self.visitor.task_hasher.task_hash_tracker(),
             errors: TaskErrorCollectorWrapper::from_arc(self.errors.clone()),
             warnings: TaskWarningCollectorWrapper::from_arc(self.visitor.warnings.clone()),
             task_access,
@@ -168,7 +162,6 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
         DryRunExecutor {
             task_id,
             task_cache,
-            hash_tracker: self.visitor.task_hasher.task_hash_tracker(),
         }
     }
 

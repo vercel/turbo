@@ -946,9 +946,20 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
                 true => {
                     let dry_run_exec_context =
                         factory.dry_run_exec_context(info.clone(), task_cache);
+                    let task_hash_tracker = self.task_hasher.task_hash_tracker();
+                    let tracker_task_id = info.clone();
                     let tracker = self.run_tracker.track_task(info.into_owned());
                     tasks.push(tokio::spawn(async move {
-                        dry_run_exec_context.execute_dry_run(tracker).await
+                        dry_run_exec_context
+                            .execute_dry_run(tracker)
+                            .await
+                            .map(|record| {
+                                task_hash_tracker.record_cache(
+                                    tracker_task_id,
+                                    record.hit,
+                                    record.expanded_outputs,
+                                )
+                            })
                     }));
                 }
                 false => {
@@ -1012,6 +1023,8 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
                         })
                         .collect::<Vec<_>>();
                     let manager = self.manager.clone();
+                    let task_hash_tracker = self.task_hasher.task_hash_tracker();
+                    let tracker_task_id = info.clone();
 
                     if self.is_watch && task_definition.persistent {
                         // In watch mode, persistent tasks are "fire-and-forget":
@@ -1041,7 +1054,13 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
                                 )
                                 .await;
                             manager.stop_tasks(&with_tasks).await;
-                            result
+                            result.map(|record| {
+                                task_hash_tracker.record_cache(
+                                    tracker_task_id,
+                                    record.hit,
+                                    record.expanded_outputs,
+                                )
+                            })
                         });
                     } else {
                         let tracker = self.run_tracker.track_task(info.into_owned());
@@ -1057,7 +1076,13 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
                                 )
                                 .await;
                             manager.stop_tasks(&with_tasks).await;
-                            result
+                            result.map(|record| {
+                                task_hash_tracker.record_cache(
+                                    tracker_task_id,
+                                    record.hit,
+                                    record.expanded_outputs,
+                                )
+                            })
                         }));
                     }
                 }
