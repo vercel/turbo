@@ -60,9 +60,8 @@ impl IgnoreSnapshot {
             .collect();
 
         let info_exclude =
-            git_path(git, root, "info/exclude").and_then(|path| build_matcher(root, &path));
-        let global_exclude =
-            global_excludes_path(git, root).and_then(|path| build_matcher(root, &path));
+            git_path(git, "info/exclude").and_then(|path| build_matcher(root, &path));
+        let global_exclude = global_excludes_path(git).and_then(|path| build_matcher(root, &path));
 
         Self {
             root: root.to_path_buf(),
@@ -165,19 +164,24 @@ fn build_matcher(base: &Path, path: &Path) -> Option<Arc<Gitignore>> {
 }
 
 /// Ask git where `info/exclude` (or another git path) lives.
-fn git_path(git: &GitCli, root: &Path, name: &str) -> Option<PathBuf> {
+fn git_path(git: &GitCli, name: &str) -> Option<PathBuf> {
     let stdout = git.output(["rev-parse", "--git-path", name]).ok()?;
     let raw = stdout.split(|byte| *byte == b'\n').next()?;
-    command_path(raw, root)
+    command_path(raw, git.root())
 }
 
-/// Ask git for the global excludes file (`core.excludesFile`).
-fn global_excludes_path(git: &GitCli, root: &Path) -> Option<PathBuf> {
-    let stdout = git
+/// Ask git for the global excludes file (`core.excludesFile`). Git answers
+/// paths relative to [`GitCli::root`], where its commands run.
+///
+/// When `core.excludesFile` is unset, git falls back to the default ignore
+/// file the ignore crate locates (`$XDG_CONFIG_HOME/git/ignore`, else
+/// `~/.config/git/ignore`), so this does too.
+fn global_excludes_path(git: &GitCli) -> Option<PathBuf> {
+    let configured = git
         .output(["config", "--path", "--null", "--get", "core.excludesFile"])
-        .ok()?;
-    let raw = stdout.split(|byte| *byte == 0).next()?;
-    command_path(raw, root)
+        .ok()
+        .and_then(|stdout| command_path(stdout.split(|byte| *byte == 0).next()?, git.root()));
+    configured.or_else(|| ignore::gitignore::gitconfig_excludes_path().filter(|path| path.exists()))
 }
 
 /// Turn a line of `git` output into an absolute path rooted at `root` when git
@@ -205,5 +209,74 @@ fn bytes_to_path(raw: &[u8]) -> PathBuf {
     #[cfg(not(unix))]
     {
         PathBuf::from(String::from_utf8_lossy(raw).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::PathBuf, process::Command};
+
+    use super::global_excludes_path;
+    use crate::GitCli;
+
+    /// When `core.excludesFile` is unset, the snapshot falls back to git's
+    /// default ignore file (`$XDG_CONFIG_HOME/git/ignore`). That fallback reads
+    /// the process environment, which a test must not mutate, so the parent
+    /// test spawns this binary as its own child with a private home and XDG
+    /// directory, and the child performs the assertion.
+    ///
+    /// Unix-only: the private home works because `$HOME` and `$XDG_CONFIG_HOME`
+    /// determine the home and config directories there.
+    #[cfg(unix)]
+    #[test]
+    fn global_excludes_path_falls_back_to_default_ignore_file() {
+        if std::env::var_os("TURBO_GLOBAL_EXCLUDES_CHILD").is_none() {
+            let tempdir = tempfile::tempdir().unwrap();
+            let repo = tempdir.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+
+            let xdg = tempdir.path().join("xdg");
+            let git_dir = xdg.join("git");
+            std::fs::create_dir_all(&git_dir).unwrap();
+            std::fs::write(git_dir.join("ignore"), "fallback.txt\n").unwrap();
+
+            let home = tempdir.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+
+            // A path that names no file, so neither git nor the ignore crate
+            // finds a `core.excludesFile` in global or system config.
+            let missing = tempdir.path().join("missing-gitconfig");
+
+            let exe = std::env::current_exe().unwrap();
+            let output = Command::new(exe)
+                .arg("global_excludes_path_falls_back_to_default_ignore_file")
+                .env("TURBO_GLOBAL_EXCLUDES_CHILD", "1")
+                .env("TURBO_GLOBAL_EXCLUDES_REPO", &repo)
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", &xdg)
+                .env("GIT_CONFIG_GLOBAL", &missing)
+                .env("GIT_CONFIG_SYSTEM", &missing)
+                .output()
+                .unwrap();
+
+            assert!(
+                output.status.success(),
+                "child failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        // Child: the fallback must name the isolated XDG default, not anything
+        // from the host's real home or system configuration.
+        let repo = PathBuf::from(std::env::var_os("TURBO_GLOBAL_EXCLUDES_REPO").unwrap());
+        let cli = GitCli::new(&repo).unwrap();
+        let expected =
+            PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()).join("git/ignore");
+        assert_eq!(
+            global_excludes_path(&cli).as_deref(),
+            Some(expected.as_path())
+        );
     }
 }

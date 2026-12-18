@@ -2293,9 +2293,8 @@ mod tests {
         assert_eq!(untracked, vec![path("lib/kept.js")]);
     }
 
-    /// `info/exclude` is located by asking git rather than assumed at
-    /// `.git/info/exclude`, so a linked worktree — whose `.git` is a file — is
-    /// still consulted against the common git directory's rules.
+    /// `info/exclude` is located by asking git and its rules are applied to the
+    /// untracked walk.
     #[test]
     fn test_find_untracked_files_uses_info_exclude() {
         let tempdir = TempDir::new().unwrap();
