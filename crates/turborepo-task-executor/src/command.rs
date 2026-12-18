@@ -691,9 +691,9 @@ mod tests {
 
     use super::*;
 
-    /// The microfrontends configurations a repository with a `web` package and a
-    /// repository root proxy would load: both name `docs-app` as their local
-    /// application, and the config file sits in `configs/`.
+    /// The microfrontends configurations a repository with a `web` package and
+    /// a repository root proxy would load: both name `docs-app` as their
+    /// local application, and the config file sits in `configs/`.
     fn mfe_configs(config_dir: &str) -> MicrofrontendsConfigs {
         let config_for = || {
             let mut config = MfeConfig::from_str(
@@ -1053,13 +1053,8 @@ mod tests {
         no_bin.create_dir_all().unwrap();
         let build = TaskId::new("web", "build").into_owned();
         let provider = |overrides| {
-            ToolchainCommandProvider::new(
-                &graph,
-                TaskArgs::new(&[], &[]),
-                None,
-                overrides,
-            )
-            .with_managed_path()
+            ToolchainCommandProvider::new(&graph, TaskArgs::new(&[], &[]), None, overrides)
+                .with_managed_path()
         };
 
         let mut factory: CommandFactory<'_, CommandProviderError> = CommandFactory::new();

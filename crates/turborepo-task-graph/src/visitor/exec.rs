@@ -16,12 +16,13 @@ use turborepo_task_executor::{
 };
 use turborepo_task_hash::TaskHashTracker;
 use turborepo_task_id::TaskId;
+use turborepo_types::{RunOptsHashInfo, RunOptsInfo};
 
 use super::{
     Visitor,
     command::{CommandFactory, MicroFrontendProxyProvider, ToolchainCommandProvider},
 };
-use crate::{Engine, TaskGraphRunOpts};
+use crate::Engine;
 
 /// The task errors a run collected, shared with the executors it creates.
 /// Collecting them is part of running a task, so the wrappers live here rather
@@ -87,7 +88,7 @@ pub type DryRunExecContext = DryRunExecutor<TaskHashTracker>;
 ///
 /// This struct wraps the visitor and provides methods to create TaskExecutor
 /// and DryRunExecutor instances.
-pub struct ExecContextFactory<'a, R: TaskGraphRunOpts> {
+pub struct ExecContextFactory<'a, R> {
     visitor: &'a Visitor<'a, R>,
     errors: Arc<Mutex<Vec<TaskError>>>,
     manager: ProcessManager,
@@ -96,7 +97,7 @@ pub struct ExecContextFactory<'a, R: TaskGraphRunOpts> {
     command_factory: CommandFactory<'a>,
 }
 
-impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
+impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> ExecContextFactory<'a, R> {
     pub fn new(
         visitor: &'a Visitor<'a, R>,
         errors: Arc<Mutex<Vec<TaskError>>>,
@@ -123,7 +124,7 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
             .collect();
         let pkg_graph_provider = ToolchainCommandProvider::new(
             &visitor.repo.pkg_dep_graph,
-            visitor.run_opts.task_args(),
+            visitor.exec.task_args(),
             visitor.micro_frontends_configs,
             command_overrides,
         )
@@ -197,10 +198,10 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
             manager: self.manager.clone(),
             managed_environment: self.visitor.managed_environment.clone(),
             takes_input,
-            continue_on_error: self.visitor.run_opts.continue_on_error(),
-            ui_mode: self.visitor.run_opts.ui_mode(),
+            continue_on_error: self.visitor.exec.continue_on_error,
+            ui_mode: self.visitor.exec.ui_mode,
             color_config: self.visitor.repo.color_config,
-            is_github_actions: self.visitor.run_opts.is_github_actions(),
+            is_github_actions: self.visitor.exec.is_github_actions,
             pretty_prefix,
             task_cache,
             hash_tracker: self.visitor.task_hasher.task_hash_tracker(),
@@ -242,7 +243,7 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
         execution_env.insert("TURBO_HASH".to_owned(), task_hash.to_owned());
 
         // Allow downstream tools to detect if the task is being ran with TUI
-        if self.visitor.run_opts.ui_mode().use_tui() {
+        if self.visitor.exec.ui_mode.use_tui() {
             execution_env.insert("TURBO_IS_TUI".to_owned(), "true".to_owned());
         }
 
