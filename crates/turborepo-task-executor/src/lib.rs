@@ -36,41 +36,11 @@ pub use exec::{
     TaskErrorCollector, TaskExecutor, TaskWarningCollector,
 };
 pub use output::{StdWriter, TaskOutput};
-use serde::Serialize;
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_task_id::TaskId;
-use turborepo_types::{ContinueMode, EnvMode, ResolvedLogOrder, ResolvedLogPrefix, UIMode};
 pub use visitor::{
     EngineExecutor, EngineMessage, EngineProvider, TaskCallback, command_invokes_turbo,
 };
-
-/// Configuration for task execution.
-///
-/// This struct contains all the options needed to configure task execution,
-/// extracted from the full `RunOpts` to reduce coupling.
-#[derive(Debug, Clone, Serialize)]
-pub struct ExecutorConfig {
-    /// Environment mode for task execution (strict or loose)
-    pub env_mode: EnvMode,
-    /// Log ordering mode (stream or grouped)
-    pub log_order: ResolvedLogOrder,
-    /// Log prefix mode (task name or none)
-    pub log_prefix: ResolvedLogPrefix,
-    /// Whether this is a single-package (non-monorepo) run
-    pub single_package: bool,
-    /// Whether running on GitHub Actions (affects output grouping)
-    pub is_github_actions: bool,
-    /// Maximum number of concurrent tasks
-    pub concurrency: u32,
-    /// UI mode (TUI, stream, or web)
-    pub ui_mode: UIMode,
-    /// How to handle task failures
-    pub continue_on_error: ContinueMode,
-    /// Whether to redirect stderr to stdout (for GitHub Actions log grouping)
-    pub redirect_stderr_to_stdout: bool,
-    /// Whether to infer the framework for each workspace
-    pub framework_inference: bool,
-}
 
 /// Trait for microfrontends configuration provider.
 ///

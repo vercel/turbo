@@ -8926,7 +8926,6 @@ dependencies = [
  "turborepo-ci",
  "turborepo-config",
  "turborepo-log",
- "turborepo-task-executor",
  "turborepo-task-graph",
  "turborepo-task-id",
  "turborepo-turbo-json",

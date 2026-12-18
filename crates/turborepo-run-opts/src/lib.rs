@@ -741,14 +741,6 @@ impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
     }
 }
 
-impl RunOpts {
-    pub fn should_redirect_stderr_to_stdout(&self) -> bool {
-        // If we're running on GitHub Actions, force everything to stdout
-        // so as not to have out-of-order log lines
-        matches!(self.log_order, ResolvedLogOrder::Grouped) && self.is_github_actions
-    }
-}
-
 // Implement RunOptsInfo for RunOpts to allow use with turborepo-run-summary
 impl turborepo_types::RunOptsHashInfo for RunOpts {
     fn framework_inference(&self) -> bool {
@@ -794,24 +786,6 @@ impl<'a> From<OptsInputs<'a>> for TuiOpts {
     fn from(inputs: OptsInputs) -> Self {
         TuiOpts {
             scrollback_length: inputs.config.tui_scrollback_length(),
-        }
-    }
-}
-
-// Convert RunOpts to ExecutorConfig for use with the generic task executor
-impl From<&RunOpts> for turborepo_task_executor::ExecutorConfig {
-    fn from(opts: &RunOpts) -> Self {
-        Self {
-            env_mode: opts.env_mode,
-            log_order: opts.log_order,
-            log_prefix: opts.log_prefix,
-            single_package: opts.single_package,
-            is_github_actions: opts.is_github_actions,
-            concurrency: opts.concurrency,
-            ui_mode: opts.ui_mode,
-            continue_on_error: opts.continue_on_error,
-            redirect_stderr_to_stdout: opts.should_redirect_stderr_to_stdout(),
-            framework_inference: opts.framework_inference,
         }
     }
 }
