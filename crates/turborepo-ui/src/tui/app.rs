@@ -2076,10 +2076,13 @@ mod test {
             PreferenceLoader::new(&repo_root),
             2048,
         );
-        // Hold the screen guard so the test never writes to the real stdout.
-        let sink = Arc::new(TerminalSink::new(ColorConfig::new(true)));
-        let _screen = sink.try_acquire_screen().expect("screen is free");
-
+        let sink = Arc::new(TerminalSink::with_writers(
+            ColorConfig::new(true),
+            false,
+            false,
+            std::io::sink(),
+            std::io::sink(),
+        ));
         app.start_task("a", OutputLogs::Full)?;
         app.process_output("a", b"hello\r\n")?;
 
@@ -2115,10 +2118,13 @@ mod test {
             PreferenceLoader::new(&repo_root),
             2048,
         );
-        // Hold the screen guard so the test never writes to the real stdout.
-        let sink = Arc::new(TerminalSink::new(ColorConfig::new(true)));
-        let _screen = sink.try_acquire_screen().expect("screen is free");
-
+        let sink = Arc::new(TerminalSink::with_writers(
+            ColorConfig::new(true),
+            false,
+            false,
+            std::io::sink(),
+            std::io::sink(),
+        ));
         app.start_task("a", OutputLogs::Full)?;
         app.start_task("b", OutputLogs::Full)?;
         app.process_output("a", b"a-history\r\n")?;
@@ -4050,7 +4056,13 @@ mod test {
 
         let mut terminal = None;
         let mut display = DisplayState::Inactive;
-        let sink = Arc::new(TerminalSink::new(ColorConfig::new(true)));
+        let sink = Arc::new(TerminalSink::with_writers(
+            ColorConfig::new(true),
+            false,
+            false,
+            std::io::sink(),
+            std::io::sink(),
+        ));
         let mut screen = sink.try_acquire_screen().expect("screen is free");
         handle_toggle_stream(
             &mut terminal,
