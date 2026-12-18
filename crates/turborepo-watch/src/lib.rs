@@ -170,9 +170,6 @@ pub struct WatchClient {
     ui_handle: Option<JoinHandle<()>>,
     experimental_write_cache: bool,
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
-    /// Global-install warning carried in from the shim's handoff, re-emitted
-    /// once logging is initialized instead of being read from the environment.
-    global_warning: Option<String>,
 }
 
 /// True when a changed file may have altered the package graph: a workspace
@@ -454,6 +451,10 @@ impl WatchClient {
         clippy::result_large_err,
         reason = "retain the structured watch-mode error type"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the watch client wires its long-lived collaborators at construction"
+    )]
     pub async fn new(
         base: RunBuilderInput,
         select_managed: ManagedSelector,
@@ -560,7 +561,7 @@ impl WatchClient {
         let sinks = LogSinks::new(base.color_config);
         sinks.init_logger();
 
-        if let Some(message) = self.global_warning.take() {
+        if let Some(message) = global_warning {
             turborepo_log::warn(
                 turborepo_log::Source::turbo(turborepo_log::Subsystem::Shim),
                 message,
@@ -624,7 +625,6 @@ impl WatchClient {
             ui_sender,
             ui_handle,
             query_server,
-            global_warning,
         })
     }
 

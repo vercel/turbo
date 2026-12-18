@@ -1322,4 +1322,86 @@ mod tests {
         }
         assert!(!is_turbo_binary_path_set());
     }
+
+    struct WarningRunner {
+        warning: std::sync::Mutex<Option<String>>,
+    }
+
+    impl TurboRunner for WarningRunner {
+        type Error = std::io::Error;
+        fn run(
+            &self,
+            handoff: &crate::Handoff,
+            _: Option<RepoState>,
+            _: ColorConfig,
+        ) -> Result<i32, Self::Error> {
+            *self.warning.lock().unwrap() = handoff.global_warning().map(str::to_owned);
+            Ok(0)
+        }
+    }
+
+    fn warning_runtime()
+    -> ShimRuntime<WarningRunner, MockConfigProvider, UnexpectedChildSpawner, MockVersionProvider>
+    {
+        ShimRuntime::new(
+            WarningRunner {
+                warning: std::sync::Mutex::new(None),
+            },
+            MockConfigProvider,
+            UnexpectedChildSpawner,
+            MockVersionProvider,
+        )
+    }
+
+    #[test]
+    fn handoff_carries_global_warning_to_the_in_process_cli() {
+        let runtime = warning_runtime();
+        let result = run_cli(
+            &runtime,
+            &turborepo_dirs::ConfigDirs::default(),
+            Some("no locally installed `turbo`".to_owned()),
+            None,
+            ColorConfig::new(true),
+        );
+        assert!(matches!(result, ShimResult::Ok(0)));
+        assert_eq!(
+            runtime.runner.warning.lock().unwrap().as_deref(),
+            Some("no locally installed `turbo`")
+        );
+    }
+
+    #[test]
+    fn global_fallback_warning_reaches_the_in_process_cli() {
+        // The global fallback is unreachable when these are set.
+        if is_turbo_binary_path_set()
+            || std::env::var(TURBO_GLOBAL_WARNING_DISABLED)
+                .is_ok_and(|value| matches!(value.as_str(), "1" | "true"))
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        root.join_component("package.json")
+            .create_with_contents(
+                br#"{"name":"fixture","packageManager":"npm@10.0.0","devDependencies":{"turbo":"2.9.0"}}"#,
+            )
+            .unwrap();
+        root.join_component("turbo.json")
+            .create_with_contents(b"{}")
+            .unwrap();
+
+        let runtime = warning_runtime();
+        assert!(matches!(
+            run_with_args(&runtime, boundary_args(&root, &[])),
+            ShimResult::Ok(0)
+        ));
+        let warning = runtime
+            .runner
+            .warning
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("global-install warning must reach the in-process CLI");
+        assert!(warning.contains("2.9.0"), "{warning}");
+    }
 }
