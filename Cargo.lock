@@ -8802,6 +8802,7 @@ dependencies = [
  "turborepo-lockfiles",
  "turborepo-package-manager",
  "turborepo-rayon-compat",
+ "turborepo-task-id",
  "wax",
  "which",
  "xxhash-rust",
@@ -9289,10 +9290,10 @@ version = "0.1.0"
 dependencies = [
  "schemars",
  "serde",
+ "serde_json",
  "test-case",
  "thiserror 2.0.18",
  "ts-rs",
- "turborepo-repository",
 ]
 
 [[package]]

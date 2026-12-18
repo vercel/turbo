@@ -330,7 +330,9 @@ impl<'a, L: TurboJsonLoader> EngineBuilder<'a, L> {
 
             tasks_set
                 .into_iter()
-                .flat_map(|task| task.resolve_packages(package_graph))
+                .flat_map(|task| {
+                    task.resolve_packages(&|name| package_graph.resolve_package_selector(name))
+                })
                 .unique()
                 .map(Spanned::new)
                 .collect()
@@ -779,7 +781,7 @@ fn resolve_task_references(graph: &PackageGraph, tasks: &mut Vec<Spanned<TaskNam
         .into_iter()
         .flat_map(|task| {
             let (name, span) = task.split();
-            name.resolve_packages(graph)
+            name.resolve_packages(&|selector| graph.resolve_package_selector(selector))
                 .map(move |resolved| span.to(resolved))
         })
         .unique_by(|task| task.as_inner().clone())
@@ -807,7 +809,9 @@ fn resolve_dependency_outputs_inputs(
                 // One authored selector needs one match across all toolchains,
                 // not a dependency on every package sharing the name.
                 let mut matched = false;
-                for candidate in TaskName::from(selector.as_str()).resolve_packages(graph) {
+                for candidate in TaskName::from(selector.as_str())
+                    .resolve_packages(&|name| graph.resolve_package_selector(name))
+                {
                     let candidate = candidate.to_string();
                     let matches = engine.matching_dependency_output_producers(
                         task_id,
