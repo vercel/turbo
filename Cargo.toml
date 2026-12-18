@@ -101,7 +101,6 @@ turborepo-env = { path = "crates/turborepo-env" }
 turborepo-errors = { path = "crates/turborepo-errors" }
 turborepo-fixed-map = { path = "crates/turborepo-fixed-map" }
 turborepo-frameworks = { path = "crates/turborepo-frameworks" }
-turborepo-fs = { path = "crates/turborepo-fs" }
 turborepo-gitignore = { path = "crates/turborepo-gitignore" }
 turborepo-hash = { path = "crates/turborepo-hash" }
 turborepo-lockfile-hash = { path = "crates/turborepo-lockfile-hash" }
