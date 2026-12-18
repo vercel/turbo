@@ -57,6 +57,9 @@ impl TuiSender {
         result: CacheResult,
         output_logs: OutputLogs,
     ) {
+        // Ratatui does not render ANSI escape codes in the status, so strip
+        // them here, where every producer's status becomes a `Status` event.
+        let status = console::strip_ansi_codes(&status).into_owned();
         self.primary
             .send(Event::Status {
                 task,
@@ -69,6 +72,23 @@ impl TuiSender {
 
     pub fn set_stdin(&self, task: String, stdin: Box<dyn std::io::Write + Send>) {
         self.primary.send(Event::SetStdin { task, stdin }).ok();
+    }
+
+    /// Send a task's stdin to the terminal UI, returning the handle when the
+    /// terminal UI is already gone.
+    ///
+    /// A send on a closed channel drops the writer it carried, and a task
+    /// whose stdin is dropped sees the end of its input.
+    pub fn offer_stdin(
+        &self,
+        task: String,
+        stdin: Box<dyn std::io::Write + Send>,
+    ) -> Option<Box<dyn std::io::Write + Send>> {
+        if self.primary.is_closed() {
+            return Some(stdin);
+        }
+        self.primary.send(Event::SetStdin { task, stdin }).ok();
+        None
     }
 
     /// Construct a sender configured for a specific task

@@ -153,12 +153,10 @@ impl LogSink for TuiSink {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match &*state {
-            SinkState::Connected(sender) => {
-                sender.set_stdin(task.to_string(), stdin);
-                None
-            }
-            // No terminal UI to give the input to: the caller keeps the
-            // handle so the task's stdin stays open.
+            // No terminal UI to give the input to, or the one that connected is
+            // gone: the caller keeps the handle so the task's stdin stays
+            // open.
+            SinkState::Connected(sender) => sender.offer_stdin(task.to_string(), stdin),
             SinkState::Buffering { .. } | SinkState::Disabled => Some(stdin),
         }
     }
@@ -488,6 +486,45 @@ mod tests {
         match rx.try_recv().expect("stdin should reach the terminal UI") {
             Event::SetStdin { task, .. } => assert_eq!(task, "web#dev"),
             _ => panic!("expected SetStdin"),
+        }
+    }
+
+    /// A connected sender whose receiver is gone can no longer deliver input,
+    /// so the handle comes back instead of being dropped in a failed send.
+    #[test]
+    fn offer_stdin_returns_the_handle_when_the_tui_is_gone() {
+        let sink = TuiSink::new();
+        let (sender, rx) = make_tui_sender();
+        sink.connect(sender);
+        drop(rx);
+
+        let (stdin, dropped, _) = TrackedStdin::new();
+        let returned = sink
+            .offer_stdin("web#dev", Box::new(stdin))
+            .expect("a closed terminal UI channel hands the handle back");
+        assert!(!dropped.load(Ordering::SeqCst), "handle must stay alive");
+        drop(returned);
+        assert!(dropped.load(Ordering::SeqCst), "caller owns the handle");
+    }
+
+    #[test]
+    fn strips_ansi_codes_from_the_cache_status() {
+        let sink = TuiSink::new();
+        let (sender, mut rx) = make_tui_sender();
+        sink.connect(sender);
+
+        sink.task_event(&TaskEvent::CacheStatus {
+            task: "api#build".to_string(),
+            status: "cache miss, executing \u{1b}[90mabc123\u{1b}[0m".to_string(),
+            result: CacheResult::Miss,
+            output_logs: OutputLogs::Full,
+        });
+
+        match rx.try_recv().expect("status should reach the terminal UI") {
+            Event::Status { status, .. } => {
+                assert_eq!(status, "cache miss, executing abc123");
+            }
+            _ => panic!("expected Status"),
         }
     }
 }
