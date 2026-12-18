@@ -9,7 +9,7 @@ use biome_deserialize_macros::Deserializable;
 use schemars::JsonSchema;
 use serde::Serialize;
 use ts_rs::TS;
-use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES};
+use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, MAX_CONFIG_FILE_BYTES};
 use turborepo_errors::Spanned;
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
 use turborepo_task_id::TaskName;
@@ -1223,12 +1223,50 @@ impl RawTurboJson {
     // }
 }
 
+/// A root `turbo.json` (or `turbo.jsonc`) that has been read from disk and
+/// parsed. The source path is retained so later stages (for example the task
+/// loader) can reuse the parsed value without reading the file again.
+#[derive(Debug, Clone)]
+pub struct RootConfig {
+    /// Absolute path of the root configuration file as read from disk.
+    pub path: AbsoluteSystemPathBuf,
+    /// The parsed root configuration.
+    pub raw: RawTurboJson,
+}
+
+impl RootConfig {
+    /// Reads and parses the root configuration at `path`, returning `None` when
+    /// the file does not exist.
+    pub fn load(
+        repo_root: &AbsoluteSystemPath,
+        path: &AbsoluteSystemPath,
+    ) -> Result<Option<RootConfig>, Error> {
+        let Some(contents) = path.read_existing_to_string()? else {
+            return Ok(None);
+        };
+
+        // Anchoring the path can fail if the path resides outside of the
+        // repository; display the absolute path in that case.
+        let root_relative_path = repo_root.anchor(path).map_or_else(
+            |_| path.as_str().to_owned(),
+            |relative| relative.to_string(),
+        );
+
+        let raw = RawTurboJson::try_from(RawRootTurboJson::parse(&contents, &root_relative_path)?)?;
+
+        Ok(Some(RootConfig {
+            path: path.to_owned(),
+            raw,
+        }))
+    }
+}
+
 #[cfg(test)]
 mod test {
     use tempfile::TempDir;
     use turbopath::AbsoluteSystemPath;
 
-    use super::RawTurboJson;
+    use super::{RawTurboJson, RootConfig};
 
     // A checkout can commit `turbo.json` as a link to a host stream. Reading it
     // is refused instead of read until memory runs out, and a command that found
@@ -1258,6 +1296,32 @@ mod test {
         let root = AbsoluteSystemPath::from_std_path(dir.path())?;
 
         assert!(RawTurboJson::read(root, &root.join_component("turbo.json"), true)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn root_config_load_returns_none_when_missing() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_root_config")?;
+        let root = AbsoluteSystemPath::from_std_path(dir.path())?;
+        let path = root.join_component("turbo.json");
+
+        assert!(RootConfig::load(root, &path)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn root_config_load_retains_path_and_raw() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TempDir::with_prefix("turbo_root_config")?;
+        let root = AbsoluteSystemPath::from_std_path(dir.path())?;
+        let path = root.join_component("turbo.json");
+        path.create_with_contents(r#"{"daemon": false}"#)?;
+
+        let config = RootConfig::load(root, &path)?.expect("expected a root config");
+        assert_eq!(config.path, path);
+        assert_eq!(
+            config.raw.daemon.map(|daemon| *daemon.as_inner()),
+            Some(false)
+        );
         Ok(())
     }
 }

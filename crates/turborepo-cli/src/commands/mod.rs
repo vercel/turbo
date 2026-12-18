@@ -5,11 +5,12 @@ use turborepo_api_client::{APIAuth, APIClient};
 use turborepo_auth::{TURBO_TOKEN_DIR, TURBO_TOKEN_FILE};
 use turborepo_dirs::config_dir;
 use turborepo_run_opts::Opts;
+use turborepo_turbo_json::RootConfig;
 use turborepo_ui::ColorConfig;
 
 use crate::{
     Args,
-    cli::{self, resolve_configuration_from_args},
+    cli::{self, resolve_configuration_from_args, resolve_configuration_from_args_and_root},
     config::{ConfigurationOptions, Error as ConfigError, resolve_turbo_config_path},
 };
 
@@ -44,6 +45,13 @@ pub struct CommandBase {
     pub color_config: ColorConfig,
     pub opts: Opts,
     version: &'static str,
+    /// The root configuration loaded while resolving settings, shared with any
+    /// command state that needs it. `None` when the command is constructed from
+    /// options without reading configuration.
+    // Consumed by later tickets that reuse the loaded root config (the task
+    // loader and package watcher); silence dead-code until they land.
+    #[allow(dead_code)]
+    root_config: Option<RootConfig>,
 }
 
 impl CommandBase {
@@ -54,7 +62,7 @@ impl CommandBase {
         version: &'static str,
         color_config: ColorConfig,
     ) -> Result<Self, cli::Error> {
-        let config = Self::load_config(&repo_root, &args)?;
+        let (config, root_config) = Self::load_config_and_root(&repo_root, &args)?;
         let (run_selector, execution_selector) = args.selectors();
         let opts = Opts::new(&repo_root, &run_selector, &execution_selector, config)?;
 
@@ -63,6 +71,7 @@ impl CommandBase {
             color_config,
             opts,
             version,
+            root_config,
         })
     }
 
@@ -79,6 +88,7 @@ impl CommandBase {
             color_config,
             version,
             opts,
+            root_config: None,
         }
     }
 
@@ -88,6 +98,14 @@ impl CommandBase {
         args: &Args,
     ) -> Result<ConfigurationOptions, ConfigError> {
         resolve_configuration_from_args(repo_root, args)
+    }
+
+    #[tracing::instrument(skip_all)]
+    fn load_config_and_root(
+        repo_root: &AbsoluteSystemPath,
+        args: &Args,
+    ) -> Result<(ConfigurationOptions, Option<RootConfig>), ConfigError> {
+        resolve_configuration_from_args_and_root(repo_root, args)
     }
 
     pub fn opts(&self) -> &Opts {
@@ -171,5 +189,11 @@ impl CommandBase {
 
     pub fn version(&self) -> &'static str {
         self.version
+    }
+
+    /// The root configuration loaded while resolving settings, if any.
+    #[allow(dead_code)]
+    pub fn root_config(&self) -> Option<&RootConfig> {
+        self.root_config.as_ref()
     }
 }
