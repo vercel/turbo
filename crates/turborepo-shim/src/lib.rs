@@ -31,7 +31,7 @@ pub use run::{
 pub use turbo_state::TurboState;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_repository::inference::RepoState;
-use turborepo_ui::ColorConfig;
+use turborepo_style::ColorConfig;
 
 /// Trait for running the turbo CLI when shim determines current binary should
 /// execute.

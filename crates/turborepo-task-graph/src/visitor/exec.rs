@@ -5,7 +5,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use console::StyledObject;
 use turborepo_engine::{TaskError, TaskErrorCollectorWrapper, TaskWarningCollectorWrapper};
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
 use turborepo_process::ProcessManager;
@@ -135,8 +134,6 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
             return Ok(None);
         };
 
-        let pretty_prefix = self.prefix_with_color(&task_id);
-
         Ok(Some(TaskExecutor {
             task_id,
             task_id_for_display,
@@ -147,10 +144,6 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
             managed_environment: self.visitor.managed_environment.clone(),
             takes_input,
             continue_on_error: self.visitor.run_opts.continue_on_error(),
-            ui_mode: self.visitor.run_opts.ui_mode(),
-            color_config: self.visitor.repo.color_config,
-            is_github_actions: self.visitor.run_opts.is_github_actions(),
-            pretty_prefix,
             task_cache,
             hash_tracker: self.visitor.task_hasher.task_hash_tracker(),
             errors: TaskErrorCollectorWrapper::from_arc(self.errors.clone()),
@@ -170,14 +163,6 @@ impl<'a, R: TaskGraphRunOpts> ExecContextFactory<'a, R> {
             task_cache,
             hash_tracker: self.visitor.task_hasher.task_hash_tracker(),
         }
-    }
-
-    /// Get a colored prefix for the task.
-    fn prefix_with_color(&self, task_id: &TaskId) -> StyledObject<String> {
-        let task_id_string = &task_id.to_string();
-        self.visitor
-            .color_cache
-            .prefix_with_color(task_id_string, &self.visitor.prefix(task_id))
     }
 
     /// Add turbo-specific env vars to the task environment.

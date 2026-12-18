@@ -61,6 +61,7 @@ use turborepo_run_opts::{Opts, RemoteCacheDisabledReason};
 use turborepo_run_summary::{ObservabilityHandle, RunTracker, ScmStatePrefetch};
 use turborepo_scm::{RepoGitIndex, SCM};
 use turborepo_signals::{ShutdownReason, SignalHandler};
+use turborepo_style::{ColorConfig, LIGHT_GREY};
 use turborepo_task_access::TaskAccess;
 use turborepo_task_graph::Visitor;
 use turborepo_task_hash::{
@@ -73,7 +74,7 @@ use turborepo_telemetry::events::{
 };
 use turborepo_turbo_json::TurboJson;
 use turborepo_types::{EnvMode, TaskDefinition, UIMode};
-use turborepo_ui::{ColorConfig, LIGHT_GREY, TerminalSink, sender::UISender, tui, tui::TuiSender};
+use turborepo_ui::{TerminalSink, sender::UISender, tui, tui::TuiSender};
 
 pub use crate::error::Error;
 
@@ -1030,6 +1031,7 @@ impl Run {
         let signal_handler = self.services.signal_handler.clone();
         let force_shutdown_timeout = Self::force_shutdown_timeout();
         let shutdown_started_emitted = self.services.shutdown_started_emitted.clone();
+        let color_config = self.color_config();
         let use_tui = self.execution.opts.run_opts.ui_mode.use_tui();
         tokio::spawn(async move {
             let Ok(_guard) = subscriber.listen().await else {
@@ -1047,8 +1049,9 @@ impl Run {
                 );
             }
 
-            let spinner =
-                (!use_tui).then(|| turborepo_ui::start_spinner("...Finishing writing to cache..."));
+            let spinner = (!use_tui).then(|| {
+                turborepo_style::start_spinner(&color_config, "...Finishing writing to cache...")
+            });
             if use_tui {
                 turborepo_log::info(
                     turborepo_log::Source::turbo(turborepo_log::Subsystem::Cache),
