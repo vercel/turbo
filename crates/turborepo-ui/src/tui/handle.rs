@@ -84,11 +84,11 @@ impl TuiSender {
         task: String,
         stdin: Box<dyn std::io::Write + Send>,
     ) -> Option<Box<dyn std::io::Write + Send>> {
-        if self.primary.is_closed() {
-            return Some(stdin);
+        match self.primary.send(Event::SetStdin { task, stdin }) {
+            Ok(()) => None,
+            Err(mpsc::error::SendError(Event::SetStdin { stdin, .. })) => Some(stdin),
+            Err(mpsc::error::SendError(_)) => unreachable!("only sends Event::SetStdin"),
         }
-        self.primary.send(Event::SetStdin { task, stdin }).ok();
-        None
     }
 
     /// Construct a sender configured for a specific task
