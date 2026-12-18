@@ -61,8 +61,8 @@ use crate::{
     prune_knowledge::{PruneDomain, PrunePlan},
     relationships::Relationship,
     task_contracts::{
-        CommandMapTarget, DependencySourceInputs, PrunePackageMode, ScopeTaskContract,
-        TaskContract, TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
+        DependencySourceInputs, PrunePackageMode, ScopeTaskContract, TaskContract,
+        TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
     },
     toolchain::{
         self, DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
@@ -902,7 +902,7 @@ impl CargoTaskContract {
             )),
             Arc::new(self),
         )
-        .with_command_map_target(CommandMapTarget::Rust)
+        .with_command_map_key(ToolchainId::RUST.into_command_map_key())
         .with_entrypoint_domain(TaskEntrypointDomain::new("cargo"))
         .with_prune_package_mode(PrunePackageMode::NativeDomain(
             crate::prune_knowledge::CARGO_PRUNE_DOMAIN.clone(),
