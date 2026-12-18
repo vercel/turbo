@@ -395,6 +395,13 @@ mod tests {
             Default::default()
         }
 
+        fn collect_task_dependents(
+            &self,
+            _tasks: &std::collections::HashSet<turborepo_query_api::QueryTaskId>,
+        ) -> std::collections::HashSet<turborepo_query_api::QueryTaskId> {
+            Default::default()
+        }
+
         fn calculate_affected_packages(
             &self,
             _base: Option<String>,

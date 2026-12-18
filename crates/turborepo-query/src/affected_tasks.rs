@@ -484,6 +484,15 @@ mod tests {
                 .collect()
         }
 
+        fn collect_task_dependents(&self, task_ids: &HashSet<QueryTaskId>) -> HashSet<QueryTaskId> {
+            let task_ids = task_ids.iter().map(engine_task_id).collect();
+            self.engine
+                .collect_task_dependents(&task_ids)
+                .iter()
+                .map(query_task_id)
+                .collect()
+        }
+
         fn calculate_affected_packages(
             &self,
             base: Option<String>,
@@ -934,6 +943,191 @@ mod tests {
         let result: serde_json::Value = serde_json::from_str(&result.result_json).unwrap();
         assert!(result.get("errors").is_none(), "{result}");
         result["data"].clone()
+    }
+
+    async fn task_paths_run(root: &AbsoluteSystemPath) -> Arc<MockQueryRun> {
+        use turborepo_errors::Spanned;
+        use turborepo_types::ExperimentalCIConfig;
+
+        let packages = ["web", "api", "real"]
+            .into_iter()
+            .map(|name| {
+                let mut pkg = PackageJson {
+                    name: Some(Spanned::new(name.to_string())),
+                    ..Default::default()
+                };
+                if name == "real" {
+                    pkg.scripts.insert(
+                        "deployment".to_string(),
+                        Spanned::new("vercel deploy".to_string()),
+                    );
+                }
+                (
+                    root.join_components(&["packages", name, "package.json"]),
+                    pkg,
+                )
+            })
+            .collect();
+        let graph = PackageGraph::builder(root, PackageJson::default())
+            .with_package_discovery(MockDiscovery)
+            .with_package_jsons(Some(packages))
+            .build()
+            .await
+            .unwrap();
+        let check = TaskDefinition {
+            experimental_ci: Some(ExperimentalCIConfig::Enabled(true)),
+            command: Some(TaskCommandOverride::Argv(vec![
+                "run".into(),
+                "check".into(),
+            ])),
+            ..Default::default()
+        };
+        let web = TaskId::new("web", "check");
+        let api = TaskId::new("api", "check");
+        let prepare = TaskId::new("web", "prepare");
+        let build = TaskId::new("web", "build");
+        let web_deploy = TaskId::new("web", "deployment");
+        let api_deploy = TaskId::new("api", "deployment");
+        let real = TaskId::new("real", "deployment");
+        let engine = make_engine_with_edges(
+            &[
+                (web.clone(), check.clone()),
+                (prepare.clone(), TaskDefinition::default()),
+                (web_deploy.clone(), TaskDefinition::default()),
+                (real.clone(), TaskDefinition::default()),
+                (
+                    build.clone(),
+                    TaskDefinition {
+                        command: Some(TaskCommandOverride::Argv(vec!["build".into()])),
+                        ..Default::default()
+                    },
+                ),
+                (api_deploy.clone(), TaskDefinition::default()),
+                (api.clone(), check),
+            ],
+            &[
+                (web.clone(), prepare.clone()),
+                (web.clone(), api_deploy.clone()),
+                (web.clone(), build.clone()),
+                (web, real),
+                (api, prepare.clone()),
+                (prepare.clone(), web_deploy.clone()),
+                (prepare, api_deploy),
+                (web_deploy, build),
+            ],
+        );
+        Arc::new(MockQueryRun {
+            engine,
+            repo_context: make_repo_context(root, graph, TurboJson::default()),
+            affected_packages: HashMap::new(),
+            changed_files: HashSet::new(),
+            recorded_calls: Default::default(),
+        })
+    }
+
+    #[tokio::test]
+    async fn task_paths_keep_shared_non_ci_steps_and_prune_only_path_edges() {
+        use serde_json::json;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let data = query_data(task_paths_run(root).await, r#"{
+            tasks(filter: {equal: {field: EXPERIMENTAL_CI, value: true}}) {
+                length items { fullName directDependencies { items { fullName } } }
+                withDependencies { length items { fullName } }
+                scripts: withDependencies(filter: {equal: {field: COMMAND, value: "vercel deploy"}}) {
+                    length items { fullName }
+                }
+                pathsTo(filter: {and: [
+                    {equal: {field: NAME, value: "deployment"}},
+                    {equal: {field: COMMAND, value: null}}
+                ]}) { length items { fullName directDependencies { items { fullName } } } }
+            }
+            package(name: "web") {
+                tasks(filter: {equal: {field: NAME, value: "check"}}) {
+                    items { fullName directDependencies { items { fullName } } }
+                }
+            }
+            affectedTasks { length }
+        }"#).await;
+        let tasks = &data["tasks"];
+        let node = |name: &str, deps: &[&str]| {
+            let items = deps
+                .iter()
+                .map(|dep| json!({"fullName": dep}))
+                .collect::<Vec<_>>();
+            json!({"fullName": name, "directDependencies": {"items": items}})
+        };
+        let web = node(
+            "web#check",
+            &[
+                "api#deployment",
+                "real#deployment",
+                "web#build",
+                "web#prepare",
+            ],
+        );
+        assert_eq!(tasks["length"], 2);
+        assert_eq!(
+            tasks["items"],
+            json!([node("api#check", &["web#prepare"]), web])
+        );
+        assert_eq!(data["package"]["tasks"]["items"], json!([web]));
+        assert_eq!(data["affectedTasks"]["length"], 0);
+        assert_eq!(
+            tasks["withDependencies"],
+            json!({"length": 7, "items": [
+                {"fullName": "api#check"}, {"fullName": "api#deployment"},
+                {"fullName": "real#deployment"}, {"fullName": "web#build"},
+                {"fullName": "web#check"}, {"fullName": "web#deployment"},
+                {"fullName": "web#prepare"}
+            ]})
+        );
+        assert_eq!(
+            tasks["scripts"],
+            json!({"length": 1, "items": [{"fullName": "real#deployment"}]})
+        );
+        assert_eq!(
+            tasks["pathsTo"],
+            json!({"length": 5, "items": [
+                node("api#check", &["web#prepare"]),
+                node("api#deployment", &[]),
+                node("web#check", &["api#deployment", "web#prepare"]),
+                node("web#deployment", &[]),
+                node("web#prepare", &["api#deployment", "web#deployment"])
+            ]})
+        );
+    }
+
+    #[tokio::test]
+    async fn task_paths_include_self_and_return_empty_for_missing_or_unreachable_endpoints() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(tmp.path()).unwrap();
+        let data = query_data(task_paths_run(root).await, r#"{
+            tasks(filter: {equal: {field: FULL_NAME, value: "api#check"}}) {
+                same: pathsTo(filter: {equal: {field: COMMAND, value: "run check"}}) {
+                    length items { fullName directDependencies { length } }
+                }
+                missing: pathsTo(filter: {equal: {field: NAME, value: "missing"}}) { length items { fullName } }
+                unreachable: pathsTo(filter: {equal: {field: FULL_NAME, value: "web#check"}}) { length items { fullName } }
+            }
+            empty: tasks(filter: {equal: {field: NAME, value: "missing"}}) {
+                pathsTo(filter: {}) { length items { fullName } }
+            }
+        }"#).await;
+        assert_eq!(
+            data["tasks"]["same"],
+            serde_json::json!({"length": 1, "items": [
+                {"fullName": "api#check", "directDependencies": {"length": 0}}
+            ]})
+        );
+        for result in [
+            &data["tasks"]["missing"],
+            &data["tasks"]["unreachable"],
+            &data["empty"]["pathsTo"],
+        ] {
+            assert_eq!(result, &serde_json::json!({"length": 0, "items": []}));
+        }
     }
 
     async fn tagged_query_run(root: &AbsoluteSystemPath) -> Arc<MockQueryRun> {

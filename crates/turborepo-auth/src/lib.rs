@@ -7,6 +7,7 @@
 mod auth;
 pub(crate) mod device_flow;
 mod error;
+mod paths;
 mod ui;
 
 use std::time::Duration;
@@ -14,6 +15,7 @@ use std::time::Duration;
 pub use auth::*;
 pub use device_flow::TokenSet;
 pub use error::Error;
+pub use paths::{AuthDirs, AuthPaths};
 use serde::Deserialize;
 use turbopath::AbsoluteSystemPath;
 use turborepo_api_client::{CacheClient, Client, TokenClient};
@@ -25,12 +27,6 @@ pub struct TeamInfo<'a> {
     pub id: &'a str,
     pub slug: &'a str,
 }
-
-pub const VERCEL_TOKEN_DIR: &str = "com.vercel.cli";
-pub const VERCEL_TOKEN_FILE: &str = "auth.json";
-pub const TURBO_TOKEN_DIR: &str = "turborepo";
-pub const TURBO_AUTH_FILE: &str = "auth.json";
-pub const TURBO_TOKEN_FILE: &str = "config.json";
 
 const VERCEL_OAUTH_TOKEN_URL: &str = "https://api.vercel.com/login/oauth/token";
 const VERCEL_OAUTH_INTROSPECT_URL: &str = "https://api.vercel.com/login/oauth/token/introspect";

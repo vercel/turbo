@@ -276,6 +276,7 @@ impl Package {
             .map(|name| RepositoryTask {
                 name,
                 package: self.clone(),
+                path_ids: None,
             })
             .filter(|task| {
                 filter

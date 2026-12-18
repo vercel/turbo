@@ -16,7 +16,7 @@ use turborepo_types::{
 use usage::{Args as UsageArgs, Cli, Subcommands, ValueEnum};
 
 use super::{exit_with_heap_profile, observability};
-use crate::{commands::prune, get_version};
+use crate::{commands::prune, get_version, invocation::Invocation};
 const SUPPORTED_GRAPH_FILE_EXTENSIONS: [&str; 8] =
     ["svg", "png", "jpg", "pdf", "json", "html", "mermaid", "dot"];
 
@@ -658,29 +658,6 @@ pub(super) fn unwrap_flag_help(help: &str) -> String {
 }
 
 impl Args {
-    /// Route setup before validating its tail or inferring a repository.
-    pub(crate) fn is_setup_command(words: &[OsString]) -> bool {
-        Self::selects_command(words, "setup")
-    }
-
-    /// The shell hook always runs in the invoking (global) binary.
-    pub(crate) fn is_hook_command(words: &[OsString]) -> bool {
-        Self::selects_command(words, "hook")
-    }
-
-    /// The command grammar, not a word scan, consumes global values and
-    /// distinguishes commands from task names and `--` tails.
-    fn selects_command(words: &[OsString], name: &str) -> bool {
-        let argv: Vec<_> = words.iter().skip(1).map(OsString::as_os_str).collect();
-        let mut parser = usage::Parser::new(Self::command(), &argv);
-        while let Some(Ok(event)) = parser.next_event() {
-            if let usage::Event::Command(command) = event {
-                return command.name == name;
-            }
-        }
-        false
-    }
-
     /// With the `turbo trace` gate off, `turbo trace ...` is what it was before
     /// the command existed: `turbo run trace ...`, a task named trace. Run
     /// flags may come first (`turbo --filter web trace`, `turbo --no-daemon
@@ -849,7 +826,8 @@ impl Args {
     pub(crate) fn parse_args(os_args: Vec<OsString>) -> Result<Self, String> {
         let (is_single_package, single_package_free) = Self::remove_single_package(os_args);
         let mut words: Vec<OsString> = single_package_free.collect();
-        let is_exec = Self::selects_command(&words, "exec");
+        let invocation = Invocation::scan(&words);
+        let is_exec = invocation.is_command("exec");
         let config_flags = [
             "--cache",
             "--cache-dir",
@@ -865,7 +843,7 @@ impl Args {
         ];
         let trailing_config = !is_exec
             && words.last().is_some_and(|word| word == "config")
-            && !Self::is_setup_command(&words)
+            && !invocation.is_command("setup")
             && words[1..words.len() - 1].iter().any(|word| {
                 word.to_str().is_some_and(|word| {
                     let flag = word.split_once('=').map_or(word, |(flag, _)| flag);
@@ -1021,7 +999,7 @@ impl Args {
             .position(|word| word == "--")
             .unwrap_or(words.len());
         if words[..before_tail].iter().any(|word| word == "--verbose")
-            && !Self::is_setup_command(words)
+            && !Invocation::scan(words).is_command("setup")
         {
             return Err(
                 "error: The --verbose flag is not supported. Please use --verbosity instead.\n if \
@@ -1188,7 +1166,7 @@ impl Args {
         }
     }
 
-    pub(super) fn remove_single_package(
+    pub(crate) fn remove_single_package(
         args: Vec<OsString>,
     ) -> (bool, impl Iterator<Item = OsString>) {
         // We always pass --single-package in from the shim.
