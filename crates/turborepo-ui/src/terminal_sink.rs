@@ -1,10 +1,7 @@
 use std::{
     collections::HashMap,
     io::Write,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
-    },
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use turborepo_log::{Level, LogEvent, LogSink, OutputChannel, Source};
@@ -60,9 +57,102 @@ pub(crate) fn has_bare_lf(bytes: &[u8]) -> bool {
     }
 }
 
-const MODE_DISABLED: u8 = 0;
-const MODE_STDERR_ONLY: u8 = 1;
-const MODE_ACTIVE: u8 = 2;
+/// Ownership of the terminal screen and TUI-controlled rendering options.
+///
+/// Only the TUI thread can leave [`ScreenOwner::Free`], by holding the single
+/// [`ScreenGuard`] returned from [`TerminalSink::try_acquire_screen`]. Storing
+/// `raw_terminal` and `filter` inside the guard-owned variants guarantees
+/// neither can outlive the TUI thread.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum ScreenOwner {
+    /// No TUI owns the screen. `TerminalSink` emits normally (subject to
+    /// `stdout_reserved`) with cooked-mode newlines and no task filter.
+    #[default]
+    Free,
+    /// The TUI thread holds the [`ScreenGuard`] and owns the screen,
+    /// suppressing all `TerminalSink` output.
+    Tui { raw_terminal: bool },
+    /// The TUI thread holds the [`ScreenGuard`] and has temporarily yielded
+    /// the screen back to `TerminalSink` (stream-toggle mode).
+    TuiStreaming {
+        raw_terminal: bool,
+        filter: Option<String>,
+    },
+}
+
+impl ScreenOwner {
+    fn raw_terminal(&self) -> bool {
+        match self {
+            Self::Free => false,
+            Self::Tui { raw_terminal } | Self::TuiStreaming { raw_terminal, .. } => *raw_terminal,
+        }
+    }
+}
+
+/// Snapshot of screen state for a single write so the screen mutex is never
+/// held across I/O or while locking `tasks`.
+struct RenderPolicy {
+    raw_terminal: bool,
+    filter: Option<String>,
+}
+
+/// Exclusive handle to the terminal screen held by the TUI thread.
+///
+/// Acquiring a guard silences [`TerminalSink`]. While held, the TUI thread may
+/// record raw-mode state and toggle back and forth between owning the screen
+/// ([`Self::take_screen`]) and streaming with an optional single-task filter
+/// ([`Self::stream`]). Dropping the guard releases the screen back to normal
+/// streaming (still respecting `stdout_reserved`) and clears both the
+/// raw-terminal flag and the task filter.
+pub struct ScreenGuard {
+    sink: Arc<TerminalSink>,
+}
+
+impl ScreenGuard {
+    /// Access the underlying sink (for example, to replay buffered TUI logs
+    /// when toggling to stream mode).
+    pub fn sink(&self) -> &TerminalSink {
+        &self.sink
+    }
+
+    /// Record whether the terminal is in raw mode. While `true`, streamed
+    /// output converts lone `\n` to `\r\n` so text does not staircase.
+    pub fn set_raw_terminal(&mut self, raw: bool) {
+        let mut owner = self.sink.lock_screen();
+        match &mut *owner {
+            ScreenOwner::Tui { raw_terminal } | ScreenOwner::TuiStreaming { raw_terminal, .. } => {
+                *raw_terminal = raw;
+            }
+            ScreenOwner::Free => {}
+        }
+    }
+
+    /// Yield the screen to streamed output, optionally restricted to a single
+    /// task (`Some(task)` emits verbatim; `None` emits all tasks with
+    /// prefixes). Preserves the current raw-terminal setting.
+    pub fn stream(&mut self, filter: Option<String>) {
+        let mut owner = self.sink.lock_screen();
+        let raw_terminal = owner.raw_terminal();
+        *owner = ScreenOwner::TuiStreaming {
+            raw_terminal,
+            filter,
+        };
+    }
+
+    /// Reclaim the screen for the TUI, silencing `TerminalSink` and clearing
+    /// any active task filter. Preserves the current raw-terminal setting.
+    pub fn take_screen(&mut self) {
+        let mut owner = self.sink.lock_screen();
+        let raw_terminal = owner.raw_terminal();
+        *owner = ScreenOwner::Tui { raw_terminal };
+    }
+}
+
+impl Drop for ScreenGuard {
+    fn drop(&mut self) {
+        *self.sink.lock_screen() = ScreenOwner::Free;
+    }
+}
 
 /// Per-task rendering state held by `TerminalSink`.
 struct TaskRenderState {
@@ -87,11 +177,21 @@ enum StreamDisposition {
 }
 
 /// Decide how to render `task`'s output given the active stream filter.
-fn stream_disposition(filter: Option<String>, task: &str) -> StreamDisposition {
-    match filter.as_deref() {
+fn stream_disposition(filter: Option<&str>, task: &str) -> StreamDisposition {
+    match filter {
         Some(selected) if selected == task => StreamDisposition::Verbatim,
         Some(_) => StreamDisposition::Suppress,
         None => StreamDisposition::Prefixed,
+    }
+}
+
+/// Write `bytes` to `handle`, converting lone `\n` to `\r\n` when the terminal
+/// is in raw mode.
+fn write_bytes(handle: &mut impl Write, bytes: &[u8], raw_terminal: bool) {
+    if raw_terminal {
+        let _ = handle.write_all(&normalize_newlines(bytes));
+    } else {
+        let _ = handle.write_all(bytes);
     }
 }
 
@@ -108,34 +208,32 @@ fn stream_disposition(filter: Option<String>, task: &str) -> StreamDisposition {
 /// Call [`register_task`](LogSink::register_task) before a task
 /// starts producing output so the sink can assign a color.
 ///
-/// Operates in three modes controlled by an [`AtomicU8`]:
+/// Two orthogonal facts control emission:
 ///
-/// - **Active** — all levels emit (stream mode, the default)
-/// - **StderrOnly** — Info suppressed, Warn/Error still reach stderr (for
-///   `--graph` / `--dry=json` where stdout carries structured data)
-/// - **Disabled** — nothing emits (TUI owns the terminal)
+/// - **`stdout_reserved`.** Immutable after construction. When `true`
+///   (`--graph`, `--dry=json`), nothing is written to stdout while Warn and
+///   Error still reach stderr.
+/// - **[`ScreenGuard`].** Held exclusively by the TUI thread while active.
+///   Silences all output while the TUI owns the screen, and owns the
+///   raw-terminal flag and optional single-task filter during stream toggles.
 ///
 /// On GitHub Actions, `Error` events also emit a `::error::` annotation
 /// line before the formatted output so the runner can parse it.
 pub struct TerminalSink {
     color_config: ColorConfig,
-    mode: AtomicU8,
+    stdout_reserved: bool,
     ci_annotations: bool,
     color_selector: ColorSelector,
     tasks: Mutex<HashMap<String, TaskRenderState>>,
-    /// When `true`, the terminal is in raw mode (the TUI owns input while
-    /// the user has switched to streamed logs). Output must then convert
-    /// lone `\n` to `\r\n` to avoid staircased text.
-    raw_terminal: AtomicBool,
-    /// When `Some(task)`, only output for that task is emitted, verbatim
-    /// (no per-task prefix), exactly as the TUI pane shows it. Used when
-    /// the user streams a single selected task's logs. `None` streams all
-    /// tasks with prefixes.
-    stream_filter: Mutex<Option<String>>,
+    screen: Mutex<ScreenOwner>,
 }
 
 impl TerminalSink {
     pub fn new(color_config: ColorConfig) -> Self {
+        Self::with_stdout_reserved(color_config, false)
+    }
+
+    pub fn with_stdout_reserved(color_config: ColorConfig, stdout_reserved: bool) -> Self {
         let ci_annotations = std::env::var("GITHUB_ACTIONS")
             .ok()
             .filter(|v| !v.is_empty())
@@ -143,71 +241,147 @@ impl TerminalSink {
 
         Self {
             color_config,
-            mode: AtomicU8::new(MODE_ACTIVE),
+            stdout_reserved,
             ci_annotations,
             color_selector: ColorSelector::default(),
             tasks: Mutex::new(HashMap::new()),
-            raw_terminal: AtomicBool::new(false),
-            stream_filter: Mutex::new(None),
+            screen: Mutex::new(ScreenOwner::Free),
         }
     }
 
-    /// Suppress all output. Called before the TUI takes ownership of
-    /// the terminal.
-    pub fn disable(&self) {
-        self.mode.store(MODE_DISABLED, Ordering::Relaxed);
+    /// Whether stdout is permanently reserved for machine-readable output.
+    pub fn stdout_reserved(&self) -> bool {
+        self.stdout_reserved
     }
 
-    /// Resume all output (Info→stdout, Warn/Error→stderr). Called when
-    /// the TUI didn't start and stream mode is active.
-    pub fn enable(&self) {
-        self.mode.store(MODE_ACTIVE, Ordering::Relaxed);
+    /// Acquire exclusive ownership of the terminal screen for the TUI thread.
+    ///
+    /// Returns `None` if a [`ScreenGuard`] is already held.
+    pub fn try_acquire_screen(self: &Arc<Self>) -> Option<ScreenGuard> {
+        let mut owner = self.lock_screen();
+        if *owner != ScreenOwner::Free {
+            return None;
+        }
+        *owner = ScreenOwner::Tui {
+            raw_terminal: false,
+        };
+        drop(owner);
+        Some(ScreenGuard {
+            sink: Arc::clone(self),
+        })
     }
 
-    /// Suppress Info→stdout while keeping Warn/Error→stderr. Used for
-    /// structured output modes (`--graph`, `--dry=json`) where stdout
-    /// carries machine-readable data.
-    pub fn suppress_stdout(&self) {
-        self.mode.store(MODE_STDERR_ONLY, Ordering::Relaxed);
-    }
-
-    /// Toggle raw-mode output handling. While the TUI owns terminal input
-    /// (raw mode), lone `\n` is converted to `\r\n` so streamed output
-    /// doesn't staircase.
-    pub fn set_raw_terminal(&self, raw: bool) {
-        self.raw_terminal.store(raw, Ordering::Relaxed);
-    }
-
-    /// Restrict streamed output to a single task (`Some`) or all tasks
-    /// (`None`). Used when the user streams only the selected task's logs.
-    pub fn set_stream_filter(&self, task: Option<String>) {
-        *self
-            .stream_filter
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = task;
-    }
-
-    /// Returns `true` if output for `task` should be suppressed by the
-    /// current single-task stream filter.
-    fn filtered_out(&self, task: &str) -> bool {
-        stream_disposition(self.stream_filter(), task) == StreamDisposition::Suppress
-    }
-
-    fn stream_filter(&self) -> Option<String> {
-        self.stream_filter
+    fn lock_screen(&self) -> MutexGuard<'_, ScreenOwner> {
+        self.screen
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
     }
 
-    /// Write `bytes` to `handle`, converting lone `\n` to `\r\n` when the
-    /// terminal is in raw mode.
-    fn write_bytes(&self, handle: &mut impl Write, bytes: &[u8]) {
-        if self.raw_terminal.load(Ordering::Relaxed) {
-            let _ = handle.write_all(&normalize_newlines(bytes));
-        } else {
-            let _ = handle.write_all(bytes);
+    fn is_tui_active(&self) -> bool {
+        matches!(*self.lock_screen(), ScreenOwner::Tui { .. })
+    }
+
+    /// Returns `Some(RenderPolicy)` when `TerminalSink` may emit, or `None`
+    /// while the TUI owns the screen.
+    fn render_policy(&self) -> Option<RenderPolicy> {
+        match &*self.lock_screen() {
+            ScreenOwner::Free => Some(RenderPolicy {
+                raw_terminal: false,
+                filter: None,
+            }),
+            ScreenOwner::Tui { .. } => None,
+            ScreenOwner::TuiStreaming {
+                raw_terminal,
+                filter,
+            } => Some(RenderPolicy {
+                raw_terminal: *raw_terminal,
+                filter: filter.clone(),
+            }),
         }
+    }
+
+    fn emit_with(
+        &self,
+        event: &LogEvent,
+        write_stdout: impl FnOnce(&[u8], bool),
+        write_stderr: impl FnOnce(&[u8], bool),
+    ) {
+        let Some(policy) = self.render_policy() else {
+            return;
+        };
+
+        // When a single-task stream filter is active, suppress task-scoped
+        // events from other tasks. Non-task (turbo-level) events still pass.
+        if let Source::Task(id) = event.source()
+            && stream_disposition(policy.filter.as_deref(), id) == StreamDisposition::Suppress
+        {
+            return;
+        }
+
+        match event.level() {
+            Level::Info => {
+                if self.stdout_reserved {
+                    return;
+                }
+                // Print the raw message — it may carry its own ANSI
+                // formatting (e.g., summary colors). Don't wrap in GREY.
+                write_stdout(
+                    format!("{}\n", event.message()).as_bytes(),
+                    policy.raw_terminal,
+                );
+            }
+            Level::Warn | Level::Error => {
+                if let Some(line) = self.format_stderr(event) {
+                    write_stderr(line.as_bytes(), policy.raw_terminal);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn task_output_with(&self, task: &str, bytes: &[u8], write_stdout: impl FnOnce(&[u8])) {
+        if self.stdout_reserved {
+            return;
+        }
+        let Some(policy) = self.render_policy() else {
+            return;
+        };
+        match stream_disposition(policy.filter.as_deref(), task) {
+            StreamDisposition::Suppress => {}
+            // Single-task streaming shows the task's output verbatim —
+            // no per-line prefix — matching what the TUI pane displays.
+            StreamDisposition::Verbatim => {
+                if policy.raw_terminal {
+                    write_stdout(&normalize_newlines(bytes));
+                } else {
+                    write_stdout(bytes);
+                }
+            }
+            StreamDisposition::Prefixed => {
+                self.write_task_output(task, bytes, policy.raw_terminal, write_stdout);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn emit_to(
+        &self,
+        event: &LogEvent,
+        stdout: &mut impl Write,
+        stderr: &mut impl Write,
+    ) {
+        self.emit_with(
+            event,
+            |bytes, raw| write_bytes(stdout, bytes, raw),
+            |bytes, raw| write_bytes(stderr, bytes, raw),
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn task_output_to(&self, task: &str, bytes: &[u8], stdout: &mut impl Write) {
+        self.task_output_with(task, bytes, |out| {
+            let _ = stdout.write_all(out);
+        });
     }
 
     /// Write task output bytes to stdout with per-line prefix.
@@ -217,20 +391,28 @@ impl TerminalSink {
     /// rewriting the prefix at the start of the line. All complete lines
     /// in `bytes` are rendered into one buffer and written to stdout with
     /// a single write, instead of one line-buffered write per line.
-    fn write_task_output(&self, task: &str, bytes: &[u8]) {
+    fn write_task_output(
+        &self,
+        task: &str,
+        bytes: &[u8],
+        raw: bool,
+        write_stdout: impl FnOnce(&[u8]),
+    ) {
         let mut tasks = self
             .tasks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let Some(state) = tasks.get_mut(task) else {
             // Task not registered — write raw bytes as fallback
-            let stdout = turborepo_stdio::stdout();
-            let mut handle = stdout.lock();
-            self.write_bytes(&mut handle, bytes);
+            drop(tasks);
+            if raw {
+                write_stdout(&normalize_newlines(bytes));
+            } else {
+                write_stdout(bytes);
+            }
             return;
         };
 
-        let raw = self.raw_terminal.load(Ordering::Relaxed);
         let mut rendered = Vec::with_capacity(bytes.len() + bytes.len() / 2);
 
         // Split on newlines. For each complete line, render prefix + line.
@@ -247,11 +429,10 @@ impl TerminalSink {
                 state.line_buffer.extend_from_slice(line);
             }
         }
+        drop(tasks);
 
         if !rendered.is_empty() {
-            let stdout = turborepo_stdio::stdout();
-            let mut handle = stdout.lock();
-            let _ = handle.write_all(&rendered);
+            write_stdout(&rendered);
         }
     }
 }
@@ -312,62 +493,38 @@ fn render_prefixed_line(out: &mut Vec<u8>, prefix: &str, line: &[u8], raw: bool)
 
 impl LogSink for TerminalSink {
     fn enabled(&self, level: Level) -> bool {
-        let mode = self.mode.load(Ordering::Relaxed);
-        match mode {
-            MODE_DISABLED => false,
-            MODE_STDERR_ONLY => matches!(level, Level::Warn | Level::Error),
-            MODE_ACTIVE => true,
-            _ => false,
+        if self.is_tui_active() {
+            return false;
+        }
+        if self.stdout_reserved {
+            matches!(level, Level::Warn | Level::Error)
+        } else {
+            true
         }
     }
 
     fn emit(&self, event: &LogEvent) {
-        let mode = self.mode.load(Ordering::Relaxed);
-        if mode == MODE_DISABLED {
-            return;
-        }
-
-        // When a single-task stream filter is active, suppress task-scoped
-        // events from other tasks. Non-task (turbo-level) events still pass.
-        if let Source::Task(id) = event.source()
-            && self.filtered_out(id)
-        {
-            return;
-        }
-
-        match event.level() {
-            Level::Info => {
-                if mode == MODE_STDERR_ONLY {
-                    return;
-                }
+        self.emit_with(
+            event,
+            |bytes, raw| {
                 let stdout = turborepo_stdio::stdout();
                 let mut handle = stdout.lock();
-                // Print the raw message — it may carry its own ANSI
-                // formatting (e.g., summary colors). Don't wrap in GREY.
-                self.write_bytes(&mut handle, format!("{}\n", event.message()).as_bytes());
-            }
-            Level::Warn | Level::Error => {
-                self.emit_stderr(event);
-            }
-            _ => {}
-        }
+                write_bytes(&mut handle, bytes, raw);
+            },
+            |bytes, raw| {
+                let stderr = turborepo_stdio::stderr();
+                let mut handle = stderr.lock();
+                write_bytes(&mut handle, bytes, raw);
+            },
+        );
     }
 
     fn task_output(&self, task: &str, _channel: OutputChannel, bytes: &[u8]) {
-        if self.mode.load(Ordering::Relaxed) == MODE_DISABLED {
-            return;
-        }
-        match stream_disposition(self.stream_filter(), task) {
-            StreamDisposition::Suppress => {}
-            // Single-task streaming shows the task's output verbatim —
-            // no per-line prefix — matching what the TUI pane displays.
-            StreamDisposition::Verbatim => {
-                let stdout = turborepo_stdio::stdout();
-                let mut handle = stdout.lock();
-                self.write_bytes(&mut handle, bytes);
-            }
-            StreamDisposition::Prefixed => self.write_task_output(task, bytes),
-        }
+        self.task_output_with(task, bytes, |out| {
+            let stdout = turborepo_stdio::stdout();
+            let mut handle = stdout.lock();
+            let _ = handle.write_all(out);
+        });
     }
 
     fn register_task(&self, task: &str, prefix: &str) {
@@ -384,7 +541,7 @@ impl LogSink for TerminalSink {
     }
 
     fn begin_task_group(&self, task: &str, is_error: bool) {
-        if self.mode.load(Ordering::Relaxed) == MODE_DISABLED {
+        if self.stdout_reserved || self.is_tui_active() {
             return;
         }
         if self.ci_annotations {
@@ -399,7 +556,7 @@ impl LogSink for TerminalSink {
     }
 
     fn end_task_group(&self, _task: &str, is_error: bool) {
-        if self.mode.load(Ordering::Relaxed) == MODE_DISABLED {
+        if self.stdout_reserved || self.is_tui_active() {
             return;
         }
         // Error tasks use a red header instead of ::group::, so
@@ -413,19 +570,19 @@ impl LogSink for TerminalSink {
 }
 
 impl TerminalSink {
-    fn emit_stderr(&self, event: &LogEvent) {
+    fn format_stderr(&self, event: &LogEvent) -> Option<String> {
         let badge = match event.level() {
             Level::Error => self.color_config.apply(crate::BOLD_RED.apply_to(" ERROR ")),
             Level::Warn => self
                 .color_config
                 .apply(crate::BOLD_YELLOW_REVERSE.apply_to(" WARNING ")),
-            _ => return,
+            _ => return None,
         };
 
         let message_style = match event.level() {
             Level::Error => &*crate::BOLD_RED,
             Level::Warn => &*crate::YELLOW,
-            _ => return,
+            _ => return None,
         };
 
         // Build the output up front so it can be newline-normalized in one
@@ -464,10 +621,7 @@ impl TerminalSink {
         }
 
         line.push('\n');
-
-        let stderr = turborepo_stdio::stderr();
-        let mut handle = stderr.lock();
-        self.write_bytes(&mut handle, line.as_bytes());
+        Some(line)
     }
 }
 
@@ -475,9 +629,21 @@ impl TerminalSink {
 mod tests {
     use std::sync::Arc;
 
-    use turborepo_log::{Logger, Source, sinks::collector::CollectorSink};
+    use turborepo_log::{Logger, Source, Subsystem, sinks::collector::CollectorSink};
 
     use super::*;
+
+    fn info_event(msg: &str) -> LogEvent {
+        LogEvent::new(Level::Info, Source::turbo(Subsystem::Run), msg)
+    }
+
+    fn warn_event(msg: &str) -> LogEvent {
+        LogEvent::new(Level::Warn, Source::turbo(Subsystem::Cache), msg)
+    }
+
+    fn task_warn_event(task: &str, msg: &str) -> LogEvent {
+        LogEvent::new(Level::Warn, Source::task(task), msg)
+    }
 
     #[test]
     fn emits_all_levels_without_panic() {
@@ -488,7 +654,7 @@ mod tests {
             Box::new(collector.clone()),
         ]));
 
-        let handle = logger.handle(Source::turbo(turborepo_log::Subsystem::Cache));
+        let handle = logger.handle(Source::turbo(Subsystem::Cache));
         handle.info("test info").emit();
         handle.warn("test warning").emit();
         handle.error("test error").field("code", 1).emit();
@@ -497,58 +663,198 @@ mod tests {
     }
 
     #[test]
-    fn active_mode_enables_all_levels() {
+    fn default_sink_enables_all_levels() {
         let sink = Arc::new(TerminalSink::new(ColorConfig::new(true)));
 
+        assert!(!sink.stdout_reserved());
         assert!(sink.enabled(Level::Info));
         assert!(sink.enabled(Level::Warn));
         assert!(sink.enabled(Level::Error));
     }
 
     #[test]
-    fn stderr_only_mode_suppresses_info() {
-        let sink = Arc::new(TerminalSink::new(ColorConfig::new(true)));
-        sink.suppress_stdout();
+    fn stdout_reserved_suppresses_info_and_task_output_but_keeps_stderr() {
+        let sink = Arc::new(TerminalSink::with_stdout_reserved(
+            ColorConfig::new(true),
+            true,
+        ));
+        sink.register_task("a", "a");
 
+        assert!(sink.stdout_reserved());
         assert!(!sink.enabled(Level::Info));
         assert!(sink.enabled(Level::Warn));
         assert!(sink.enabled(Level::Error));
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        sink.emit_to(&info_event("prelude"), &mut stdout, &mut stderr);
+        sink.task_output_to("a", b"task stdout\n", &mut stdout);
+        sink.emit_to(&warn_event("cache warning"), &mut stdout, &mut stderr);
+
+        assert!(
+            stdout.is_empty(),
+            "reserved stdout must receive no info or task output"
+        );
+        assert!(
+            String::from_utf8_lossy(&stderr).contains("cache warning"),
+            "stderr warnings must still emit when stdout is reserved"
+        );
     }
 
     #[test]
-    fn disabled_mode_suppresses_all() {
+    fn screen_guard_is_exclusive_and_restores_on_drop() {
         let sink = Arc::new(TerminalSink::new(ColorConfig::new(true)));
-        sink.disable();
 
+        let guard = sink
+            .try_acquire_screen()
+            .expect("first screen acquisition should succeed");
+        assert!(
+            sink.try_acquire_screen().is_none(),
+            "second screen acquisition must fail while guard is held"
+        );
         assert!(!sink.enabled(Level::Info));
         assert!(!sink.enabled(Level::Warn));
         assert!(!sink.enabled(Level::Error));
-    }
 
-    #[test]
-    fn enable_restores_from_disabled() {
-        let sink = Arc::new(TerminalSink::new(ColorConfig::new(true)));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        sink.emit_to(&info_event("hidden info"), &mut stdout, &mut stderr);
+        sink.emit_to(&warn_event("hidden warn"), &mut stdout, &mut stderr);
+        assert!(stdout.is_empty());
+        assert!(stderr.is_empty());
 
-        sink.disable();
-        assert!(!sink.enabled(Level::Info));
+        drop(guard);
 
-        sink.enable();
         assert!(sink.enabled(Level::Info));
         assert!(sink.enabled(Level::Warn));
         assert!(sink.enabled(Level::Error));
+        assert!(
+            sink.try_acquire_screen().is_some(),
+            "screen must be acquirable again after guard drop"
+        );
     }
 
     #[test]
-    fn stream_filter_suppresses_other_tasks() {
-        let sink = TerminalSink::new(ColorConfig::new(true));
-        assert!(!sink.filtered_out("a"), "no filter passes all tasks");
+    fn stdout_reserved_survives_screen_guard_toggle_and_drop() {
+        let sink = Arc::new(TerminalSink::with_stdout_reserved(
+            ColorConfig::new(true),
+            true,
+        ));
+        let mut guard = sink.try_acquire_screen().expect("acquire screen");
 
-        sink.set_stream_filter(Some("a".to_string()));
-        assert!(!sink.filtered_out("a"), "selected task passes");
-        assert!(sink.filtered_out("b"), "other tasks are suppressed");
+        assert!(!sink.enabled(Level::Info));
+        assert!(!sink.enabled(Level::Warn));
 
-        sink.set_stream_filter(None);
-        assert!(!sink.filtered_out("b"), "clearing the filter restores all");
+        guard.stream(None);
+        assert!(!sink.enabled(Level::Info));
+        assert!(sink.enabled(Level::Warn));
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        sink.emit_to(&info_event("must not leak"), &mut stdout, &mut stderr);
+        sink.emit_to(&warn_event("visible warn"), &mut stdout, &mut stderr);
+        assert!(stdout.is_empty());
+        assert!(String::from_utf8_lossy(&stderr).contains("visible warn"));
+
+        drop(guard);
+
+        assert!(!sink.enabled(Level::Info));
+        assert!(sink.enabled(Level::Warn));
+        assert!(sink.enabled(Level::Error));
+
+        let mut stdout_after = Vec::new();
+        let mut stderr_after = Vec::new();
+        sink.emit_to(
+            &info_event("still reserved"),
+            &mut stdout_after,
+            &mut stderr_after,
+        );
+        sink.emit_to(
+            &warn_event("after drop warn"),
+            &mut stdout_after,
+            &mut stderr_after,
+        );
+        assert!(stdout_after.is_empty());
+        assert!(String::from_utf8_lossy(&stderr_after).contains("after drop warn"));
+    }
+
+    #[test]
+    fn screen_guard_owns_raw_terminal_and_stream_filter_and_resets_both_on_drop() {
+        let sink = Arc::new(TerminalSink::new(ColorConfig::new(true)));
+        sink.register_task("a", "a");
+        sink.register_task("b", "b");
+
+        let mut guard = sink.try_acquire_screen().expect("acquire screen");
+        guard.set_raw_terminal(true);
+        guard.stream(Some("a".to_string()));
+
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        sink.task_output_to("a", b"a-line\n", &mut stdout);
+        sink.task_output_to("b", b"b-line\n", &mut stdout);
+        sink.emit_to(&task_warn_event("a", "a-warn"), &mut stdout, &mut stderr);
+        sink.emit_to(&task_warn_event("b", "b-warn"), &mut stdout, &mut stderr);
+        sink.emit_to(&info_event("turbo-info"), &mut stdout, &mut stderr);
+
+        assert_eq!(
+            stdout, b"a-line\r\nturbo-info\r\n",
+            "selected task streams verbatim and non-task info passes under raw mode"
+        );
+        let stderr_text = String::from_utf8_lossy(&stderr);
+        assert!(stderr_text.contains("a-warn") && stderr_text.contains("\r\n"));
+        assert!(!stderr_text.contains("b-warn"));
+
+        guard.take_screen();
+        let mut muted_out = Vec::new();
+        let mut muted_err = Vec::new();
+        sink.task_output_to("a", b"hidden\n", &mut muted_out);
+        sink.emit_to(&warn_event("hidden"), &mut muted_out, &mut muted_err);
+        assert!(muted_out.is_empty());
+        assert!(muted_err.is_empty());
+
+        guard.stream(None);
+        let mut all_raw_out = Vec::new();
+        sink.task_output_to("b", b"b-raw\n", &mut all_raw_out);
+        assert_eq!(
+            all_raw_out, b"b: b-raw\r\n",
+            "take_screen clears the filter while keeping raw mode active"
+        );
+
+        drop(guard);
+
+        let mut after_out = Vec::new();
+        sink.task_output_to("a", b"a-cooked\n", &mut after_out);
+        sink.task_output_to("b", b"b-cooked\n", &mut after_out);
+        assert_eq!(
+            after_out, b"a: a-cooked\nb: b-cooked\n",
+            "dropping ScreenGuard resets raw mode and task filter"
+        );
+    }
+
+    #[test]
+    fn panicking_tui_thread_drops_screen_guard_and_restores_streaming() {
+        let sink = Arc::new(TerminalSink::new(ColorConfig::new(true)));
+        let mut guard = sink.try_acquire_screen().expect("acquire screen");
+        guard.set_raw_terminal(true);
+        guard.stream(Some("only-a".to_string()));
+        guard.take_screen();
+
+        let handle = std::thread::spawn(move || {
+            let _held = guard;
+            panic!("simulated TUI render panic");
+        });
+        assert!(handle.join().is_err(), "thread should panic");
+
+        assert!(sink.enabled(Level::Info));
+        assert!(sink.enabled(Level::Warn));
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        sink.emit_to(&info_event("recovered"), &mut stdout, &mut stderr);
+        assert_eq!(
+            stdout, b"recovered\n",
+            "streaming must resume with cooked newlines after TUI panic"
+        );
+        assert!(sink.try_acquire_screen().is_some());
     }
 
     #[test]
@@ -559,12 +865,12 @@ mod tests {
             "no filter streams every task with its prefix"
         );
         assert_eq!(
-            stream_disposition(Some("a".to_string()), "a"),
+            stream_disposition(Some("a"), "a"),
             StreamDisposition::Verbatim,
             "the selected task's output is shown exactly as in the TUI"
         );
         assert_eq!(
-            stream_disposition(Some("a".to_string()), "b"),
+            stream_disposition(Some("a"), "b"),
             StreamDisposition::Suppress,
             "other tasks are dropped while a single task is streamed"
         );
@@ -572,15 +878,12 @@ mod tests {
 
     #[test]
     fn write_bytes_normalizes_newlines_under_raw_mode() {
-        let sink = TerminalSink::new(ColorConfig::new(true));
-
         let mut buf = Vec::new();
-        sink.write_bytes(&mut buf, b"a\nb\n");
+        write_bytes(&mut buf, b"a\nb\n", false);
         assert_eq!(buf, b"a\nb\n", "no normalization when not in raw mode");
 
-        sink.set_raw_terminal(true);
         let mut buf = Vec::new();
-        sink.write_bytes(&mut buf, b"a\nb\r\n");
+        write_bytes(&mut buf, b"a\nb\r\n", true);
         assert_eq!(
             buf, b"a\r\nb\r\n",
             "lone \\n becomes \\r\\n, existing \\r\\n untouched"
@@ -653,7 +956,7 @@ mod tests {
     }
 
     #[test]
-    fn disable_suppresses_emit() {
+    fn screen_guard_only_suppresses_terminal_sink() {
         let sink = Arc::new(TerminalSink::new(ColorConfig::new(true)));
         let collector = Arc::new(CollectorSink::new());
         let logger = Arc::new(Logger::new(vec![
@@ -661,14 +964,14 @@ mod tests {
             Box::new(collector.clone()),
         ]));
 
-        let handle = logger.handle(Source::turbo(turborepo_log::Subsystem::Cache));
-        handle.warn("before disable").emit();
+        let handle = logger.handle(Source::turbo(Subsystem::Cache));
+        handle.warn("before guard").emit();
 
-        sink.disable();
-        handle.warn("after disable").emit();
+        let _guard = sink.try_acquire_screen().expect("acquire screen");
+        handle.warn("while guard held").emit();
 
-        // Both events reached the collector. TerminalSink's disable
-        // only affects its own output.
+        // Both events reached the collector; the screen guard only silences
+        // TerminalSink.
         assert_eq!(collector.events().len(), 2);
     }
 }

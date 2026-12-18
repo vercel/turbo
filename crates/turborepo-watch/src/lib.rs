@@ -578,12 +578,10 @@ impl WatchClient {
 
         let watched_packages = run.get_relevant_packages();
 
-        // Emit the prelude while TerminalSink is still active so it
-        // lands in the main terminal buffer (survives TUI alternate-
-        // screen). TuiSink buffers these events and flushes on connect().
+        // Emit the prelude before TUI startup so it lands in the main terminal
+        // buffer (survives TUI alternate-screen). TuiSink buffers these events
+        // and flushes on connect().
         run.emit_run_prelude_logs();
-
-        sinks.disable_for_tui();
 
         let (ui_sender, ui_handle) = run.start_ui(sinks.terminal.clone())?.unzip();
 
