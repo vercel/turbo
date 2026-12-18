@@ -29,6 +29,7 @@ mod file_hash_mode;
 mod file_hash_mode_tests;
 pub mod git;
 mod git_cli;
+mod git_state;
 mod hash_object;
 mod ls_tree;
 pub mod manual;
@@ -50,6 +51,7 @@ mod test_utils;
 
 pub use file_hash_mode::FileHashMode;
 pub use git_cli::GitCli;
+pub use git_state::{GitState, LazyGitState};
 pub use repo_index::{RepoGitIndex, walk_candidate_files};
 pub use slowest_files::{SlowestFile, SlowestFiles};
 pub use turborepo_hash::OidHash;
