@@ -6,12 +6,14 @@
 use std::sync::{Arc, Mutex};
 
 use console::StyledObject;
-use turborepo_engine::{TaskError, TaskErrorCollectorWrapper, TaskWarningCollectorWrapper};
+use turborepo_engine::{TaskError, TaskWarning};
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
 use turborepo_process::ProcessManager;
 use turborepo_run_cache::TaskCache;
 use turborepo_task_access::TaskAccess;
-use turborepo_task_executor::{DryRunExecutor, TaskExecutor};
+use turborepo_task_executor::{
+    DryRunExecutor, TaskErrorCollector, TaskExecutor, TaskWarningCollector,
+};
 use turborepo_task_hash::TaskHashTracker;
 use turborepo_task_id::TaskId;
 
@@ -20,6 +22,55 @@ use super::{
     command::{CommandFactory, MicroFrontendProxyProvider, ToolchainCommandProvider},
 };
 use crate::{Engine, TaskGraphRunOpts};
+
+/// The task errors a run collected, shared with the executors it creates.
+/// Collecting them is part of running a task, so the wrappers live here rather
+/// than with the graph types they hold.
+#[derive(Clone)]
+pub struct TaskErrorCollectorWrapper(pub Arc<Mutex<Vec<TaskError>>>);
+
+impl TaskErrorCollectorWrapper {
+    pub fn from_arc(arc: Arc<Mutex<Vec<TaskError>>>) -> Self {
+        Self(arc)
+    }
+}
+
+impl TaskErrorCollector for TaskErrorCollectorWrapper {
+    fn push_spawn_error(&self, task_id: String, error: std::io::Error) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(TaskError::from_spawn(task_id, error));
+    }
+
+    fn push_execution_error(&self, task_id: String, command: String, exit_code: i32) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(TaskError::from_execution(task_id, command, exit_code));
+    }
+}
+
+/// The task warnings a run collected, shared with the executors it creates.
+#[derive(Clone)]
+pub struct TaskWarningCollectorWrapper(pub Arc<Mutex<Vec<TaskWarning>>>);
+
+impl TaskWarningCollectorWrapper {
+    pub fn from_arc(arc: Arc<Mutex<Vec<TaskWarning>>>) -> Self {
+        Self(arc)
+    }
+}
+
+impl TaskWarningCollector for TaskWarningCollectorWrapper {
+    fn push_platform_env_warning(&self, task_id: &str, missing_vars: Vec<String>) {
+        if let Some(warning) = TaskWarning::new(task_id, missing_vars) {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(warning);
+        }
+    }
+}
 
 /// Type alias for the concrete TaskExecutor used by task graph execution.
 pub type ExecContext = TaskExecutor<

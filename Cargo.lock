@@ -8282,7 +8282,6 @@ dependencies = [
  "turborepo-lockfiles",
  "turborepo-repository",
  "turborepo-stdio",
- "turborepo-task-executor",
  "turborepo-task-id",
  "turborepo-turbo-json",
  "turborepo-types",
