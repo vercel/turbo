@@ -8361,19 +8361,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "turborepo-fs"
-version = "0.1.0"
-dependencies = [
- "fs-err",
- "ignore",
- "rayon",
- "tempfile",
- "test-case",
- "thiserror 2.0.18",
- "turbopath",
-]
-
-[[package]]
 name = "turborepo-ghostty"
 version = "0.1.0"
 dependencies = [
@@ -8679,11 +8666,15 @@ dependencies = [
 name = "turborepo-prune"
 version = "0.1.0"
 dependencies = [
+ "fs-err",
  "globwalk",
+ "ignore",
  "libc",
  "miette",
+ "rayon",
  "serde_json",
  "tempfile",
+ "test-case",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -8691,7 +8682,6 @@ dependencies = [
  "turborepo-config",
  "turborepo-engine",
  "turborepo-errors",
- "turborepo-fs",
  "turborepo-lockfiles",
  "turborepo-microfrontends-config",
  "turborepo-package-watcher",
