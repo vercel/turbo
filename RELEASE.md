@@ -4,7 +4,7 @@
 
 ### Automated Canary Releases
 
-The [Release workflow][1] defines an hourly cron schedule (`0 * * * *`), but the `schedule` trigger is currently commented out in `.github/workflows/turborepo-release.yml`, so canary releases do not run automatically. Trigger one manually with the `prerelease` increment (see [Manual Releases](#manual-releases-stablecustom)).
+The hourly schedule in the [Release workflow][1] is disabled. To publish a canary, [run the workflow manually](#manual-releases-stablecustom) with the `prerelease` increment.
 
 When the schedule is enabled, a canary run:
 
@@ -73,7 +73,7 @@ The process is orchestrated through one GitHub Actions workflow:
 
 ### Automated Canary Releases
 
-The canary release system is built to run on an hourly cron schedule, publishing a new canary version if relevant files have changed since the last release. The `schedule` trigger is currently commented out in the workflow, so canary runs are started manually until it is restored.
+The `schedule` trigger (`0 * * * *`) is commented out in `.github/workflows/turborepo-release.yml`. The diagram below describes what happens if you enable it.
 
 #### How It Works
 
@@ -195,7 +195,7 @@ The release workflow consists of 7 sequential and parallel stages:
 ┌──────────────────────┐  ┌──────────────────────┐
 │ Stage 2:             │  │ Stage 3:             │
 │ Rust Smoke Test      │  │ JS Smoke Test        │
-│ - cargo test         │  │ - turbo run test     │
+│ (disabled)           │  │ - turbo run test     │
 └──────────┬───────────┘  └──────────┬───────────┘
            │                         │
            └────────────┬────────────┘
@@ -257,15 +257,13 @@ See: `packages/turbo-releaser/src/stage.ts` and `scripts/create-github-api-commi
 
 #### Stage 2: Rust Smoke Test (Currently Disabled)
 
-**Job**: `rust-smoke-test` is commented out in `.github/workflows/turborepo-release.yml` ("TODO: Re-enable Rust unit tests once flakiness is resolved"), so it does not run and `npm-publish` no longer waits on it.
+The workflow comments out `rust-smoke-test` because of flaky tests. `npm-publish` does not wait for this job.
 
 When re-enabled, it would:
 
 1. Checkout the staged commit
 2. Setup Turborepo environment (Rust toolchain only, skips Node.js setup)
 3. Run: `cargo test --workspace`
-
-This runs all Rust unit tests to ensure the code builds and tests pass before publishing.
 
 #### Stage 3: JavaScript Package Tests
 
@@ -598,7 +596,7 @@ This is because the Rust binary is never published to crates.io; it's only publi
 
 ### Best Practices
 
-1. **Let canary releases happen automatically (once the schedule is restored)**: The scheduled hourly cron handles canary releases. While the `schedule` trigger is commented out, trigger `prerelease` canaries manually for normal development.
+1. **Start canary releases manually**: Select `prerelease` in the release workflow while the hourly schedule is disabled.
 
 2. **Use manual releases for stable versions**: When ready to promote to stable, manually trigger the release workflow with `patch`, `minor`, or `major`.
 
