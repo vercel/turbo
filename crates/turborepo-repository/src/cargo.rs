@@ -60,6 +60,10 @@ use crate::{
     package_json::{DependencyKind, PackageJson},
     prune_knowledge::{PruneDomain, PrunePlan},
     relationships::Relationship,
+    task_contracts::{
+        CommandMapTarget, DependencySourceInputs, PrunePackageMode, ScopeTaskContract,
+        TaskContract, TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
+    },
     toolchain::{
         self, DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
         DiscoveredPackageScope, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
@@ -883,17 +887,41 @@ impl CargoTaskContract {
         }
     }
 
+    /// Package IDs and names from `cargo metadata` for a Cargo workspace
+    /// aggregate.
+    pub fn workspace_members(&self) -> Option<&HashMap<String, String>> {
+        self.members.as_deref()
+    }
+
+    pub(crate) fn into_scope_contract(self) -> ScopeTaskContract {
+        ScopeTaskContract::dynamic(
+            ToolchainId::RUST,
+            Some(TaskEnvironmentRequirement::new(
+                TaskEnvironmentDomain::new("cargo-task-io"),
+                TASK_IO_ENV_VARS.to_vec(),
+            )),
+            Arc::new(self),
+        )
+        .with_command_map_target(CommandMapTarget::Rust)
+        .with_entrypoint_domain(TaskEntrypointDomain::new("cargo"))
+        .with_prune_package_mode(PrunePackageMode::NativeDomain(
+            crate::prune_knowledge::CARGO_PRUNE_DOMAIN.clone(),
+        ))
+    }
+}
+
+impl TaskContract for CargoTaskContract {
     /// Classifies Cargo package sources for dependent derived-input closures.
     /// Workspace aggregates have no package source directory to include.
-    pub(crate) fn dependency_source_inputs(&self) -> crate::task_contracts::DependencySourceInputs {
+    fn dependency_source_inputs(&self) -> DependencySourceInputs {
         if self.package.kind == CargoPackageKind::Workspace {
-            crate::task_contracts::DependencySourceInputs::Exclude
+            DependencySourceInputs::Exclude
         } else {
-            crate::task_contracts::DependencySourceInputs::Include
+            DependencySourceInputs::Include
         }
     }
 
-    pub(crate) fn derived_task_io(
+    fn derived_task_io(
         &self,
         package: &crate::package_graph::PackageTaskContext<'_>,
         task: &str,
@@ -2021,9 +2049,7 @@ impl RepositoryContributor for CargoContributor {
                     )
                     .with_native_relationships(relationships)
                     .with_native_tasks(native_tasks)
-                    .with_task_contract(
-                        crate::task_contracts::ScopeTaskContract::cargo(task_contract),
-                    ),
+                    .with_task_contract(task_contract.into_scope_contract()),
                 );
             }
 
@@ -2061,9 +2087,7 @@ impl RepositoryContributor for CargoContributor {
                     )
                     .with_native_relationships(relationships)
                     .with_native_tasks(workspace_native_tasks)
-                    .with_task_contract(
-                        crate::task_contracts::ScopeTaskContract::cargo(task_contract),
-                    ),
+                    .with_task_contract(task_contract.into_scope_contract()),
                 );
             }
 
