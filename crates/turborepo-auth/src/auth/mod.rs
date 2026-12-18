@@ -276,7 +276,7 @@ fn load_turbo_auth_tokens_from_paths(
 }
 
 pub(crate) fn classify_existing_vercel_token(token: &str) -> Result<ExistingTokenSource, Error> {
-    let paths = AuthPaths::from_environment()?;
+    let paths = AuthPaths::turbo_from_environment()?;
 
     if let Some(turbo_auth_path) = paths.turbo_auth_path()
         && path_contains_token(turbo_auth_path, "Turbo auth file", token)?
@@ -448,7 +448,7 @@ async fn get_token_with_refresh_inner(
     allow_legacy_token_fallback: bool,
     allow_turbo_config_token_fallback: bool,
 ) -> Result<Option<Credential>, Error> {
-    let paths = AuthPaths::from_environment()?;
+    let paths = AuthPaths::turbo_from_environment()?;
     let Some(turbo_auth_path) = paths.turbo_auth_path() else {
         return Ok(None);
     };
@@ -505,7 +505,7 @@ pub async fn recover_token_after_forbidden(
     if !current_token.is_saved_vercel() {
         return Ok(None);
     }
-    let paths = AuthPaths::from_environment()?;
+    let paths = AuthPaths::turbo_from_environment()?;
     let Some(turbo_auth_path) = paths.turbo_auth_path() else {
         return Ok(None);
     };
@@ -807,6 +807,32 @@ mod tests {
         let auth_tokens = load_auth_tokens(&paths).unwrap();
 
         assert!(!auth_tokens.token.as_ref().unwrap().is_saved_vercel());
+
+        unsafe {
+            env::remove_var("TURBO_CONFIG_DIR_PATH");
+            env::remove_var("VERCEL_CONFIG_DIR_PATH");
+        }
+    }
+
+    #[tokio::test]
+    async fn token_refresh_does_not_resolve_an_unused_legacy_directory() {
+        let _lock = ENV_LOCK.lock().await;
+        let turbo_config_dir = create_mock_turbo_config_dir();
+
+        setup_turbo_config_file(&turbo_config_dir, "turbo_generic_token");
+
+        unsafe {
+            env::set_var("TURBO_CONFIG_DIR_PATH", turbo_config_dir.as_path());
+            env::set_var("VERCEL_CONFIG_DIR_PATH", "relative/path");
+        }
+
+        assert!(AuthPaths::from_environment().is_err());
+        assert!(AuthPaths::turbo_from_environment().is_ok());
+
+        let token = get_token_with_refresh().await.unwrap().unwrap();
+
+        assert_eq!(token.expose(), "turbo_generic_token");
+        assert!(!token.is_saved_vercel());
 
         unsafe {
             env::remove_var("TURBO_CONFIG_DIR_PATH");

@@ -55,6 +55,16 @@ impl AuthPaths {
         }))
     }
 
+    /// The same, for a caller that reads only Turbo's own token files, so a
+    /// malformed `VERCEL_CONFIG_DIR_PATH` cannot fail it.
+    pub fn turbo_from_environment() -> Result<Self, PathError> {
+        let turbo_config_dir = config_dir()?;
+        Ok(Self::from_dirs(AuthDirs {
+            turbo: turbo_config_dir.as_deref(),
+            ..AuthDirs::default()
+        }))
+    }
+
     /// Where a Turbo OAuth session is read from and written to.
     pub fn turbo_auth_path(&self) -> Option<&AbsoluteSystemPath> {
         self.turbo_auth_path.as_deref()

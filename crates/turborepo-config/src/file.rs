@@ -46,7 +46,7 @@ impl ConfigFile {
     pub fn global_config(override_path: Option<AbsoluteSystemPathBuf>) -> Result<Self, Error> {
         let path = match override_path {
             Some(path) => path,
-            None => AuthPaths::from_environment()?
+            None => AuthPaths::turbo_from_environment()?
                 .turbo_config_path()
                 .ok_or(Error::NoGlobalConfigPath)?
                 .to_owned(),
