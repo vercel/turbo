@@ -16,7 +16,7 @@ use turborepo_shim::{
 use turborepo_tracing::TurboSubscriber;
 use turborepo_ui::ColorConfig;
 
-use crate::{cli, get_version};
+use crate::{cli, get_version, invocation::Invocation};
 
 /// Errors that can occur during shim execution.
 #[derive(Debug, Error, Diagnostic)]
@@ -36,16 +36,19 @@ pub enum Error {
 struct TurboCliRunner<'a> {
     subscriber: &'a TurboSubscriber,
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
+    invocation: Invocation<'a>,
 }
 
 impl<'a> TurboCliRunner<'a> {
     fn new(
         subscriber: &'a TurboSubscriber,
         query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
+        invocation: Invocation<'a>,
     ) -> Self {
         Self {
             subscriber,
             query_server,
+            invocation,
         }
     }
 }
@@ -54,8 +57,7 @@ impl TurboRunner for TurboCliRunner<'_> {
     type Error = cli::Error;
 
     fn is_global_command(&self) -> bool {
-        let words: Vec<_> = std::env::args_os().collect();
-        cli::Args::is_setup_command(&words) || cli::Args::is_hook_command(&words)
+        self.invocation.is_global_command()
     }
 
     fn managed_run_requirement(
@@ -74,7 +76,7 @@ impl TurboRunner for TurboCliRunner<'_> {
         {
             return Ok(None);
         }
-        let words: Vec<_> = std::env::args_os().collect();
+        let words = self.invocation.args().to_vec();
         let args = match managed_run_args(words.clone()) {
             Ok(Some(args)) => args,
             Ok(None) => return Ok(None),
@@ -95,7 +97,13 @@ impl TurboRunner for TurboCliRunner<'_> {
     }
 
     fn run(&self, repo_state: Option<RepoState>, ui: ColorConfig) -> Result<i32, Self::Error> {
-        cli::run(repo_state, self.subscriber, ui, self.query_server.clone())
+        cli::run(
+            repo_state,
+            self.subscriber,
+            ui,
+            self.query_server.clone(),
+            self.invocation,
+        )
     }
 }
 
@@ -301,7 +309,10 @@ fn normalize_config_dir_env_vars() {
 /// 3. Create TurboSubscriber with verbosity and color config
 /// 4. Create runtime with trait implementations
 /// 5. Execute shim logic (miette hook setup, repo inference, turbo execution)
-pub fn run(query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>) -> Result<i32, Error> {
+pub fn run(
+    query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
+    invocation: Invocation<'_>,
+) -> Result<i32, Error> {
     // Normalize env vars first, before arg parsing (matches original behavior)
     normalize_config_dir_env_vars();
 
@@ -310,15 +321,14 @@ pub fn run(query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>) -> R
 
     // Setup and the shell hook must not write profiles, even for help or
     // rejected task-only flags.
-    let words: Vec<_> = std::env::args_os().collect();
-    let is_setup = cli::Args::is_setup_command(&words) || cli::Args::is_hook_command(&words);
+    let is_global = invocation.is_global_command();
     #[cfg(feature = "heap-dhat")]
-    if !is_setup && let Some(heap_profile_file) = args.heap_profile_file() {
+    if !is_global && let Some(heap_profile_file) = args.heap_profile_file() {
         crate::heap_profile::start_global(heap_profile_file);
     }
 
     #[cfg(not(feature = "heap-dhat"))]
-    if !is_setup && args.heap_profile_file().is_some() {
+    if !is_global && args.heap_profile_file().is_some() {
         turborepo_stdio::stderrln!(
             "turbo: --heap requires a binary built with the heap-dhat feature"
         );
@@ -329,7 +339,8 @@ pub fn run(query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>) -> R
 
     // Enable chrome tracing as early as possible so that repo inference,
     // config resolution, and CLI parsing are all captured in profiles.
-    if !is_setup && let Some((ref file_path, include_args)) = args.profile_file_and_include_args() {
+    if !is_global && let Some((ref file_path, include_args)) = args.profile_file_and_include_args()
+    {
         let _ = subscriber.enable_chrome_tracing(file_path, include_args);
     }
 
@@ -337,7 +348,7 @@ pub fn run(query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>) -> R
 
     // Create the runtime with all implementations
     let runtime = ShimRuntime::new(
-        TurboCliRunner::new(&subscriber, query_server),
+        TurboCliRunner::new(&subscriber, query_server, invocation),
         TurboConfigProvider,
         TurboChildSpawner,
         TurboVersionProvider,
