@@ -7,6 +7,7 @@
 mod auth;
 pub(crate) mod device_flow;
 mod error;
+mod paths;
 mod ui;
 
 use std::time::Duration;
@@ -14,25 +15,18 @@ use std::time::Duration;
 pub use auth::*;
 pub use device_flow::TokenSet;
 pub use error::Error;
+pub use paths::{AuthDirs, AuthPaths};
 use serde::Deserialize;
 use turbopath::AbsoluteSystemPath;
 use turborepo_api_client::{CacheClient, Client, TokenClient};
 use turborepo_json_rewrite::{set_path, unset_path};
-use turborepo_types::{Credential, SecretString};
+use turborepo_secret::{Credential, SecretString};
 use turborepo_vercel_api::{User, token::ResponseTokenMetadata};
 
 pub struct TeamInfo<'a> {
     pub id: &'a str,
     pub slug: &'a str,
 }
-
-pub const VERCEL_TOKEN_DIR: &str = "com.vercel.cli";
-pub const VERCEL_TOKEN_FILE: &str = "auth.json";
-pub const VERCEL_CONFIG_FILE: &str = "config.json";
-pub const VERCEL_DPOP_CREDENTIALS_FILE: &str = "credentials.json";
-pub const TURBO_TOKEN_DIR: &str = "turborepo";
-pub const TURBO_AUTH_FILE: &str = "auth.json";
-pub const TURBO_TOKEN_FILE: &str = "config.json";
 
 const VERCEL_OAUTH_TOKEN_URL: &str = "https://api.vercel.com/login/oauth/token";
 const VERCEL_OAUTH_INTROSPECT_URL: &str = "https://api.vercel.com/login/oauth/token/introspect";
@@ -153,20 +147,6 @@ impl Token {
 
     /// Reads token, refresh token, and expiration metadata from a JSON file.
     pub fn from_auth_file(path: &AbsoluteSystemPath) -> Result<AuthTokens, Error> {
-        match path.read_existing_to_string()? {
-            Some(content) => Self::parse_auth_file_contents(path, &content),
-            None => Ok(AuthTokens {
-                token: None,
-                refresh_token: None,
-                expires_at: None,
-            }),
-        }
-    }
-
-    pub(crate) fn parse_auth_file_contents(
-        path: &AbsoluteSystemPath,
-        content: &str,
-    ) -> Result<AuthTokens, Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct AuthWrapper {
@@ -175,20 +155,29 @@ impl Token {
             expires_at: Option<u64>,
         }
 
-        let wrapper = serde_json::from_str::<AuthWrapper>(content).map_err(|err| {
-            Error::InvalidTokenFileFormat {
-                path: path.to_string(),
-                source: err,
+        match path.read_existing_to_string()? {
+            Some(content) => {
+                let wrapper = serde_json::from_str::<AuthWrapper>(&content).map_err(|err| {
+                    Error::InvalidTokenFileFormat {
+                        path: path.to_string(),
+                        source: err,
+                    }
+                })?;
+                Ok(AuthTokens {
+                    token: wrapper
+                        .token
+                        .filter(|token| !token.is_empty())
+                        .map(|token| Credential::saved_vercel(token.into())),
+                    refresh_token: wrapper.refresh_token.map(SecretString::new),
+                    expires_at: wrapper.expires_at,
+                })
             }
-        })?;
-        Ok(AuthTokens {
-            token: wrapper
-                .token
-                .filter(|token| !token.is_empty())
-                .map(|token| Credential::saved_vercel(token.into())),
-            refresh_token: wrapper.refresh_token.map(SecretString::new),
-            expires_at: wrapper.expires_at,
-        })
+            None => Ok(AuthTokens {
+                token: None,
+                refresh_token: None,
+                expires_at: None,
+            }),
+        }
     }
 
     /// Checks if the token is still valid. The checks ran are:
