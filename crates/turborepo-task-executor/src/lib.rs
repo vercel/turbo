@@ -7,7 +7,6 @@
 //! The executor is designed to be decoupled from turborepo-run
 //! through trait abstractions:
 //!
-//! - [`MfeConfigProvider`]: Abstraction for microfrontends configuration
 //! - [`TaskAccessProvider`]: Abstraction for task access tracing
 //! - [`HashTrackerProvider`]: Abstraction for hash tracking
 //! - [`TaskErrorCollector`]: Abstraction for error collection
@@ -37,42 +36,9 @@ pub use exec::{
 };
 pub use output::{StdWriter, TaskOutput};
 use turbopath::AbsoluteSystemPathBuf;
-use turborepo_task_id::TaskId;
 pub use visitor::{
     EngineExecutor, EngineMessage, EngineProvider, TaskCallback, command_invokes_turbo,
 };
-
-/// Trait for microfrontends configuration provider.
-///
-/// This trait abstracts the microfrontends configuration to allow the executor
-/// to work with MFE features without depending on the full
-/// MicrofrontendsConfigs implementation in turborepo-microfrontends-config.
-///
-/// # Implementors
-/// - `MicrofrontendsConfigs` in turborepo-microfrontends-config
-pub trait MfeConfigProvider: Send + Sync {
-    /// Returns true if the task has an associated microfrontends proxy
-    fn task_has_mfe_proxy(&self, task_id: &TaskId) -> bool;
-
-    /// Returns the development port for a task, if configured
-    fn dev_task_port(&self, task_id: &TaskId) -> Option<u16>;
-
-    /// Returns true if the task should use Turborepo's built-in proxy
-    fn task_uses_turborepo_proxy(&self, task_id: &TaskId) -> bool;
-
-    /// Returns true if any of the given tasks are dev tasks
-    fn has_dev_task<'a>(&self, task_ids: impl Iterator<Item = &'a TaskId<'static>>) -> bool;
-
-    /// Returns true if all configs should use the Turborepo proxy
-    fn should_use_turborepo_proxy(&self) -> bool;
-
-    /// Returns the dev tasks for a package, as a map from task ID to
-    /// application name
-    fn dev_tasks(&self, package_name: &str) -> Option<Vec<(TaskId<'static>, String)>>;
-
-    /// Returns the config filename path for a package
-    fn config_filename(&self, package_name: &str) -> Option<String>;
-}
 
 /// Trait for task access tracing provider.
 ///
@@ -99,40 +65,6 @@ pub trait TaskAccessProvider: Clone + Send + Sync {
 
     /// Saves the task access trace results
     fn save(&self) -> impl Future<Output = ()> + Send;
-}
-
-/// A no-op implementation of MfeConfigProvider for when MFE is not configured.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoMfeConfig;
-
-impl MfeConfigProvider for NoMfeConfig {
-    fn task_has_mfe_proxy(&self, _task_id: &TaskId) -> bool {
-        false
-    }
-
-    fn dev_task_port(&self, _task_id: &TaskId) -> Option<u16> {
-        None
-    }
-
-    fn task_uses_turborepo_proxy(&self, _task_id: &TaskId) -> bool {
-        false
-    }
-
-    fn has_dev_task<'a>(&self, _task_ids: impl Iterator<Item = &'a TaskId<'static>>) -> bool {
-        false
-    }
-
-    fn should_use_turborepo_proxy(&self) -> bool {
-        false
-    }
-
-    fn dev_tasks(&self, _package_name: &str) -> Option<Vec<(TaskId<'static>, String)>> {
-        None
-    }
-
-    fn config_filename(&self, _package_name: &str) -> Option<String> {
-        None
-    }
 }
 
 /// A no-op implementation of TaskAccessProvider for when task access tracing is
@@ -162,18 +94,6 @@ impl TaskAccessProvider for NoTaskAccess {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_no_mfe_config() {
-        let config = NoMfeConfig;
-        let task_id = TaskId::new("web", "dev");
-
-        assert!(!config.task_has_mfe_proxy(&task_id));
-        assert!(config.dev_task_port(&task_id).is_none());
-        assert!(!config.task_uses_turborepo_proxy(&task_id));
-        assert!(!config.has_dev_task([task_id].iter()));
-        assert!(!config.should_use_turborepo_proxy());
-    }
 
     #[test]
     fn test_no_task_access() {
