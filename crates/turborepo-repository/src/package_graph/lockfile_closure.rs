@@ -18,7 +18,8 @@ use super::{
     dep_splitter::{DependencySplitter, WorkspaceNameIndex, WorkspacePathIndex},
 };
 use crate::{
-    package_json::{DependencyKind, PackageJson},
+    external_resolution::{DeclaredDependency, PeerDeclarations, external_declarations},
+    package_json::PackageJson,
     package_manager::{self, PackageManager},
 };
 
@@ -106,19 +107,27 @@ pub fn external_packages(
                 &name_index,
                 catalogs.as_ref(),
             );
-            // First declaration of a name wins, before the internal/external
-            // split, matching `javascript::external_dependencies`.
-            let mut seen = HashSet::new();
-            let mut dependencies = BTreeMap::new();
-            for (name, specifier, kind) in package_json.dependencies_with_kind() {
-                if !seen.insert(name.as_str())
-                    || matches!(kind, DependencyKind::Peer { .. })
-                    || splitter.is_internal(name, specifier).is_some()
-                {
-                    continue;
-                }
-                dependencies.insert(name.clone(), specifier.clone());
-            }
+            let dependencies = external_declarations(
+                package_json
+                    .dependencies_with_kind()
+                    .map(|(name, specifier, kind)| {
+                        DeclaredDependency::from_manifest(
+                            name,
+                            specifier,
+                            kind,
+                            splitter.is_internal(name, specifier).is_none(),
+                        )
+                    }),
+                PeerDeclarations::Drop,
+            )
+            .into_iter()
+            .map(|declaration| {
+                (
+                    declaration.declaration_name.to_owned(),
+                    declaration.specifier.to_owned(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
             (directory.to_unix().to_string(), dependencies)
         })
         .collect();

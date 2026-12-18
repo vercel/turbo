@@ -7,7 +7,10 @@ use super::{
     dep_splitter::{DependencySplitter, WorkspaceNameIndex, WorkspacePathIndex},
     javascript::lockfile_identity_resolution,
 };
-use crate::{package_json::PackageJson, relationships::DependencyKind};
+use crate::{
+    external_resolution::{DeclaredDependency, PeerDeclarations, external_declarations},
+    package_json::PackageJson,
+};
 
 fn configuration_matches(path: &str, historical: Option<&[u8]>, local: Option<&[u8]>) -> bool {
     match path {
@@ -159,16 +162,27 @@ impl PackageGraph {
                 &names,
                 catalogs.as_ref(),
             );
-            let mut seen = HashSet::new();
-            let external = manifest
-                .dependencies_with_kind()
-                .filter(|(name, version, kind)| {
-                    seen.insert(*name)
-                        && !matches!(kind, DependencyKind::Peer { .. })
-                        && splitter.is_internal(name, version).is_none()
-                })
-                .map(|(name, version, _)| (name.clone(), version.clone()))
-                .collect();
+            let external = external_declarations(
+                manifest
+                    .dependencies_with_kind()
+                    .map(|(name, version, kind)| {
+                        DeclaredDependency::from_manifest(
+                            name,
+                            version,
+                            kind,
+                            splitter.is_internal(name, version).is_none(),
+                        )
+                    }),
+                PeerDeclarations::Drop,
+            )
+            .into_iter()
+            .map(|declaration| {
+                (
+                    declaration.declaration_name.to_owned(),
+                    declaration.specifier.to_owned(),
+                )
+            })
+            .collect();
             dependencies.insert(directory.to_unix().to_string(), external);
         }
         turborepo_rayon_compat::block_in_place(|| {

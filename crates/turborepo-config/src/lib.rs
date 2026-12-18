@@ -50,10 +50,11 @@ use turborepo_repository::{
     package_graph::PackageName,
 };
 use turborepo_scm::WorktreeInfo;
+use turborepo_secret::Credential;
 use turborepo_turbo_json::FutureFlags;
 /// Configuration file names, shared with the loader.
 pub use turborepo_types::{CONFIG_FILE, CONFIG_FILE_JSONC};
-use turborepo_types::{ConfigurationSource, Credential, EnvMode, LogOrder, UIMode};
+use turborepo_types::{ConfigurationSource, EnvMode, LogOrder, UIMode};
 
 // The first Some value wins as config sources are merged highest-priority
 // first.
@@ -1637,7 +1638,7 @@ mod test {
     #[test_case::test_case("env_vercel")]
     #[test_case::test_case("default_vercel")]
     fn coexisting_credentials_follow_source_precedence(url_source: &str) {
-        use turborepo_types::Credential;
+        use turborepo_secret::Credential;
 
         const CUSTOM: &str = "http://127.0.0.1:9099";
         for stores in [
