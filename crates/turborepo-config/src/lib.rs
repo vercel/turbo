@@ -1970,9 +1970,20 @@ mod test {
             .create_with_contents(r#"{"token":"turbo-token"}"#)
             .unwrap();
         let with_turbo_auth = TurborepoConfigBuilder::new(&repo)
-            .build_with_inputs(HashMap::new(), inputs)
+            .build_with_inputs(HashMap::new(), inputs.clone())
             .unwrap();
         assert_eq!(with_turbo_auth.token(), Some("turbo-token"));
         assert!(!with_turbo_auth.vercel_dpop_login_detected());
+
+        vercel_cli
+            .join_component("auth.json")
+            .create_with_contents(r#"{"token":"legacy-vercel-token"}"#)
+            .unwrap();
+        inputs.global_auth_path.create_with_contents("{}").unwrap();
+        let logged_out_turbo_auth = TurborepoConfigBuilder::new(&repo)
+            .build_with_inputs(HashMap::new(), inputs)
+            .unwrap();
+        assert!(logged_out_turbo_auth.token().is_none());
+        assert!(logged_out_turbo_auth.vercel_dpop_login_detected());
     }
 }

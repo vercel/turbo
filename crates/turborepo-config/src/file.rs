@@ -136,6 +136,11 @@ impl ResolvedConfigurationOptions for AuthFile {
                 }
             };
 
+        let has_turbo_auth_file = self
+            .path
+            .as_deref()
+            .is_some_and(|path| path.try_exists().unwrap_or(false));
+
         let mut token = self
             .path
             .as_deref()
@@ -149,6 +154,7 @@ impl ResolvedConfigurationOptions for AuthFile {
         }
 
         if token.is_none()
+            && !has_turbo_auth_file
             && let Some(path) = self.legacy_path.as_ref()
         {
             token = load_token(path)?

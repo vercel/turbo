@@ -235,10 +235,11 @@ impl Opts {
         let remote_cache_disabled_reason = if !cache_opts.cache.remote.should_use() {
             let is_linked = turborepo_api_client::is_linked(&api_auth);
             if !is_linked {
-                let has_token_env = std::env::var("TURBO_TOKEN")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .is_some();
+                let has_token_env = config.credential().is_some()
+                    && std::env::var("TURBO_TOKEN")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .is_some();
                 let has_team = team_id.is_some() || team_slug.is_some();
                 let user_requested_remote = config
                     .cache()

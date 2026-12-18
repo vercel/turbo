@@ -525,6 +525,8 @@ async fn get_token_with_refresh_inner(
         } else {
             Ok(Some(token.clone()))
         }
+    } else if turbo_auth_path.try_exists().unwrap_or(false) {
+        Ok(None)
     } else {
         exchange_legacy_auth_token(&turbo_auth_path, None, allow_legacy_token_fallback).await
     }
@@ -901,6 +903,40 @@ mod tests {
 
         assert_eq!(token.expose(), "legacy_config_token");
         assert!(!token.is_saved_vercel());
+
+        unsafe {
+            env::remove_var("TURBO_CONFIG_DIR_PATH");
+            env::remove_var("VERCEL_CONFIG_DIR_PATH");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_get_token_with_refresh_does_not_resurrect_legacy_after_turbo_logout() {
+        let _lock = ENV_LOCK.lock().await;
+        let vercel_config_dir = create_mock_vercel_config_dir();
+        let turbo_config_dir = create_mock_turbo_config_dir();
+        let current_time = current_unix_time_secs();
+
+        let turbo_dir = turbo_config_dir.join_component(TURBO_TOKEN_DIR);
+        fs::create_dir_all(&turbo_dir).unwrap();
+        turbo_dir
+            .join_component(TURBO_AUTH_FILE)
+            .create_with_contents("{}")
+            .unwrap();
+        setup_auth_file(
+            &vercel_config_dir,
+            "legacy_auth_token",
+            Some("refresh_token_456"),
+            Some(current_time + 3600),
+        );
+
+        unsafe {
+            env::set_var("TURBO_CONFIG_DIR_PATH", turbo_config_dir.as_path());
+            env::set_var("VERCEL_CONFIG_DIR_PATH", vercel_config_dir.as_path());
+        }
+
+        let token = get_token_with_refresh().await.unwrap();
+        assert!(token.is_none());
 
         unsafe {
             env::remove_var("TURBO_CONFIG_DIR_PATH");
