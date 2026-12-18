@@ -1091,6 +1091,22 @@ impl TaskHashTracker {
         });
     }
 
+    /// Records what a finished task's cache did: the cache entry its outputs
+    /// came from, and the outputs caching expanded for it.
+    pub fn record_cache(
+        &self,
+        task_id: TaskId<'static>,
+        hit: Option<CacheHitMetadata>,
+        expanded_outputs: Option<Vec<AnchoredSystemPathBuf>>,
+    ) {
+        if let Some(hit) = hit {
+            self.insert_cache_status(task_id.clone(), hit);
+        }
+        if let Some(outputs) = expanded_outputs {
+            self.insert_expanded_outputs(task_id, outputs);
+        }
+    }
+
     pub fn get_expanded_inputs(&self, task_id: &TaskId) -> Option<Arc<FileHashes<OidHash>>> {
         self.with_state(|state| {
             state
@@ -1148,22 +1164,6 @@ impl HashTrackerInfo for TaskHashTracker {
                 .map(|(k, v)| (k.clone(), String::from(*v)))
                 .collect()
         })
-    }
-}
-
-// Implement HashTrackerProvider for TaskHashTracker to allow use with
-// turborepo-task-executor's TaskExecutor.
-impl turborepo_task_executor::HashTrackerProvider for TaskHashTracker {
-    fn insert_cache_status(&self, task_id: TaskId<'static>, status: CacheHitMetadata) {
-        TaskHashTracker::insert_cache_status(self, task_id, status)
-    }
-
-    fn insert_expanded_outputs(
-        &self,
-        task_id: TaskId<'static>,
-        outputs: Vec<AnchoredSystemPathBuf>,
-    ) {
-        TaskHashTracker::insert_expanded_outputs(self, task_id, outputs)
     }
 }
 
@@ -2451,6 +2451,41 @@ mod test {
                 });
             }
         });
+    }
+
+    #[test]
+    fn a_finished_task_records_its_cache_hit_and_expanded_outputs() {
+        let tracker = TaskHashTracker::default();
+        let task_id: TaskId<'static> = TaskId::new("pkg", "build");
+        let outputs = vec![AnchoredSystemPathBuf::from_raw("dist").unwrap()];
+
+        tracker.record_cache(
+            task_id.clone(),
+            Some(CacheHitMetadata {
+                source: turborepo_cache::CacheSource::Local,
+                time_saved: 42,
+                sha: None,
+                dirty_hash: None,
+            }),
+            Some(outputs.clone()),
+        );
+
+        assert_eq!(
+            tracker.cache_status(&task_id).map(|hit| hit.time_saved),
+            Some(42)
+        );
+        assert_eq!(tracker.expanded_outputs(&task_id), Some(outputs));
+    }
+
+    #[test]
+    fn a_task_that_hit_no_cache_records_nothing() {
+        let tracker = TaskHashTracker::default();
+        let task_id: TaskId<'static> = TaskId::new("pkg", "build");
+
+        tracker.record_cache(task_id.clone(), None, None);
+
+        assert!(tracker.cache_status(&task_id).is_none());
+        assert!(tracker.expanded_outputs(&task_id).is_none());
     }
 
     #[test]
