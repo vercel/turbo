@@ -16,6 +16,8 @@ use turborepo_types::ConfigurationSource;
 use turborepo_ui::ColorConfig;
 use url::Url;
 
+use crate::AuthPaths;
+
 const CSRF_STATE_LENGTH: usize = 32;
 
 /// Whether `url` is served by Vercel, where the account API `turbo link` reads
@@ -138,9 +140,6 @@ fn generate_csrf_state() -> String {
     Alphanumeric.sample_string(&mut rand::rng(), CSRF_STATE_LENGTH)
 }
 
-const VERCEL_TOKEN_DIR: &str = "com.vercel.cli";
-const VERCEL_TOKEN_FILE: &str = "auth.json";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExistingTokenSource {
     TurboAuth,
@@ -199,10 +198,12 @@ pub struct LogoutOptions<T> {
 
 // Device-flow sessions live in Turbo's auth.json. We still fall back to the
 // legacy config.json slot for non-OAuth tokens and older persisted sessions.
-fn load_auth_tokens(
-    turbo_auth_path: &AbsoluteSystemPath,
-    turbo_config_path: &AbsoluteSystemPath,
-) -> Result<crate::AuthTokens, Error> {
+fn load_auth_tokens(paths: &AuthPaths) -> Result<crate::AuthTokens, Error> {
+    let (Some(turbo_auth_path), Some(turbo_config_path)) =
+        (paths.turbo_auth_path(), paths.turbo_config_path())
+    else {
+        return Ok(crate::AuthTokens::default());
+    };
     let turbo_auth_tokens = load_turbo_auth_tokens_from_paths(turbo_auth_path, turbo_config_path)?;
     let Some(turbo_token) = turbo_auth_tokens.token.as_ref() else {
         return Ok(turbo_auth_tokens);
@@ -275,12 +276,12 @@ fn load_turbo_auth_tokens_from_paths(
 }
 
 pub(crate) fn classify_existing_vercel_token(token: &str) -> Result<ExistingTokenSource, Error> {
-    if let Some(turbo_config_dir) = turborepo_dirs::config_dir()? {
-        let turbo_auth_path =
-            turbo_config_dir.join_components(&[crate::TURBO_TOKEN_DIR, crate::TURBO_AUTH_FILE]);
-        if path_contains_token(&turbo_auth_path, "Turbo auth file", token)? {
-            return Ok(ExistingTokenSource::TurboAuth);
-        }
+    let paths = AuthPaths::turbo_from_environment()?;
+
+    if let Some(turbo_auth_path) = paths.turbo_auth_path()
+        && path_contains_token(turbo_auth_path, "Turbo auth file", token)?
+    {
+        return Ok(ExistingTokenSource::TurboAuth);
     }
 
     let legacy_auth_tokens = load_legacy_auth_tokens(None)?;
@@ -292,12 +293,10 @@ pub(crate) fn classify_existing_vercel_token(token: &str) -> Result<ExistingToke
         return Ok(ExistingTokenSource::LegacyAuth);
     }
 
-    if let Some(turbo_config_dir) = turborepo_dirs::config_dir()? {
-        let turbo_config_path =
-            turbo_config_dir.join_components(&[crate::TURBO_TOKEN_DIR, crate::TURBO_TOKEN_FILE]);
-        if path_contains_token(&turbo_config_path, "Turbo config file", token)? {
-            return Ok(ExistingTokenSource::TurboConfig);
-        }
+    if let Some(turbo_config_path) = paths.turbo_config_path()
+        && path_contains_token(turbo_config_path, "Turbo config file", token)?
+    {
+        return Ok(ExistingTokenSource::TurboConfig);
     }
 
     Ok(ExistingTokenSource::Other)
@@ -308,12 +307,11 @@ fn load_legacy_auth_tokens(
 ) -> Result<crate::AuthTokens, Error> {
     use crate::Token;
 
-    let Some(vercel_config_dir) = turborepo_dirs::vercel_config_dir()? else {
+    let paths = AuthPaths::from_environment()?;
+    let Some(vercel_auth_path) = paths.legacy_auth_path() else {
         return Ok(crate::AuthTokens::default());
     };
-    let vercel_auth_path =
-        vercel_config_dir.join_components(&[VERCEL_TOKEN_DIR, VERCEL_TOKEN_FILE]);
-    let legacy_auth_tokens = match Token::from_auth_file(&vercel_auth_path) {
+    let legacy_auth_tokens = match Token::from_auth_file(vercel_auth_path) {
         Ok(tokens) => tokens,
         Err(Error::InvalidTokenFileFormat { .. }) => {
             warn!("Ignoring malformed legacy Vercel auth file at {vercel_auth_path}");
@@ -450,16 +448,11 @@ async fn get_token_with_refresh_inner(
     allow_legacy_token_fallback: bool,
     allow_turbo_config_token_fallback: bool,
 ) -> Result<Option<Credential>, Error> {
-    use crate::{TURBO_AUTH_FILE, TURBO_TOKEN_DIR, TURBO_TOKEN_FILE};
-
-    let turbo_config_dir = match turborepo_dirs::config_dir()? {
-        Some(dir) => dir,
-        None => return Ok(None),
+    let paths = AuthPaths::turbo_from_environment()?;
+    let Some(turbo_auth_path) = paths.turbo_auth_path() else {
+        return Ok(None);
     };
-
-    let turbo_auth_path = turbo_config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_AUTH_FILE]);
-    let turbo_config_path = turbo_config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_TOKEN_FILE]);
-    let auth_tokens = load_auth_tokens(&turbo_auth_path, &turbo_config_path)?;
+    let auth_tokens = load_auth_tokens(&paths)?;
 
     if let Some(token) = &auth_tokens.token {
         if !token.is_saved_vercel() {
@@ -467,7 +460,7 @@ async fn get_token_with_refresh_inner(
         }
         if classify_existing_vercel_token(token.expose())? == ExistingTokenSource::LegacyAuth {
             return exchange_legacy_auth_token(
-                &turbo_auth_path,
+                turbo_auth_path,
                 Some(token),
                 allow_legacy_token_fallback,
             )
@@ -476,18 +469,18 @@ async fn get_token_with_refresh_inner(
 
         if auth_tokens.is_expired() {
             if let Some(refreshed_token) =
-                refresh_and_persist_turbo_token(&auth_tokens, &turbo_auth_path).await
+                refresh_and_persist_turbo_token(&auth_tokens, turbo_auth_path).await
             {
                 return Ok(Some(refreshed_token));
             }
 
-            exchange_legacy_auth_token(&turbo_auth_path, Some(token), allow_legacy_token_fallback)
+            exchange_legacy_auth_token(turbo_auth_path, Some(token), allow_legacy_token_fallback)
                 .await
         } else {
             Ok(Some(token.clone()))
         }
     } else {
-        exchange_legacy_auth_token(&turbo_auth_path, None, allow_legacy_token_fallback).await
+        exchange_legacy_auth_token(turbo_auth_path, None, allow_legacy_token_fallback).await
     }
 }
 
@@ -512,34 +505,29 @@ pub async fn recover_token_after_forbidden(
     if !current_token.is_saved_vercel() {
         return Ok(None);
     }
-    use crate::{TURBO_AUTH_FILE, TURBO_TOKEN_DIR, TURBO_TOKEN_FILE};
-
-    let turbo_config_dir = match turborepo_dirs::config_dir()? {
-        Some(dir) => dir,
-        None => return Ok(None),
+    let paths = AuthPaths::turbo_from_environment()?;
+    let Some(turbo_auth_path) = paths.turbo_auth_path() else {
+        return Ok(None);
     };
-
-    let turbo_auth_path = turbo_config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_AUTH_FILE]);
-    let turbo_config_path = turbo_config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_TOKEN_FILE]);
 
     match classify_existing_vercel_token(current_token.expose())? {
         ExistingTokenSource::LegacyAuth => {
-            exchange_legacy_auth_token(&turbo_auth_path, Some(current_token), false).await
+            exchange_legacy_auth_token(turbo_auth_path, Some(current_token), false).await
         }
         ExistingTokenSource::TurboAuth | ExistingTokenSource::TurboConfig => {
-            let auth_tokens = load_auth_tokens(&turbo_auth_path, &turbo_config_path)?;
+            let auth_tokens = load_auth_tokens(&paths)?;
             if auth_tokens.token.as_ref() != Some(current_token) {
                 return Ok(None);
             }
 
             if let Some(refreshed_token) =
-                refresh_and_persist_turbo_token(&auth_tokens, &turbo_auth_path).await
+                refresh_and_persist_turbo_token(&auth_tokens, turbo_auth_path).await
                 && refreshed_token.expose() != current_token.expose()
             {
                 return Ok(Some(refreshed_token));
             }
 
-            exchange_legacy_auth_token(&turbo_auth_path, Some(current_token), false).await
+            exchange_legacy_auth_token(turbo_auth_path, Some(current_token), false).await
         }
         ExistingTokenSource::Other => Ok(None),
     }
@@ -547,11 +535,11 @@ pub async fn recover_token_after_forbidden(
 
 #[cfg(test)]
 mod tests {
-    use std::{env, fs};
+    use std::env;
 
     use tempfile::tempdir;
     use tokio::sync::Mutex;
-    use turbopath::AbsoluteSystemPathBuf;
+    use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
     use turborepo_secret::{Credential, SecretString};
 
     use super::{
@@ -559,10 +547,7 @@ mod tests {
         get_token_with_refresh, is_vercel, load_auth_tokens, recover_token_after_forbidden,
         should_skip_existing_token_for_login,
     };
-    use crate::{
-        AuthTokens, TURBO_AUTH_FILE, TURBO_TOKEN_DIR, TURBO_TOKEN_FILE, Token,
-        current_unix_time_secs,
-    };
+    use crate::{AuthDirs, AuthPaths, AuthTokens, Token, current_unix_time_secs};
 
     /// Held by every test of this crate that sets the config directory
     /// variables: the tests of one binary run as threads of one process.
@@ -579,15 +564,26 @@ mod tests {
         AbsoluteSystemPathBuf::try_from(tmp_dir.keep()).expect("Failed to create path")
     }
 
+    fn turbo_token_paths(turbo_config_dir: &AbsoluteSystemPath) -> AuthPaths {
+        AuthPaths::from_dirs(AuthDirs {
+            turbo: Some(turbo_config_dir),
+            ..AuthDirs::default()
+        })
+    }
+
     fn setup_auth_file(
-        config_dir: &AbsoluteSystemPathBuf,
+        vercel_config_dir: &AbsoluteSystemPath,
         token: &str,
         refresh_token: Option<&str>,
         expires_at: Option<u64>,
-    ) {
-        let auth_dir = config_dir.join_component("com.vercel.cli");
-        fs::create_dir_all(&auth_dir).expect("Failed to create auth dir");
-        let auth_file = auth_dir.join_component("auth.json");
+    ) -> AbsoluteSystemPathBuf {
+        let auth_file = AuthPaths::from_dirs(AuthDirs {
+            vercel: Some(vercel_config_dir),
+            ..AuthDirs::default()
+        })
+        .legacy_auth_path()
+        .expect("a Vercel config dir holds the legacy auth file")
+        .to_owned();
 
         let auth_tokens = AuthTokens {
             token: Some(token.into()),
@@ -598,13 +594,18 @@ mod tests {
         auth_tokens
             .write_to_auth_file(&auth_file)
             .expect("Failed to write auth file");
+        auth_file
     }
 
-    fn setup_turbo_config_file(config_dir: &AbsoluteSystemPathBuf, token: &str) {
-        let turbo_dir = config_dir.join_component("turborepo");
-        fs::create_dir_all(&turbo_dir).expect("Failed to create turbo dir");
-        let config_file = turbo_dir.join_component("config.json");
+    fn setup_turbo_config_file(turbo_config_dir: &AbsoluteSystemPath, token: &str) {
+        let config_file = turbo_token_paths(turbo_config_dir)
+            .turbo_config_path()
+            .expect("a Turbo config dir holds the token slot")
+            .to_owned();
 
+        config_file
+            .ensure_dir()
+            .expect("Failed to create turbo dir");
         let content = format!(r#"{{"token": "{token}"}}"#);
         config_file
             .create_with_contents(content)
@@ -612,14 +613,15 @@ mod tests {
     }
 
     fn setup_turbo_auth_file(
-        config_dir: &AbsoluteSystemPathBuf,
+        turbo_config_dir: &AbsoluteSystemPath,
         token: &str,
         refresh_token: Option<&str>,
         expires_at: Option<u64>,
-    ) {
-        let turbo_dir = config_dir.join_component(TURBO_TOKEN_DIR);
-        fs::create_dir_all(&turbo_dir).expect("Failed to create turbo dir");
-        let auth_file = turbo_dir.join_component(TURBO_AUTH_FILE);
+    ) -> AbsoluteSystemPathBuf {
+        let auth_file = turbo_token_paths(turbo_config_dir)
+            .turbo_auth_path()
+            .expect("a Turbo config dir holds the auth file")
+            .to_owned();
 
         let auth_tokens = AuthTokens {
             token: Some(token.into()),
@@ -630,6 +632,43 @@ mod tests {
         auth_tokens
             .write_to_config_file(&auth_file)
             .expect("Failed to write turbo auth file");
+        auth_file
+    }
+
+    #[test]
+    fn auth_paths_follow_the_config_dir_overrides() {
+        let _lock = ENV_LOCK.blocking_lock();
+        let turbo_config_dir = create_mock_turbo_config_dir();
+        let vercel_config_dir = create_mock_vercel_config_dir();
+
+        unsafe {
+            env::set_var("TURBO_CONFIG_DIR_PATH", turbo_config_dir.as_path());
+            env::set_var("VERCEL_CONFIG_DIR_PATH", vercel_config_dir.as_path());
+        }
+
+        let from_environment = AuthPaths::from_environment().unwrap();
+        let expected = AuthPaths::from_dirs(AuthDirs {
+            turbo: Some(&turbo_config_dir),
+            vercel: Some(&vercel_config_dir),
+        });
+
+        assert_eq!(
+            from_environment.turbo_auth_path(),
+            expected.turbo_auth_path()
+        );
+        assert_eq!(
+            from_environment.turbo_config_path(),
+            expected.turbo_config_path()
+        );
+        assert_eq!(
+            from_environment.legacy_auth_path(),
+            expected.legacy_auth_path()
+        );
+
+        unsafe {
+            env::remove_var("TURBO_CONFIG_DIR_PATH");
+            env::remove_var("VERCEL_CONFIG_DIR_PATH");
+        }
     }
 
     #[test]
@@ -764,12 +803,36 @@ mod tests {
             env::set_var("VERCEL_CONFIG_DIR_PATH", vercel_config_dir.as_path());
         }
 
-        let turbo_auth_path = turbo_config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_AUTH_FILE]);
-        let turbo_config_path =
-            turbo_config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_TOKEN_FILE]);
-        let auth_tokens = load_auth_tokens(&turbo_auth_path, &turbo_config_path).unwrap();
+        let paths = turbo_token_paths(&turbo_config_dir);
+        let auth_tokens = load_auth_tokens(&paths).unwrap();
 
         assert!(!auth_tokens.token.as_ref().unwrap().is_saved_vercel());
+
+        unsafe {
+            env::remove_var("TURBO_CONFIG_DIR_PATH");
+            env::remove_var("VERCEL_CONFIG_DIR_PATH");
+        }
+    }
+
+    #[tokio::test]
+    async fn token_refresh_does_not_resolve_an_unused_legacy_directory() {
+        let _lock = ENV_LOCK.lock().await;
+        let turbo_config_dir = create_mock_turbo_config_dir();
+
+        setup_turbo_config_file(&turbo_config_dir, "turbo_generic_token");
+
+        unsafe {
+            env::set_var("TURBO_CONFIG_DIR_PATH", turbo_config_dir.as_path());
+            env::set_var("VERCEL_CONFIG_DIR_PATH", "relative/path");
+        }
+
+        assert!(AuthPaths::from_environment().is_err());
+        assert!(AuthPaths::turbo_from_environment().is_ok());
+
+        let token = get_token_with_refresh().await.unwrap().unwrap();
+
+        assert_eq!(token.expose(), "turbo_generic_token");
+        assert!(!token.is_saved_vercel());
 
         unsafe {
             env::remove_var("TURBO_CONFIG_DIR_PATH");
@@ -795,10 +858,8 @@ mod tests {
             env::set_var("VERCEL_CONFIG_DIR_PATH", vercel_config_dir.as_path());
         }
 
-        let turbo_auth_path = turbo_config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_AUTH_FILE]);
-        let turbo_config_path =
-            turbo_config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_TOKEN_FILE]);
-        let auth_tokens = load_auth_tokens(&turbo_auth_path, &turbo_config_path).unwrap();
+        let paths = turbo_token_paths(&turbo_config_dir);
+        let auth_tokens = load_auth_tokens(&paths).unwrap();
 
         assert!(auth_tokens.token.as_ref().unwrap().is_saved_vercel());
 
@@ -889,10 +950,8 @@ mod tests {
             env::set_var("VERCEL_CONFIG_DIR_PATH", vercel_config_dir.as_path());
         }
 
-        let turbo_auth_path = turbo_config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_AUTH_FILE]);
-        let turbo_config_path =
-            turbo_config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_TOKEN_FILE]);
-        let auth_tokens = load_auth_tokens(&turbo_auth_path, &turbo_config_path).unwrap();
+        let paths = turbo_token_paths(&turbo_config_dir);
+        let auth_tokens = load_auth_tokens(&paths).unwrap();
 
         assert_eq!(
             auth_tokens.token.as_ref().map(|token| token.expose()),
@@ -933,10 +992,8 @@ mod tests {
             env::set_var("VERCEL_CONFIG_DIR_PATH", vercel_config_dir.as_path());
         }
 
-        let turbo_auth_path = turbo_config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_AUTH_FILE]);
-        let turbo_config_path =
-            turbo_config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_TOKEN_FILE]);
-        let auth_tokens = load_auth_tokens(&turbo_auth_path, &turbo_config_path).unwrap();
+        let paths = turbo_token_paths(&turbo_config_dir);
+        let auth_tokens = load_auth_tokens(&paths).unwrap();
 
         assert_eq!(
             auth_tokens.token.as_ref().map(|token| token.expose()),
@@ -999,7 +1056,7 @@ mod tests {
         let current_time = current_unix_time_secs();
 
         // Setup expired vca_ token with refresh token
-        setup_auth_file(
+        let auth_path = setup_auth_file(
             &vercel_config_dir,
             "vca_expired_token_123",
             Some("refresh_token_456"),
@@ -1007,7 +1064,6 @@ mod tests {
         );
 
         // Read the auth tokens to verify the setup
-        let auth_path = vercel_config_dir.join_components(&["com.vercel.cli", "auth.json"]);
         let auth_tokens = Token::from_auth_file(&auth_path).expect("Failed to read auth file");
 
         // Any expired token with a refresh token should be refreshable, even if
@@ -1024,7 +1080,7 @@ mod tests {
         let current_time = current_unix_time_secs();
 
         // Setup expired non-vca token with refresh token
-        setup_auth_file(
+        let auth_path = setup_auth_file(
             &vercel_config_dir,
             "legacy_token_123",
             Some("refresh_token_456"),
@@ -1035,7 +1091,6 @@ mod tests {
         setup_turbo_config_file(&turbo_config_dir, "turbo_fallback_token");
 
         // Read the auth tokens to verify the setup
-        let auth_path = vercel_config_dir.join_components(&["com.vercel.cli", "auth.json"]);
         let auth_tokens = Token::from_auth_file(&auth_path).expect("Failed to read auth file");
 
         // Recovery should use the refresh token rather than relying on the
@@ -1060,7 +1115,7 @@ mod tests {
         let current_time = current_unix_time_secs();
 
         // Setup expired vca_ token WITHOUT refresh token
-        setup_auth_file(
+        let auth_path = setup_auth_file(
             &vercel_config_dir,
             "vca_expired_token_123",
             None,                      // No refresh token
@@ -1071,7 +1126,6 @@ mod tests {
         setup_turbo_config_file(&turbo_config_dir, "turbo_fallback_token");
 
         // Read the auth tokens to verify the setup
-        let auth_path = vercel_config_dir.join_components(&["com.vercel.cli", "auth.json"]);
         let auth_tokens = Token::from_auth_file(&auth_path).expect("Failed to read auth file");
 
         // Verify the token is expired, has vca_ prefix, but no refresh token
@@ -1096,7 +1150,7 @@ mod tests {
         let current_time = current_unix_time_secs();
 
         // Setup non-expired vca_ token
-        setup_auth_file(
+        let auth_path = setup_auth_file(
             &vercel_config_dir,
             "vca_valid_token_123",
             Some("refresh_token_456"),
@@ -1104,7 +1158,6 @@ mod tests {
         );
 
         // Read the auth tokens to verify the setup
-        let auth_path = vercel_config_dir.join_components(&["com.vercel.cli", "auth.json"]);
         let auth_tokens = Token::from_auth_file(&auth_path).expect("Failed to read auth file");
 
         // Verify the token is NOT expired
@@ -1128,7 +1181,7 @@ mod tests {
         let current_time = current_unix_time_secs();
 
         // Setup non-expired legacy token
-        setup_auth_file(
+        let auth_path = setup_auth_file(
             &vercel_config_dir,
             "legacy_token_123",
             Some("refresh_token_456"),
@@ -1136,7 +1189,6 @@ mod tests {
         );
 
         // Read the auth tokens to verify the setup
-        let auth_path = vercel_config_dir.join_components(&["com.vercel.cli", "auth.json"]);
         let auth_tokens = Token::from_auth_file(&auth_path).expect("Failed to read auth file");
 
         // Verify the token is NOT expired
