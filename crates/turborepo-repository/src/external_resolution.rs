@@ -12,7 +12,7 @@ use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf, RelativeUnixPathBuf};
 
 use crate::{
     knowledge::{RelationshipKnowledge, RepositoryKnowledge},
-    relationships::{DependencyKind, RelationshipTarget},
+    relationships::{DependencyKind, Relationship, RelationshipTarget},
     toolchain::ToolchainId,
 };
 
@@ -64,6 +64,106 @@ impl ExternalDeclaration {
     }
 }
 
+/// One dependency a package declares, as the repository classified it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeclaredDependency<'a> {
+    /// The name the declaring file uses. [`external_declarations`] deduplicates
+    /// on it.
+    declaration_name: &'a str,
+    /// The package name and specifier when the declaration resolves outside the
+    /// repository, and `None` when it resolves to a package inside it.
+    external: Option<(&'a str, &'a str)>,
+    kind: DependencyKind,
+}
+
+impl<'a> DeclaredDependency<'a> {
+    /// A declaration from a manifest the caller parsed and classified itself,
+    /// where the declared name is the package name, as in `package.json`.
+    pub(crate) fn from_manifest(
+        declaration_name: &'a str,
+        specifier: &'a str,
+        kind: DependencyKind,
+        is_external: bool,
+    ) -> Self {
+        Self {
+            declaration_name,
+            external: is_external.then_some((declaration_name, specifier)),
+            kind,
+        }
+    }
+
+    /// A declaration a package producer already classified into a relationship.
+    pub(crate) fn from_relationship(relationship: &'a Relationship) -> Self {
+        Self {
+            declaration_name: relationship.declaration_name(),
+            external: match relationship.target() {
+                RelationshipTarget::UnresolvedExternal { name, specifier } => {
+                    Some((name.as_str(), specifier.as_str()))
+                }
+                RelationshipTarget::Internal(_) => None,
+            },
+            kind: relationship.kind(),
+        }
+    }
+}
+
+/// One external declaration, borrowed from the manifest or relationship that
+/// declared it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExternalDeclarationRef<'a> {
+    pub(crate) declaration_name: &'a str,
+    pub(crate) package_name: &'a str,
+    pub(crate) specifier: &'a str,
+    pub(crate) kind: DependencyKind,
+}
+
+/// What a caller does with peer declarations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerDeclarations {
+    /// Keep them. A declaration view answers what a package requires, and a
+    /// consumer such as framework inference decides for itself whether a peer
+    /// counts.
+    Keep,
+    /// Drop them. A package manager installs no peer, so a peer pins no
+    /// lockfile entry.
+    Drop,
+}
+
+/// The rule that turns a package's declared dependencies into its external
+/// declarations, written once for every ecosystem.
+///
+/// The first declaration of a name wins, and it wins before the declaration is
+/// classified: a name whose first declaration resolves to another package in
+/// the repository stays inside it when a later group declares an external
+/// version of the same name, and a name first declared as a peer stays one.
+pub(crate) fn external_declarations<'a>(
+    declared: impl IntoIterator<Item = DeclaredDependency<'a>>,
+    peers: PeerDeclarations,
+) -> Vec<ExternalDeclarationRef<'a>> {
+    let mut seen = HashSet::new();
+    let mut declarations = Vec::new();
+    for declaration in declared {
+        if !seen.insert(declaration.declaration_name) {
+            continue;
+        }
+        if peers == PeerDeclarations::Drop
+            && matches!(declaration.kind, DependencyKind::Peer { .. })
+        {
+            continue;
+        }
+        let Some((package_name, specifier)) = declaration.external else {
+            continue;
+        };
+        declarations.push(ExternalDeclarationRef {
+            declaration_name: declaration.declaration_name,
+            package_name,
+            specifier,
+            kind: declaration.kind,
+        });
+    }
+    declarations
+}
+
 /// Immutable declaration-side input to external resolution producers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExternalDeclarations {
@@ -77,22 +177,19 @@ impl ExternalDeclarations {
         let mut ranges = HashMap::new();
         for group in relationships.groups() {
             let start = declarations.len();
-            let mut seen = HashSet::new();
-            for relationship in group.relationships() {
-                if !seen.insert(relationship.declaration_name()) {
-                    continue;
-                }
-                let RelationshipTarget::UnresolvedExternal { name, specifier } =
-                    relationship.target()
-                else {
-                    continue;
-                };
+            for declaration in external_declarations(
+                group
+                    .relationships()
+                    .iter()
+                    .map(DeclaredDependency::from_relationship),
+                PeerDeclarations::Keep,
+            ) {
                 declarations.push(ExternalDeclaration::new(
                     group.source(),
-                    relationship.declaration_name(),
-                    name,
-                    specifier,
-                    relationship.kind(),
+                    declaration.declaration_name,
+                    declaration.package_name,
+                    declaration.specifier,
+                    declaration.kind,
                 ));
             }
             ranges.insert(group.source().to_string(), start..declarations.len());
@@ -1137,6 +1234,149 @@ mod tests {
         assert_eq!(declaration.package_name(), "package");
         assert_eq!(declaration.specifier(), "1.0.0");
         assert_eq!(declaration.kind(), DependencyKind::Production);
+    }
+
+    fn declared<'a>(
+        declaration_name: &'a str,
+        specifier: &'a str,
+        kind: DependencyKind,
+        is_external: bool,
+    ) -> DeclaredDependency<'a> {
+        DeclaredDependency::from_manifest(declaration_name, specifier, kind, is_external)
+    }
+
+    #[test]
+    fn first_declaration_of_a_name_wins_before_classification() {
+        let internal_first = external_declarations(
+            [
+                declared("lib", "workspace:*", DependencyKind::Production, false),
+                declared("lib", "1.0.0", DependencyKind::Development, true),
+            ],
+            PeerDeclarations::Drop,
+        );
+        assert!(
+            internal_first.is_empty(),
+            "a name declared against a workspace stays internal, got {internal_first:?}"
+        );
+
+        let external_first = external_declarations(
+            [
+                declared("lib", "1.0.0", DependencyKind::Production, true),
+                declared("lib", "2.0.0", DependencyKind::Development, true),
+            ],
+            PeerDeclarations::Drop,
+        );
+        assert_eq!(
+            external_first,
+            vec![ExternalDeclarationRef {
+                declaration_name: "lib",
+                package_name: "lib",
+                specifier: "1.0.0",
+                kind: DependencyKind::Production,
+            }]
+        );
+    }
+
+    #[test]
+    fn peer_declarations_follow_the_callers_policy() {
+        let peer = DependencyKind::Peer { optional: false };
+        let dropped = external_declarations(
+            [
+                declared("react", "*", peer, true),
+                declared("react", "19.0.0", DependencyKind::Production, true),
+            ],
+            PeerDeclarations::Drop,
+        );
+        assert!(
+            dropped.is_empty(),
+            "a peer that wins a name pins no lockfile entry and blocks later declarations of it, \
+             got {dropped:?}"
+        );
+
+        let kept =
+            external_declarations([declared("react", "*", peer, true)], PeerDeclarations::Keep);
+        assert_eq!(
+            kept,
+            vec![ExternalDeclarationRef {
+                declaration_name: "react",
+                package_name: "react",
+                specifier: "*",
+                kind: peer,
+            }]
+        );
+    }
+
+    #[test]
+    fn classified_relationships_and_manifests_produce_the_same_declarations() {
+        let relationships = RelationshipKnowledge::build(
+            &repository(),
+            vec![RelationshipGroup::new(
+                "app",
+                vec![
+                    Relationship::new(
+                        "prod",
+                        DependencyKind::Production,
+                        RelationshipTarget::UnresolvedExternal {
+                            name: "prod".to_string(),
+                            specifier: "^1.0.0".to_string(),
+                        },
+                    ),
+                    Relationship::new(
+                        "crate",
+                        DependencyKind::Production,
+                        RelationshipTarget::Internal("crate".to_string()),
+                    ),
+                    Relationship::new(
+                        "crate",
+                        DependencyKind::Development,
+                        RelationshipTarget::UnresolvedExternal {
+                            name: "crate".to_string(),
+                            specifier: "^2.0.0".to_string(),
+                        },
+                    ),
+                    Relationship::new(
+                        "react",
+                        DependencyKind::Peer { optional: true },
+                        RelationshipTarget::UnresolvedExternal {
+                            name: "react".to_string(),
+                            specifier: "*".to_string(),
+                        },
+                    ),
+                ],
+            )],
+        )
+        .unwrap();
+        let manifest_is_internal =
+            |name: &str, specifier: &str| name == "crate" && specifier == "workspace:*";
+        let manifest = [
+            ("prod", "^1.0.0", DependencyKind::Production),
+            ("crate", "workspace:*", DependencyKind::Production),
+            ("crate", "^2.0.0", DependencyKind::Development),
+            ("react", "*", DependencyKind::Peer { optional: true }),
+        ];
+
+        for peers in [PeerDeclarations::Keep, PeerDeclarations::Drop] {
+            assert_eq!(
+                external_declarations(
+                    relationships.groups()[0]
+                        .relationships()
+                        .iter()
+                        .map(DeclaredDependency::from_relationship),
+                    peers,
+                ),
+                external_declarations(
+                    manifest.iter().map(|(name, specifier, kind)| {
+                        DeclaredDependency::from_manifest(
+                            name,
+                            specifier,
+                            *kind,
+                            !manifest_is_internal(name, specifier),
+                        )
+                    }),
+                    peers,
+                )
+            );
+        }
     }
 
     #[test]
