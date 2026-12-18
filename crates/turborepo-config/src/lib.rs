@@ -901,7 +901,7 @@ impl TurborepoConfigBuilder {
         // variable is honored before the file is read. Load the root config
         // once and derive the settings from that loaded value.
         let root_config = turbo_json.load_root_config(&config)?;
-        let turbo_options = TurboJsonReader::configuration_options_from_root(&root_config)?;
+        let turbo_options = TurboJsonReader::configuration_options_from_root(root_config.as_ref())?;
         config.merge(turbo_options.with_url_sources(ConfigurationSource::TurboJson));
 
         config.merge(global_auth.get_configuration_options(&config)?);
