@@ -1,16 +1,10 @@
 #!/usr/bin/env node
 
-export const CLI_PACKAGE_PATHS = [
-  "packages/create-turbo/package.json",
-  "packages/eslint-config-turbo/package.json",
-  "packages/eslint-plugin-turbo/package.json",
-  "packages/turbo-codemod/package.json",
-  "packages/turbo-gen/package.json",
-  "packages/turbo-ignore/package.json",
-  "packages/turbo-types/package.json",
-  "packages/turbo-workspaces/package.json",
-  "packages/turbo/package.json",
-];
+import releasePackages from "../packages/turbo-releaser/src/release-packages.json" with { type: "json" };
+
+export const CLI_PACKAGE_PATHS = releasePackages.map(
+  ({ directory }) => `${directory}/package.json`,
+);
 
 export const LIBRARY_PACKAGE_PATHS = [
   "packages/turbo-repository/js/package.json",
@@ -46,26 +40,70 @@ const LIBRARY_NATIVE_PACKAGES = [
 
 const VERSION_PATTERN = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.]+)?$/;
 
+const RELEASE_SPECS = [
+  {
+    type: "cli",
+    branchPrefix: "staging-",
+    titlePrefix: "chore: Release Turborepo ",
+    mismatchMessage: "CLI release title does not match its staging branch",
+  },
+  {
+    type: "library",
+    branchPrefix: "library-release/",
+    titlePrefix: "chore: Release Turbo repository packages ",
+    mismatchMessage: "Library release title does not match its release branch",
+  },
+];
+
+function matchReleaseBranch(headRef) {
+  if (typeof headRef !== "string") {
+    return null;
+  }
+  for (const spec of RELEASE_SPECS) {
+    if (!headRef.startsWith(spec.branchPrefix)) {
+      continue;
+    }
+    const version = headRef.slice(spec.branchPrefix.length);
+    if (VERSION_PATTERN.test(version)) {
+      return { spec, version };
+    }
+  }
+  return null;
+}
+
 export function classifyRelease({ headRef, title }) {
-  const cliMatch = /^staging-(.+)$/.exec(headRef);
-  if (cliMatch && VERSION_PATTERN.test(cliMatch[1])) {
-    const version = cliMatch[1];
-    if (title !== `chore: Release Turborepo ${version}`) {
-      throw new Error("CLI release title does not match its staging branch");
-    }
-    return { type: "cli", version };
+  const match = matchReleaseBranch(headRef);
+  if (!match) {
+    throw new Error(`Unrecognized release branch: ${headRef}`);
   }
-
-  const libraryMatch = /^library-release\/(.+)$/.exec(headRef);
-  if (libraryMatch && VERSION_PATTERN.test(libraryMatch[1])) {
-    const version = libraryMatch[1];
-    if (title !== `chore: Release Turbo repository packages ${version}`) {
-      throw new Error("Library release title does not match its release branch");
-    }
-    return { type: "library", version };
+  if (title !== `${match.spec.titlePrefix}${match.version}`) {
+    throw new Error(match.spec.mismatchMessage);
   }
+  return { type: match.spec.type, version: match.version };
+}
 
-  throw new Error(`Unrecognized release branch: ${headRef}`);
+export function detectReleasePr({
+  eventName,
+  author,
+  headRepo,
+  repository,
+  headRef,
+  title,
+}) {
+  if (eventName !== "pull_request") {
+    return null;
+  }
+  if (
+    !repository ||
+    author !== "github-actions[bot]" ||
+    headRepo !== repository
+  ) {
+    return null;
+  }
+  if (!matchReleaseBranch(headRef)) {
+    return null;
+  }
+  return classifyRelease({ headRef, title });
 }
 
 function jsonPointerSegment(value) {
@@ -273,14 +311,7 @@ async function fileContent(repository, path, sha) {
   return Buffer.from(data.content, "base64").toString("utf8");
 }
 
-export async function run() {
-  const repository = requiredEnv("GITHUB_REPOSITORY");
-  const baseSha = requiredEnv("PR_BASE_SHA");
-  const headSha = requiredEnv("PR_HEAD_SHA");
-  const release = classifyRelease({
-    headRef: requiredEnv("PR_HEAD_REF"),
-    title: requiredEnv("PR_TITLE"),
-  });
+async function validateReleaseDiff({ repository, baseSha, headSha, release }) {
   const apiFiles = await getChangedFiles(repository, baseSha, headSha);
   const files = await Promise.all(
     apiFiles.map(async ({ filename: path, status }) => ({
@@ -292,11 +323,65 @@ export async function run() {
   );
 
   validateReleaseFiles({ release, files });
+}
+
+export async function run() {
+  const repository = requiredEnv("GITHUB_REPOSITORY");
+  const baseSha = requiredEnv("PR_BASE_SHA");
+  const headSha = requiredEnv("PR_HEAD_SHA");
+  const release = classifyRelease({
+    headRef: requiredEnv("PR_HEAD_REF"),
+    title: requiredEnv("PR_TITLE"),
+  });
+
+  await validateReleaseDiff({ repository, baseSha, headSha, release });
   console.log(`Validated ${release.type} release ${release.version}`);
 }
 
+export async function checkPr() {
+  const release = detectReleasePr({
+    eventName: process.env.EVENT_NAME,
+    author: process.env.PR_AUTHOR,
+    headRepo: process.env.PR_HEAD_REPO,
+    repository: process.env.GITHUB_REPOSITORY,
+    headRef: process.env.PR_HEAD_REF,
+    title: process.env.PR_TITLE,
+  });
+  if (!release) {
+    return { isReleasePr: false, release: null };
+  }
+
+  await validateReleaseDiff({
+    repository: requiredEnv("GITHUB_REPOSITORY"),
+    baseSha: requiredEnv("PR_BASE_SHA"),
+    headSha: requiredEnv("PR_HEAD_SHA"),
+    release,
+  });
+  return { isReleasePr: true, release };
+}
+
+async function main(args) {
+  if (args.length === 0) {
+    await run();
+    return;
+  }
+  if (args.length === 1 && args[0] === "--check-pr") {
+    const result = await checkPr();
+    if (result.isReleasePr) {
+      console.error(
+        `Validated ${result.release.type} release ${result.release.version}`,
+      );
+      console.log("is-release-pr=true");
+    } else {
+      console.log("is-release-pr=false");
+    }
+    return;
+  }
+  throw new Error(`Unexpected arguments: ${args.join(" ")}`);
+}
+
 if (import.meta.url === `file://${process.argv[1]}`) {
-  run().catch((error) => {
+  main(process.argv.slice(2)).catch((error) => {
     console.error(`::error::${error.message}`);
     process.exitCode = 1;
   });

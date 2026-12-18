@@ -1,4 +1,11 @@
+import releasePackagesJson from "./release-packages.json";
 import type { Platform } from "./types";
+
+export interface ReleasePackage {
+  readonly name: string;
+  readonly directory: string;
+  readonly tarball: string;
+}
 
 export const supportedPlatforms: Array<Platform> = [
   { os: "darwin", arch: "x64" },
@@ -11,49 +18,8 @@ export const supportedPlatforms: Array<Platform> = [
 
 export const nativePackagePrefix = "@turbo";
 
-export const releasePackages = [
-  {
-    name: "create-turbo",
-    directory: "packages/create-turbo",
-    tarball: "create-turbo"
-  },
-  {
-    name: "@turbo/codemod",
-    directory: "packages/turbo-codemod",
-    tarball: "turbo-codemod"
-  },
-  {
-    name: "turbo-ignore",
-    directory: "packages/turbo-ignore",
-    tarball: "turbo-ignore"
-  },
-  {
-    name: "@turbo/workspaces",
-    directory: "packages/turbo-workspaces",
-    tarball: "turbo-workspaces"
-  },
-  {
-    name: "@turbo/gen",
-    directory: "packages/turbo-gen",
-    tarball: "turbo-gen"
-  },
-  {
-    name: "eslint-plugin-turbo",
-    directory: "packages/eslint-plugin-turbo",
-    tarball: "eslint-plugin-turbo"
-  },
-  {
-    name: "eslint-config-turbo",
-    directory: "packages/eslint-config-turbo",
-    tarball: "eslint-config-turbo"
-  },
-  {
-    name: "@turbo/types",
-    directory: "packages/turbo-types",
-    tarball: "turbo-types"
-  },
-  { name: "turbo", directory: "packages/turbo", tarball: "turbo" }
-] as const;
+export const releasePackages: ReadonlyArray<ReleasePackage> =
+  releasePackagesJson;
 
 export const releaseBuildFilters = releasePackages
   .filter(({ name }) => name !== "turbo")
