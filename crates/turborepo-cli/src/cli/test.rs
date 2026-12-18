@@ -2920,3 +2920,49 @@ fn test_query_schema_still_works() {
         })
     );
 }
+
+#[test]
+fn duplicate_flag_diagnostic_renders_only_the_duplicated_flag_names() {
+    let argv: Vec<OsString> = [
+        "turbo",
+        "run",
+        "build",
+        "--token=inline-token-value",
+        "--experimental-otel-header",
+        "authorization=Bearer header-token-value",
+        "--concurrency",
+        "first-concurrency-value",
+        "--concurrency=second-concurrency-value",
+        "--",
+        "--forwarded-token-value",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+
+    let error = super::args::duplicate_argument(
+        &argv,
+        "error: the argument '--concurrency' cannot be used multiple times",
+    )
+    .expect("argv repeats --concurrency");
+    let rendered = format!("{:?}", miette::Report::new(error));
+
+    assert!(
+        rendered.contains("--concurrency --concurrency"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("first flag declared here"), "{rendered}");
+    assert!(
+        rendered.contains("but second flag declared here"),
+        "{rendered}"
+    );
+    for value in [
+        "inline-token-value",
+        "header-token-value",
+        "first-concurrency-value",
+        "second-concurrency-value",
+        "forwarded-token-value",
+    ] {
+        assert!(!rendered.contains(value), "{value} leaked into {rendered}");
+    }
+}
