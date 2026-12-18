@@ -11,7 +11,8 @@ use turbopath::AbsoluteSystemPath;
 #[cfg(test)]
 use turbopath::AbsoluteSystemPathBuf;
 use turborepo_api_client::{Client, TokenClient};
-use turborepo_types::{ConfigurationSource, Credential};
+use turborepo_secret::Credential;
+use turborepo_types::ConfigurationSource;
 use turborepo_ui::ColorConfig;
 use url::Url;
 
@@ -551,7 +552,7 @@ mod tests {
     use tempfile::tempdir;
     use tokio::sync::Mutex;
     use turbopath::AbsoluteSystemPathBuf;
-    use turborepo_types::{Credential, SecretString};
+    use turborepo_secret::{Credential, SecretString};
 
     use super::{
         ExistingTokenSource, can_refresh_token, classify_existing_vercel_token,

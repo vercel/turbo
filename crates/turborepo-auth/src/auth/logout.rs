@@ -2,7 +2,7 @@ use tracing::error;
 use turbopath::AbsoluteSystemPath;
 use turborepo_api_client::TokenClient;
 use turborepo_dirs::{config_dir, vercel_config_dir};
-use turborepo_types::Credential;
+use turborepo_secret::Credential;
 use turborepo_ui::{GREY, cprintln};
 
 use crate::{
