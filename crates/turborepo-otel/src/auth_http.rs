@@ -1,5 +1,5 @@
 use opentelemetry_http::{Bytes, HttpClient, HttpError, Request, Response};
-use turborepo_types::Credential;
+use turborepo_secret::Credential;
 
 #[derive(Debug)]
 pub(crate) struct CredentialHttpClient {

@@ -14,13 +14,12 @@ use super::{
 };
 use crate::{
     external_resolution::{
-        ExternalFileHashes, ExternalPackageIdentity, ExternalResolutionChanges,
+        DeclaredDependency, ExternalFileHashes, ExternalPackageIdentity, ExternalResolutionChanges,
         ExternalResolutionData, ExternalResolutionDomain, ExternalResolutionGeneration,
-        JAVASCRIPT_RESOLUTION_DOMAIN, PackageResolution, ResolutionCompleteness,
-        ResolutionUnavailableReason, compare_resolution_data,
+        JAVASCRIPT_RESOLUTION_DOMAIN, PackageResolution, PeerDeclarations, ResolutionCompleteness,
+        ResolutionUnavailableReason, compare_resolution_data, external_declarations,
     },
     knowledge::{RelationshipKnowledge, RepositoryKnowledge},
-    package_json::DependencyKind,
     package_manager::PackageManager,
     toolchain::ToolchainId,
 };
@@ -49,32 +48,23 @@ pub(super) fn external_dependencies(
         .into_iter()
         .map(|(identity, _)| (identity.to_string(), BTreeMap::new()))
         .collect();
-    // Iterate the relationship groups directly rather than materializing an
-    // owned `ExternalDeclarations` (one struct per declaration, cloning the
-    // group source and declaration name that this loop only reads). Only the
-    // `name`/`specifier` that actually land in `by_source` are cloned. The
-    // per-group dedup by declaration name — first occurrence wins, applied
-    // before the external filter — matches `ExternalDeclarations::build`.
+    // Only the `name`/`specifier` that actually land in `by_source` are cloned:
+    // the rule borrows them from the relationship groups rather than
+    // materializing an owned `ExternalDeclarations`.
     for group in relationships.groups() {
         let Some(dependencies) = by_source.get_mut(group.source()) else {
             continue;
         };
-        let mut seen = std::collections::HashSet::new();
-        for relationship in group.relationships() {
-            if !seen.insert(relationship.declaration_name()) {
-                continue;
-            }
-            let crate::relationships::RelationshipTarget::UnresolvedExternal { name, specifier } =
-                relationship.target()
-            else {
-                continue;
-            };
-            if matches!(relationship.kind(), DependencyKind::Peer { .. }) {
-                continue;
-            }
+        for declaration in external_declarations(
+            group
+                .relationships()
+                .iter()
+                .map(DeclaredDependency::from_relationship),
+            PeerDeclarations::Drop,
+        ) {
             dependencies
-                .entry(name.clone())
-                .or_insert_with(|| specifier.clone());
+                .entry(declaration.package_name.to_owned())
+                .or_insert_with(|| declaration.specifier.to_owned());
         }
     }
 

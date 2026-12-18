@@ -27,7 +27,7 @@ pub use crate::{
     color_selector::ColorSelector,
     color_strip_writer::ColorStripWriter,
     logs::{LogWriter, replay_logs},
-    terminal_sink::TerminalSink,
+    terminal_sink::{ScreenGuard, TerminalSink},
 };
 #[cfg(feature = "tui")]
 pub use crate::{

@@ -12,7 +12,7 @@ async-trait = "0.1.91"
 opentelemetry-http = { version = "0.31", default-features = false }
 reqwest = { workspace = true }
 turborepo-api-client = { workspace = true }
-turborepo-types = { workspace = true }
+turborepo-secret = { workspace = true }
 
 opentelemetry = { version = "0.31", default-features = false, features = [
   "metrics",

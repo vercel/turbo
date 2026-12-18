@@ -16,6 +16,7 @@ use std::{
     io,
     path::Path,
     process::Command,
+    sync::Arc,
 };
 
 use serde::Deserialize;
@@ -37,7 +38,10 @@ use crate::{
     package_json::PackageJson,
     prune_knowledge::{PruneDomain, PrunePlan},
     relationships::{DependencyKind, Relationship, RelationshipTarget},
-    task_contracts::DependencySourceInputs,
+    task_contracts::{
+        CommandMapTarget, DependencySourceInputs, PrunePackageMode, ScopeTaskContract,
+        TaskContract, TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
+    },
     toolchain::{
         self, DerivedInputSafety, DerivedOutputs, DiscoverPackageScopesFuture,
         DiscoverPackagesFuture, DiscoveredPackage, DiscoveredPackageScopes, DiscoveredPackages,
@@ -1755,18 +1759,38 @@ impl GoTaskContract {
         self
     }
 
-    pub(crate) fn source_input_exclusions(&self) -> &[String] {
+    pub(crate) fn into_scope_contract(self) -> ScopeTaskContract {
+        let mut environment_vars = HASHED_ENV_VARS.to_vec();
+        environment_vars.extend(PROJECTED_ONLY_ENV_VARS);
+        ScopeTaskContract::dynamic(
+            ToolchainId::GO,
+            Some(TaskEnvironmentRequirement::new(
+                TaskEnvironmentDomain::new("go-task-io"),
+                environment_vars,
+            )),
+            Arc::new(self),
+        )
+        .with_command_map_target(CommandMapTarget::Go)
+        .with_entrypoint_domain(TaskEntrypointDomain::new("go"))
+        .with_prune_package_mode(PrunePackageMode::NativeDomain(
+            crate::prune_knowledge::GO_PRUNE_DOMAIN.clone(),
+        ))
+    }
+}
+
+impl TaskContract for GoTaskContract {
+    fn source_input_exclusions(&self) -> &[String] {
         &self.source_input_exclusions
     }
 
-    pub(crate) fn dependency_source_inputs(&self) -> DependencySourceInputs {
+    fn dependency_source_inputs(&self) -> DependencySourceInputs {
         match &self.kind {
             GoContractKind::Module { .. } => DependencySourceInputs::Include,
             GoContractKind::Workspace => DependencySourceInputs::Exclude,
         }
     }
 
-    pub(crate) fn derived_task_io(
+    fn derived_task_io(
         &self,
         _package: &crate::package_graph::PackageTaskContext<'_>,
         task: &str,
@@ -1991,9 +2015,11 @@ fn package_from_module(
     DiscoveredPackage::package(Some(name), descriptor, module.manifest_path.clone())
         .with_native_relationships(module.relationships.clone())
         .with_native_tasks(native_tasks_for_module(module))
-        .with_task_contract(crate::task_contracts::ScopeTaskContract::go(
-            GoTaskContract::module(module, target_os, cache_prefixes).with_go_flags(go_flags),
-        ))
+        .with_task_contract(
+            GoTaskContract::module(module, target_os, cache_prefixes)
+                .with_go_flags(go_flags)
+                .into_scope_contract(),
+        )
 }
 
 /// The Go repository contributor. Registered during graph construction when
@@ -2098,15 +2124,17 @@ fn contributed_packages(
         )
         .with_native_relationships(workspace_relationships)
         .with_native_tasks(native_tasks_for_workspace())
-        .with_task_contract(crate::task_contracts::ScopeTaskContract::go(
-            GoTaskContract::workspace(&environment.target_os, &cache_prefixes).with_go_flags(
-                environment
-                    .fingerprint_values
-                    .get("GOFLAGS")
-                    .map(String::as_str)
-                    .unwrap_or_default(),
-            ),
-        )),
+        .with_task_contract(
+            GoTaskContract::workspace(&environment.target_os, &cache_prefixes)
+                .with_go_flags(
+                    environment
+                        .fingerprint_values
+                        .get("GOFLAGS")
+                        .map(String::as_str)
+                        .unwrap_or_default(),
+                )
+                .into_scope_contract(),
+        ),
     );
 
     let resolutions = external_resolutions(
@@ -3394,11 +3422,7 @@ mod tests {
             "apps/api",
             native_tasks_for_module(&module),
             crate::package_graph::PackageTaskContextKind::Package,
-            crate::task_contracts::ScopeTaskContract::go(GoTaskContract::module(
-                &module,
-                "linux",
-                &[],
-            )),
+            GoTaskContract::module(&module, "linux", &[]).into_scope_contract(),
         );
 
         let build = resolve_go_cmd(&context, "build", Some(&["-race".to_string()]), None);
@@ -3537,7 +3561,7 @@ mod tests {
                     "checkout",
                     native_tasks_for_module(&module),
                     crate::package_graph::PackageTaskContextKind::Package,
-                    crate::task_contracts::ScopeTaskContract::go(contract.clone()),
+                    contract.clone().into_scope_contract(),
                 );
                 let build = resolve_go_cmd(&package, "build", None, None);
                 assert_eq!(build.args, ["build", &target].map(std::ffi::OsString::from));
@@ -3580,7 +3604,7 @@ mod tests {
             "apps/api",
             native_tasks_for_module(&module),
             crate::package_graph::PackageTaskContextKind::Package,
-            crate::task_contracts::ScopeTaskContract::go(contract.clone()),
+            contract.clone().into_scope_contract(),
         );
 
         let build = resolve_go_cmd(&package, "build", None, None);
@@ -3660,11 +3684,7 @@ mod tests {
                         directory,
                         native_tasks_for_module(module),
                         crate::package_graph::PackageTaskContextKind::Package,
-                        crate::task_contracts::ScopeTaskContract::go(GoTaskContract::module(
-                            module,
-                            "linux",
-                            &[],
-                        )),
+                        GoTaskContract::module(module, "linux", &[]).into_scope_contract(),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -3782,7 +3802,7 @@ mod tests {
             "app",
             native_tasks_for_module(module),
             crate::package_graph::PackageTaskContextKind::Package,
-            crate::task_contracts::ScopeTaskContract::go(contract.clone()),
+            contract.clone().into_scope_contract(),
         );
         let aggregate_contract = GoTaskContract::workspace("linux", &[]);
         let aggregate = task_context(
@@ -3791,7 +3811,7 @@ mod tests {
             "",
             native_tasks_for_workspace(),
             crate::package_graph::PackageTaskContextKind::Aggregate,
-            crate::task_contracts::ScopeTaskContract::go(aggregate_contract.clone()),
+            aggregate_contract.clone().into_scope_contract(),
         );
         let environment = toolchain::TaskIOEnvironment::default();
         let context = toolchain::TaskIOContext {
@@ -3847,7 +3867,7 @@ mod tests {
                 "apps/api",
                 native_tasks_for_module(&api),
                 crate::package_graph::PackageTaskContextKind::Package,
-                crate::task_contracts::ScopeTaskContract::go(contract.clone()),
+                contract.clone().into_scope_contract(),
             );
             let dep_context = task_context(
                 root,
@@ -3855,11 +3875,7 @@ mod tests {
                 "packages/lib",
                 native_tasks_for_module(&lib),
                 crate::package_graph::PackageTaskContextKind::Package,
-                crate::task_contracts::ScopeTaskContract::go(GoTaskContract::module(
-                    &lib,
-                    "linux",
-                    &[],
-                )),
+                GoTaskContract::module(&lib, "linux", &[]).into_scope_contract(),
             );
             let environment = toolchain::TaskIOEnvironment::default();
             let io = contract
@@ -3999,7 +4015,7 @@ mod tests {
                 "apps/api",
                 native_tasks_for_module(&api),
                 crate::package_graph::PackageTaskContextKind::Package,
-                crate::task_contracts::ScopeTaskContract::go(contract.clone()),
+                contract.clone().into_scope_contract(),
             );
             let dependency_contexts = dependencies
                 .iter()
@@ -4010,11 +4026,7 @@ mod tests {
                         directory,
                         native_tasks_for_module(dependency),
                         crate::package_graph::PackageTaskContextKind::Package,
-                        crate::task_contracts::ScopeTaskContract::go(GoTaskContract::module(
-                            dependency,
-                            "linux",
-                            &[],
-                        )),
+                        GoTaskContract::module(dependency, "linux", &[]).into_scope_contract(),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -4434,7 +4446,7 @@ mod tests {
             "apps/api",
             tasks,
             crate::package_graph::PackageTaskContextKind::Package,
-            crate::task_contracts::ScopeTaskContract::go(contract.clone()),
+            contract.clone().into_scope_contract(),
         );
         assert_eq!(
             resolve_go_cmd(&package, "build", None, None).args,
@@ -4637,7 +4649,7 @@ mod tests {
             "apps/api",
             native_tasks_for_module(&executable),
             crate::package_graph::PackageTaskContextKind::Package,
-            crate::task_contracts::ScopeTaskContract::go(executable_contract.clone()),
+            executable_contract.clone().into_scope_contract(),
         );
         assert!(package.task_contract().env_vars().contains(&"GOCACHE"));
         let dependency = task_context(
@@ -4646,7 +4658,7 @@ mod tests {
             "packages/lib",
             native_tasks_for_module(&library),
             crate::package_graph::PackageTaskContextKind::Package,
-            crate::task_contracts::ScopeTaskContract::go(library_contract.clone()),
+            library_contract.clone().into_scope_contract(),
         );
         let environment = toolchain::TaskIOEnvironment::default();
         let context = toolchain::TaskIOContext {
@@ -4685,7 +4697,7 @@ mod tests {
             "packages/lib",
             native_tasks_for_module(&library),
             crate::package_graph::PackageTaskContextKind::Package,
-            crate::task_contracts::ScopeTaskContract::go(library_contract.clone()),
+            library_contract.clone().into_scope_contract(),
         );
         let library_io = library_contract
             .derived_task_io(&library_context, "build", "../..", &[], true, &context)
@@ -4706,7 +4718,7 @@ mod tests {
             "",
             native_tasks_for_workspace(),
             crate::package_graph::PackageTaskContextKind::Aggregate,
-            crate::task_contracts::ScopeTaskContract::go(workspace_contract.clone()),
+            workspace_contract.clone().into_scope_contract(),
         );
         let aggregate_io = workspace_contract
             .derived_task_io(
@@ -4815,7 +4827,7 @@ mod tests {
             "api",
             native_tasks_for_module(&module),
             crate::package_graph::PackageTaskContextKind::Package,
-            crate::task_contracts::ScopeTaskContract::go(contract.clone()),
+            contract.clone().into_scope_contract(),
         );
         let environment = toolchain::TaskIOEnvironment::new(
             projected_flags
