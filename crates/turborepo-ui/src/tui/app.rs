@@ -38,7 +38,7 @@ use super::{
     search::SearchResults,
 };
 use crate::{
-    ColorConfig, TerminalSink,
+    ColorConfig, ScreenGuard, TerminalSink,
     tui::{
         scroll::ScrollMomentum,
         task::{Task, TasksByStatus},
@@ -1199,7 +1199,7 @@ pub async fn run_app(
     repo_root: &AbsoluteSystemPathBuf,
     scrollback_len: u64,
     interrupt: Option<Arc<dyn Fn() + Send + Sync>>,
-    terminal_sink: Arc<TerminalSink>,
+    mut screen: ScreenGuard,
 ) -> Result<(), Error> {
     // Get terminal size before potentially entering alternate screen
     let size = crossterm::terminal::size()?;
@@ -1226,7 +1226,7 @@ pub async fn run_app(
         crossterm_rx,
         color_config,
         interrupt.as_deref(),
-        &terminal_sink,
+        &mut screen,
     )
     .await
     {
@@ -1243,7 +1243,7 @@ pub async fn run_app(
         raw_mode_enabled,
         app,
         callback,
-        &terminal_sink,
+        &mut screen,
     );
 
     // Safety net for racy shutdowns: if any restore step failed (or startup
@@ -1270,6 +1270,9 @@ pub fn spawn_run_app(
     interrupt: Option<Arc<dyn Fn() + Send + Sync>>,
     terminal_sink: Arc<TerminalSink>,
 ) -> Result<tokio::task::JoinHandle<Result<(), crate::Error>>, Error> {
+    let screen = terminal_sink
+        .try_acquire_screen()
+        .ok_or(Error::ScreenAlreadyOwned)?;
     let (done_tx, done_rx) = oneshot::channel();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1285,7 +1288,7 @@ pub fn spawn_run_app(
                 &repo_root,
                 scrollback_len,
                 interrupt,
-                terminal_sink,
+                screen,
             ));
             done_tx.send(result).ok();
         })
@@ -1337,7 +1340,7 @@ async fn run_app_inner(
     mut crossterm_rx: mpsc::Receiver<crossterm::event::Event>,
     color_config: ColorConfig,
     interrupt: Option<&(dyn Fn() + Send + Sync)>,
-    terminal_sink: &TerminalSink,
+    screen: &mut ScreenGuard,
 ) -> Result<Option<oneshot::Sender<()>>, Error> {
     let mut last_render = Instant::now();
     let mut resize_debouncer = Debouncer::new(RESIZE_DEBOUNCE_DELAY);
@@ -1373,7 +1376,7 @@ async fn run_app_inner(
             // first activation always enters the TUI (the default mode).
             if *display == DisplayState::Inactive && should_start_terminal(&event) {
                 if !*raw_mode_enabled {
-                    enable_input(color_config, terminal_sink)?;
+                    enable_input(color_config, screen)?;
                     *raw_mode_enabled = true;
                 }
                 enter_alt_screen(terminal)?;
@@ -1388,7 +1391,7 @@ async fn run_app_inner(
             // Toggling between TUI and streamed logs has terminal/sink side effects
             // that must happen here (not in `update`, which only mutates `App`).
             if let Event::ToggleStream { scope } = &event {
-                handle_toggle_stream(terminal, display, app, terminal_sink, scope, color_config)?;
+                handle_toggle_stream(terminal, display, app, screen, scope, color_config)?;
                 last_render = Instant::now();
                 continue;
             }
@@ -1447,12 +1450,12 @@ async fn run_app_inner(
 }
 
 /// Switch between the TUI and streamed logs. The allocated `Terminal` is kept
-/// alive; only the alternate screen and the stream sink's mode are toggled.
+/// alive; only the alternate screen and the screen guard state are toggled.
 fn handle_toggle_stream(
     terminal: &mut Option<Terminal<CrosstermBackend<Stdout>>>,
     display: &mut DisplayState,
     app: &mut App<Box<dyn io::Write + Send>>,
-    terminal_sink: &TerminalSink,
+    screen: &mut ScreenGuard,
     scope: &StreamScope,
     color_config: ColorConfig,
 ) -> Result<(), Error> {
@@ -1468,19 +1471,17 @@ fn handle_toggle_stream(
                 StreamScope::SelectedTask => app.active_task().ok().map(|task| task.to_owned()),
             };
             leave_alt_screen(term)?;
-            terminal_sink.set_stream_filter(filter.clone());
-            terminal_sink.enable();
+            screen.stream(filter.clone());
             print_stream_banner(color_config, filter.as_deref());
             // Backfill the history printed while the TUI owned the screen so
             // the user sees the full log, not just output from this moment on.
-            app.replay_to_sink(terminal_sink, filter.as_deref());
+            app.replay_to_sink(screen.sink(), filter.as_deref());
             *display = DisplayState::Streaming;
         }
         DisplayState::Streaming => {
             // Stop streaming before re-entering the alternate screen so the two
             // writers never contend for stdout.
-            terminal_sink.disable();
-            terminal_sink.set_stream_filter(None);
+            screen.take_screen();
             enter_alt_screen(terminal)?;
             if let Some(term) = terminal.as_mut() {
                 term.draw(|f| view(app, f))?;
@@ -1609,14 +1610,14 @@ pub fn terminal_big_enough() -> Result<bool, Error> {
 /// time the render loop takes ownership of terminal input. Raw mode then stays
 /// on for the rest of the run (across TUI<->stream toggles) so the toggle
 /// hotkey is always catchable.
-#[tracing::instrument(skip(terminal_sink))]
-fn enable_input(color_config: ColorConfig, terminal_sink: &TerminalSink) -> io::Result<()> {
+#[tracing::instrument(skip(screen))]
+fn enable_input(color_config: ColorConfig, screen: &mut ScreenGuard) -> io::Result<()> {
     if color_config.should_strip_ansi() {
         crossterm::style::force_color_output(false);
     }
     crossterm::terminal::enable_raw_mode()?;
     // Stream output must be `\r\n`-normalized while raw mode is on.
-    terminal_sink.set_raw_terminal(true);
+    screen.set_raw_terminal(true);
     super::panic_handler::set_raw_mode_enabled();
     Ok(())
 }
@@ -1763,7 +1764,7 @@ fn final_cleanup(
     raw_mode_enabled: bool,
     mut app: App<Box<dyn io::Write + Send>>,
     callback: Option<oneshot::Sender<()>>,
-    terminal_sink: &TerminalSink,
+    screen: &mut ScreenGuard,
 ) -> io::Result<()> {
     let mut first_error = None;
 
@@ -1775,8 +1776,9 @@ fn final_cleanup(
         record_restore_error(&mut first_error, leave_alt_screen(&mut terminal));
     }
 
-    // Return the stream sink to a quiescent state.
-    terminal_sink.set_stream_filter(None);
+    // Keep the stream sink silent and clear any task filter while persisted
+    // output and summary are written directly to stdout.
+    screen.take_screen();
 
     let tasks_started = app.tasks_by_status.tasks_started();
     record_restore_error(&mut first_error, app.persist_tasks(tasks_started));
@@ -1784,7 +1786,7 @@ fn final_cleanup(
     app.preferences.flush_to_disk().ok();
 
     if raw_mode_enabled {
-        terminal_sink.set_raw_terminal(false);
+        screen.set_raw_terminal(false);
         let raw_result = crossterm::terminal::disable_raw_mode();
         if raw_result.is_ok() {
             super::panic_handler::set_raw_mode_disabled();
@@ -2074,9 +2076,9 @@ mod test {
             PreferenceLoader::new(&repo_root),
             2048,
         );
-        // The sink is disabled so the test never writes to the real stdout.
-        let sink = TerminalSink::new(ColorConfig::new(true));
-        sink.disable();
+        // Hold the screen guard so the test never writes to the real stdout.
+        let sink = Arc::new(TerminalSink::new(ColorConfig::new(true)));
+        let _screen = sink.try_acquire_screen().expect("screen is free");
 
         app.start_task("a", OutputLogs::Full)?;
         app.process_output("a", b"hello\r\n")?;
@@ -2113,9 +2115,9 @@ mod test {
             PreferenceLoader::new(&repo_root),
             2048,
         );
-        // The sink is disabled so the test never writes to the real stdout.
-        let sink = TerminalSink::new(ColorConfig::new(true));
-        sink.disable();
+        // Hold the screen guard so the test never writes to the real stdout.
+        let sink = Arc::new(TerminalSink::new(ColorConfig::new(true)));
+        let _screen = sink.try_acquire_screen().expect("screen is free");
 
         app.start_task("a", OutputLogs::Full)?;
         app.start_task("b", OutputLogs::Full)?;
@@ -4048,12 +4050,13 @@ mod test {
 
         let mut terminal = None;
         let mut display = DisplayState::Inactive;
-        let sink = TerminalSink::new(ColorConfig::new(true));
+        let sink = Arc::new(TerminalSink::new(ColorConfig::new(true)));
+        let mut screen = sink.try_acquire_screen().expect("screen is free");
         handle_toggle_stream(
             &mut terminal,
             &mut display,
             &mut app,
-            &sink,
+            &mut screen,
             &StreamScope::All,
             ColorConfig::new(true),
         )?;
