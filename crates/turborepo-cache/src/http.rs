@@ -10,7 +10,9 @@ use std::{
 
 use thiserror::Error;
 use tracing::{debug, warn};
-use turbopath::{AbsoluteSystemPath, AnchoredSystemPathBuf};
+use turbopath::AbsoluteSystemPath;
+#[cfg(test)]
+use turbopath::AnchoredSystemPathBuf;
 use turborepo_analytics::AnalyticsSender;
 use turborepo_api_client::{
     APIAuth, APIClient, CacheClient, Response,
@@ -547,6 +549,7 @@ impl HTTPCache {
         }
     }
 
+    #[cfg(test)]
     #[tracing::instrument(skip_all)]
     pub async fn put(
         &self,
@@ -747,6 +750,7 @@ impl HTTPCache {
     }
 
     /// Fetches the artifact and restores its files below `anchor`.
+    #[cfg(test)]
     #[tracing::instrument(skip_all)]
     pub async fn fetch(
         &self,

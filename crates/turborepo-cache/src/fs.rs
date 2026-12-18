@@ -356,6 +356,7 @@ impl FSCache {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn evict(&self, max_age: Option<Duration>, max_size: Option<u64>) -> (u64, u64) {
         evict_cache_dir(self.cache_directory.as_ref(), max_age, max_size)
     }

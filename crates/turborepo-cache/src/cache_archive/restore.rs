@@ -1,7 +1,6 @@
 use std::{backtrace::Backtrace, collections::HashMap, io::Read};
 
 use petgraph::graph::DiGraph;
-use sha2::{Digest, Sha512};
 use tar::Entry;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
 
@@ -42,20 +41,6 @@ impl<'a> CacheReader<'a> {
         };
 
         Ok(CacheReader { reader })
-    }
-
-    pub fn get_sha(mut self) -> Result<Vec<u8>, Error> {
-        let mut hasher = Sha512::new();
-        let mut buffer = [0; 8192];
-        loop {
-            let n = self.reader.read(&mut buffer)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buffer[..n]);
-        }
-
-        Ok(hasher.finalize().to_vec())
     }
 
     pub fn restore(
