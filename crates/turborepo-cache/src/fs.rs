@@ -31,7 +31,7 @@ pub enum Error {
     #[error("Failed to write cache metadata file")]
     MetadataWriteFailure(serde_json::Error, #[backtrace] Backtrace),
     #[error("Invalid file path: {0}")]
-    PathError(#[from] turbopath::PathError, #[backtrace] Backtrace),
+    Path(#[from] turbopath::PathError, #[backtrace] Backtrace),
     #[error(transparent)]
     Archive(#[from] crate::cache_archive::Error),
 }

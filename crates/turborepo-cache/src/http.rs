@@ -41,7 +41,7 @@ pub enum Error {
     #[error("IO error: {0}")]
     IO(#[from] std::io::Error, #[backtrace] Backtrace),
     #[error("failed to contact remote cache: {0}")]
-    ApiClientError(Box<turborepo_api_client::Error>, #[backtrace] Backtrace),
+    ApiClient(Box<turborepo_api_client::Error>, #[backtrace] Backtrace),
     #[error(
         "artifact verification failed: Downloaded artifact is missing required {} header",
         ArtifactHeaders::TAG
@@ -50,11 +50,11 @@ pub enum Error {
     #[error("invalid artifact verification tag")]
     InvalidTag(#[backtrace] Backtrace),
     #[error("the cache artifact for {0} was too large to upload within the timeout")]
-    TimeoutError(String),
+    Timeout(String),
     #[error("could not connect to the cache")]
-    ConnectError,
+    Connect,
     #[error("artifact signature error")]
-    SignatureError(#[from] SignatureError, #[backtrace] Backtrace),
+    Signature(#[from] SignatureError, #[backtrace] Backtrace),
     #[error("invalid duration")]
     InvalidDuration(#[backtrace] Backtrace),
     #[error("Insufficient permissions to write to remote cache. Please verify that your role has write access for Remote Cache Artifact at https://vercel.com/docs/accounts/team-members-and-roles/access-roles/team-level-roles?resource=Remote+Cache+Artifact")]
@@ -74,12 +74,12 @@ impl Error {
     /// Exhaustive on purpose: a new failure has to be classified here.
     pub(crate) fn is_outage(&self) -> bool {
         match self {
-            Error::ConnectError | Error::TimeoutError(_) => true,
-            Error::ApiClientError(err, _) => err.is_outage(),
+            Error::Connect | Error::Timeout(_) => true,
+            Error::ApiClient(err, _) => err.is_outage(),
             Error::IO(_, _)
             | Error::ArtifactTagMissing(_)
             | Error::InvalidTag(_)
-            | Error::SignatureError(_, _)
+            | Error::Signature(_, _)
             | Error::InvalidDuration(_)
             | Error::ForbiddenRemoteCacheWrite
             | Error::RemoteCacheUnavailable
@@ -91,7 +91,7 @@ impl Error {
 
 impl From<turborepo_api_client::Error> for Error {
     fn from(value: turborepo_api_client::Error) -> Self {
-        Error::ApiClientError(Box::new(value), Backtrace::capture())
+        Error::ApiClient(Box::new(value), Backtrace::capture())
     }
 }
 
@@ -289,7 +289,7 @@ impl HTTPCache {
             self.outage_breaker
                 .enter()
                 .unwrap()
-                .finish(&Err(&Error::ConnectError));
+                .finish(&Err(&Error::Connect));
         }
     }
 
@@ -943,7 +943,7 @@ impl HTTPCache {
             let mut body_stream = response.bytes_stream();
             while let Some(chunk) = body_stream.next().await {
                 let chunk = chunk.map_err(|e| {
-                    Error::ApiClientError(
+                    Error::ApiClient(
                         Box::new(turborepo_api_client::Error::ReqwestError(e)),
                         Backtrace::capture(),
                     )
@@ -1012,9 +1012,9 @@ impl HTTPCache {
     fn convert_api_error(hash: &str, err: turborepo_api_client::Error) -> Error {
         match err {
             turborepo_api_client::Error::ReqwestError(e) if e.is_timeout() => {
-                Error::TimeoutError(hash.to_string())
+                Error::Timeout(hash.to_string())
             }
-            turborepo_api_client::Error::ReqwestError(e) if e.is_connect() => Error::ConnectError,
+            turborepo_api_client::Error::ReqwestError(e) if e.is_connect() => Error::Connect,
             err if err.is_auth_rejection() => Error::ForbiddenRemoteCacheWrite,
             e => e.into(),
         }
@@ -1097,7 +1097,7 @@ impl ArtifactStore for HTTPCache {
 
     fn classify_write_error(&self, err: &CacheError) -> WriteFailureDisposition {
         match err {
-            CacheError::Remote(Error::ApiClientError(
+            CacheError::Remote(Error::ApiClient(
                 box turborepo_api_client::Error::CacheDisabled { .. },
                 ..,
             )) => WriteFailureDisposition::Absorb,
@@ -3059,7 +3059,7 @@ mod test {
             .unwrap_err();
         assert!(matches!(
             error,
-            crate::http::Error::SignatureError(SignatureError::NoSignatureSecretKey, _)
+            crate::http::Error::Signature(SignatureError::NoSignatureSecretKey, _)
         ));
         Ok(())
     }

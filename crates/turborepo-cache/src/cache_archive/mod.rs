@@ -44,5 +44,5 @@ pub enum Error {
     #[error("Invalid restore manifest: {0}")]
     InvalidManifest(String),
     #[error("Invalid file path: {0}")]
-    PathError(#[from] turbopath::PathError, #[backtrace] Backtrace),
+    Path(#[from] turbopath::PathError, #[backtrace] Backtrace),
 }
