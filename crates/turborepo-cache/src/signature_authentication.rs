@@ -157,6 +157,7 @@ impl ArtifactSignatureAuthenticator {
         tag.verify(expected_tag)
     }
 
+    #[cfg(test)]
     #[tracing::instrument(skip_all)]
     pub fn generate_tag_bytes(
         &self,
@@ -179,6 +180,7 @@ impl ArtifactSignatureAuthenticator {
         Ok(BASE64_STANDARD.encode(hmac_output.into_bytes()))
     }
 
+    #[cfg(test)]
     #[tracing::instrument(skip_all)]
     pub fn validate(
         &self,
