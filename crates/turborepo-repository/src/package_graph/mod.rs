@@ -9,7 +9,6 @@ use petgraph::{
     graph::{Edge, NodeIndex},
     visit::EdgeRef,
 };
-use serde::Serialize;
 use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
 };
@@ -44,10 +43,9 @@ pub use projections::{
     AffectedRelationships, FilteringRelationships, HashRelationships, OrderingRelationships,
     PruneDependencyMode, PruneRelationships, RelationshipProjectionError,
 };
+pub use turborepo_task_id::{PackageName, ROOT_PKG_NAME};
 
 pub use crate::package_json::DependencyKind;
-
-pub const ROOT_PKG_NAME: &str = "//";
 
 /// Outcome of reading the JavaScript external resolution (lockfile) domain.
 ///
@@ -190,33 +188,6 @@ impl WorkspacePackage {
         Self {
             name: PackageName::Root,
             path: AnchoredSystemPathBuf::default(),
-        }
-    }
-}
-
-// PackageName refers to a real package's name or the root package.
-// It's not the best name, because root isn't a real package, but it's
-// the best we have right now.
-#[derive(Debug, Clone, Hash, Eq, PartialEq, Ord, PartialOrd)]
-pub enum PackageName {
-    Root,
-    Other(String),
-}
-
-impl Serialize for PackageName {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            PackageName::Root => serializer.serialize_str(ROOT_PKG_NAME),
-            PackageName::Other(other) => serializer.serialize_str(other),
-        }
-    }
-}
-
-impl PackageName {
-    pub fn as_str(&self) -> &str {
-        match self {
-            PackageName::Root => ROOT_PKG_NAME,
-            PackageName::Other(name) => name,
         }
     }
 }
@@ -2298,15 +2269,6 @@ impl PackageGraph {
     }
 }
 
-impl fmt::Display for PackageName {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PackageName::Root => f.write_str("//"),
-            PackageName::Other(other) => f.write_str(other),
-        }
-    }
-}
-
 impl fmt::Display for PackageNode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -2315,30 +2277,6 @@ impl fmt::Display for PackageNode {
         }
     }
 }
-impl From<String> for PackageName {
-    fn from(value: String) -> Self {
-        match value == "//" {
-            true => Self::Root,
-            false => Self::Other(value),
-        }
-    }
-}
-
-impl<'a> From<&'a str> for PackageName {
-    fn from(value: &'a str) -> Self {
-        Self::from(value.to_string())
-    }
-}
-
-impl AsRef<str> for PackageName {
-    fn as_ref(&self) -> &str {
-        match self {
-            PackageName::Root => "//",
-            PackageName::Other(package) => package,
-        }
-    }
-}
-
 /// Deterministically combines a member's partial exact resolution
 /// fingerprint with its domain's fallback file fingerprint, so consumers
 /// invalidate on either the partial listing or the underlying lock/source

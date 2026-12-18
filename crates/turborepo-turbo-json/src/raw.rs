@@ -10,7 +10,6 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use ts_rs::TS;
 use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES};
-use turborepo_boundaries::BoundariesConfig;
 use turborepo_errors::Spanned;
 use turborepo_repository::package_graph::ROOT_PKG_NAME;
 use turborepo_task_id::TaskName;
@@ -18,6 +17,7 @@ use turborepo_types::{EnvMode, ExperimentalCIConfig, OutputLogsMode, UIMode};
 use turborepo_unescape::UnescapedString;
 
 use crate::{
+    boundaries::BoundariesConfig,
     error::Error,
     future_flags::FutureFlags,
     setup::{RawSetupPolicy, SetupPolicy},

@@ -572,42 +572,49 @@ pub enum TelemetryCommand {
 
 #[derive(Debug, Error, Diagnostic)]
 #[error("the argument '{flag}' cannot be used multiple times")]
-struct DuplicateArgument {
+pub(super) struct DuplicateArgument {
     flag: String,
     #[source_code]
-    args: String,
+    snippet: String,
     #[label("first flag declared here")]
     first: SourceSpan,
     #[label("but second flag declared here")]
     second: SourceSpan,
 }
 
-fn duplicate_argument(os_args: &[OsString], error_text: &str) -> Option<DuplicateArgument> {
+pub(super) fn duplicate_argument(
+    os_args: &[OsString],
+    error_text: &str,
+) -> Option<DuplicateArgument> {
     let prefix = "error: the argument '";
     let suffix = "' cannot be used multiple times";
     let flag = error_text.strip_prefix(prefix)?.strip_suffix(suffix)?;
-    let mut args = String::new();
+    let mut snippet = String::new();
     let mut spans = Vec::new();
 
+    // The rendered snippet holds the duplicated flag names and nothing else.
+    // This error gets pasted into shared logs, so a `--token` or header value,
+    // or anything after `--`, must not appear in it.
     for arg in os_args.iter().skip(1) {
-        if !args.is_empty() {
-            args.push(' ');
-        }
-        let start = args.len();
         let arg = arg.to_string_lossy();
-        args.push_str(&arg);
-        if arg == flag
+        let is_flag = arg == flag
             || arg
                 .strip_prefix(flag)
-                .is_some_and(|rest| rest.starts_with('='))
-        {
-            spans.push((start, arg.len()).into());
+                .is_some_and(|rest| rest.starts_with('='));
+        if !is_flag {
+            continue;
         }
+        if !snippet.is_empty() {
+            snippet.push(' ');
+        }
+        let start = snippet.len();
+        snippet.push_str(flag);
+        spans.push((start, flag.len()).into());
     }
 
     Some(DuplicateArgument {
         flag: flag.into(),
-        args,
+        snippet,
         first: *spans.first()?,
         second: *spans.get(1)?,
     })

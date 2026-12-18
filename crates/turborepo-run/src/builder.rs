@@ -121,9 +121,10 @@ fn requested_tasks<'a>(
     graph: &'a PackageGraph,
     requests: &'a [String],
 ) -> impl Iterator<Item = TaskName<'a>> {
-    requests
-        .iter()
-        .flat_map(|request| TaskName::from(request.as_str()).resolve_packages(graph))
+    requests.iter().flat_map(|request| {
+        TaskName::from(request.as_str())
+            .resolve_packages(&|name| graph.resolve_package_selector(name))
+    })
 }
 
 fn requested_package_tasks(graph: &PackageGraph, requests: &[String]) -> HashSet<TaskId<'static>> {

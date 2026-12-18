@@ -424,49 +424,68 @@ impl PyProjectManifest {
             }
         }
 
+        let group_tools = self.dependency_group_tools();
         for group in self.dependency_groups.keys() {
-            let mut dependencies = Vec::new();
-            self.walk_dependency_group(group, &mut HashSet::new(), &mut dependencies);
             let declaration_group = DependencyGroup {
                 name: group.clone(),
                 is_default: default_groups.contains(group),
             };
-            for dependency in dependencies {
-                if let Some(tool) = PythonTool::from_dependency(dependency) {
-                    declarations.insert(tool, owner, Some(declaration_group.clone()));
-                }
+            for tool in group_tools.get(group.as_str()).into_iter().flatten() {
+                declarations.insert(*tool, owner, Some(declaration_group.clone()));
             }
         }
         declarations
     }
 
-    fn walk_dependency_group<'a>(
-        &'a self,
-        group: &str,
-        visiting: &mut HashSet<String>,
-        dependencies: &mut Vec<&'a str>,
-    ) {
-        if !visiting.insert(group.to_string()) {
-            return;
-        }
-        if let Some(entries) = self
-            .dependency_groups
-            .get(group)
-            .and_then(toml::Value::as_array)
-        {
-            for entry in entries {
+    /// The tools each dependency group declares, following `include-group`
+    /// entries into the groups they include. Every group is resolved once and
+    /// inherited whole, so a contributor-controlled include graph that reaches
+    /// one subgroup by many paths costs its edges rather than one walk per path
+    /// through it.
+    fn dependency_group_tools(&self) -> HashMap<&str, HashSet<PythonTool>> {
+        let mut tools: HashMap<&str, HashSet<PythonTool>> =
+            HashMap::with_capacity(self.dependency_groups.len());
+        let mut includers: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (group, value) in &self.dependency_groups {
+            let declared = tools.entry(group.as_str()).or_default();
+            for entry in value.as_array().into_iter().flatten() {
                 if let Some(dependency) = entry.as_str() {
-                    dependencies.push(dependency);
+                    if let Some(tool) = PythonTool::from_dependency(dependency) {
+                        declared.insert(tool);
+                    }
                 } else if let Some(included) = entry
                     .as_table()
                     .and_then(|table| table.get("include-group"))
                     .and_then(toml::Value::as_str)
                 {
-                    self.walk_dependency_group(included, visiting, dependencies);
+                    includers.entry(included).or_default().push(group.as_str());
                 }
             }
         }
-        visiting.remove(group);
+
+        // A group's declarations only ever grow, and the set of tools is small
+        // and fixed, so handing each growth to the groups that include it
+        // settles every group, cycles included, in work bounded by the edges.
+        let mut pending: Vec<&str> = self.dependency_groups.keys().map(String::as_str).collect();
+        while let Some(group) = pending.pop() {
+            let Some(inherited) = tools.get(group).cloned() else {
+                continue;
+            };
+            if inherited.is_empty() {
+                continue;
+            }
+            for &includer in includers.get(group).into_iter().flatten() {
+                let declared = tools.entry(includer).or_default();
+                let mut grew = false;
+                for tool in &inherited {
+                    grew |= declared.insert(*tool);
+                }
+                if grew {
+                    pending.push(includer);
+                }
+            }
+        }
+        tools
     }
 
     fn default_dependency_groups(&self) -> HashSet<String> {
@@ -487,7 +506,7 @@ impl PyProjectManifest {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum PythonTool {
     Ruff,
     Black,
@@ -4049,6 +4068,39 @@ self-cycle = ["pyright", { include-group = "self-cycle" }]
                 .unwrap()
                 .name,
             "self-cycle"
+        );
+    }
+
+    /// Each group includes the next one twice, so the cheapest manifest that
+    /// reaches `ruff` has 2^40 paths to it. Resolved per group, the walk
+    /// costs the manifest; resolved per path, this test never returns.
+    #[test]
+    fn test_tool_declaration_include_dag_resolves_each_group_once() {
+        let depth = 40;
+        let mut text = String::from("[dependency-groups]\n");
+        for level in 0..depth {
+            let included = level + 1;
+            text.push_str(&format!(
+                "g{level} = [{{ include-group = \"g{included}\" }}, {{ include-group = \
+                 \"g{included}\" }}]\n"
+            ));
+        }
+        text.push_str(&format!("g{depth} = [\"ruff\"]\n"));
+
+        let manifest: PyProjectManifest = toml::from_str(&text).unwrap();
+        let declarations = manifest.tool_declarations(DeclarationOwner::Member);
+
+        assert_eq!(
+            declarations.0.keys().copied().collect::<Vec<_>>(),
+            [PythonTool::Ruff]
+        );
+        assert_eq!(
+            declarations.0[&PythonTool::Ruff]
+                .group
+                .as_ref()
+                .unwrap()
+                .name,
+            "g0"
         );
     }
 

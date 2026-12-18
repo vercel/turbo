@@ -37,9 +37,6 @@ tar = { version = "0.4.45", default-features = false }
 test-case = { workspace = true }
 tracing.workspace = true
 turborepo-download = { workspace = true, features = ["test-support"] }
-turborepo-repository = { path = "../turborepo-repository", features = [
-  "test-util",
-] }
 turborepo-run-context = { workspace = true }
 turborepo-setup = { path = "../turborepo-setup", features = ["test-support"] }
 turborepo-setup-catalog = { workspace = true, features = ["test-support"] }

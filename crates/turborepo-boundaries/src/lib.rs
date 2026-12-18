@@ -1,7 +1,6 @@
 // miette's derive macro causes false positives for these lints
 #![allow(unused_assignments)]
 
-mod config;
 mod imports;
 mod tags;
 
@@ -16,7 +15,6 @@ use std::{
     },
 };
 
-pub use config::{BoundariesConfig, Permissions, Rule, RulesMap};
 use globwalk::{Settings, ValidatedGlob};
 use indicatif::ProgressBar;
 use miette::{Diagnostic, NamedSource, Report, SourceSpan};
@@ -35,6 +33,7 @@ use turborepo_repository::{
     external_resolution::PackageExternalDeclarations,
     package_graph::{PackageGraph, PackageGraphNodeKind, PackageName, PackageNode},
 };
+pub use turborepo_turbo_json::{BoundariesConfig, Permissions, Rule, RulesMap};
 use turborepo_ui::{BOLD_GREEN, BOLD_RED, ColorConfig, color};
 
 use crate::imports::{AmbientModules, DependencyLocations, PackageResolver};
