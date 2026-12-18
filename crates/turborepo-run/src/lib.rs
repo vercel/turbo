@@ -1940,6 +1940,19 @@ impl turborepo_query_api::QueryRun for Run {
             .collect()
     }
 
+    fn collect_task_dependents(
+        &self,
+        task_ids: &HashSet<turborepo_query_api::QueryTaskId>,
+    ) -> HashSet<turborepo_query_api::QueryTaskId> {
+        let task_ids = task_ids.iter().map(engine_task_id).collect();
+        self.execution
+            .engine
+            .collect_task_dependents(&task_ids)
+            .iter()
+            .map(query_task_id)
+            .collect()
+    }
+
     fn calculate_affected_packages(
         &self,
         base: Option<String>,
