@@ -27,7 +27,7 @@ use turborepo_repository::package_graph::{PackageName, PackageTaskContext, ROOT_
 use turborepo_run_cache::{RunCache, TaskCacheContext};
 use turborepo_run_context::RepoContext;
 use turborepo_run_summary::{self as summary, GlobalHashSummary, RunTracker, TaskTracker};
-use turborepo_scm::RepoGitIndex;
+use turborepo_scm::{OidHash, RepoGitIndex};
 use turborepo_task_access::TaskAccess;
 use turborepo_task_executor::{
     InternalError as TaskInternalError, TaskOutput, command_invokes_turbo,
@@ -226,6 +226,13 @@ fn write_join_error(f: &mut fmt::Formatter<'_>, context: &str, err: &JoinError) 
     }
 }
 
+/// The hashed outputs of a task's dependencies, with the tasks that produced
+/// them.
+type DependencyOutputHashes = (
+    Option<Arc<turborepo_hash::FileHashes<OidHash>>>,
+    HashSet<TaskId<'static>>,
+);
+
 impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
     pub fn with_managed_environment(
         mut self,
@@ -381,13 +388,7 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
         &self,
         engine: &Engine,
         task_id: &TaskId<'static>,
-    ) -> Result<
-        (
-            Option<Arc<turborepo_hash::FileHashes>>,
-            HashSet<TaskId<'static>>,
-        ),
-        Error,
-    > {
+    ) -> Result<DependencyOutputHashes, Error> {
         let Some(task_definition) = engine.task_definition(task_id) else {
             return Err(Error::MissingDefinition);
         };
@@ -475,7 +476,7 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
 
         if selected_any {
             Ok((
-                Some(Arc::new(turborepo_hash::FileHashes(
+                Some(Arc::new(turborepo_hash::FileHashes::<OidHash>(
                     combined.into_iter().collect(),
                 ))),
                 selected_task_set,
@@ -1222,11 +1223,11 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
 }
 
 fn filter_hashes_to_declared_outputs(
-    requested_hashes: &turborepo_hash::FileHashes,
+    requested_hashes: &turborepo_hash::FileHashes<OidHash>,
     declared_output_globs: &[String],
-) -> Arc<turborepo_hash::FileHashes> {
+) -> Arc<turborepo_hash::FileHashes<OidHash>> {
     let declared_outputs = CompiledOutputGlobs::new(declared_output_globs);
-    Arc::new(turborepo_hash::FileHashes(
+    Arc::new(turborepo_hash::FileHashes::<OidHash>(
         requested_hashes
             .0
             .iter()

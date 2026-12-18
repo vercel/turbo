@@ -4,7 +4,7 @@ fn task_hasher_with_file_inputs<'a>(
     repo_root: &'a AbsoluteSystemPathBuf,
     run_opts: &'a TestRunOpts,
     env: &'a EnvironmentVariableMap,
-    file_inputs: HashMap<TaskId<'static>, Arc<FileHashes>>,
+    file_inputs: HashMap<TaskId<'static>, Arc<FileHashes<OidHash>>>,
 ) -> TaskHasher<'a, TestRunOpts> {
     let hashes = file_inputs
         .iter()
@@ -72,7 +72,7 @@ fn write_file(repo_root: &AbsoluteSystemPathBuf, package: &str, path: &str, cont
     absolute_path.create_with_contents(contents).unwrap();
 }
 
-fn empty_eager_inputs() -> Arc<FileHashes> {
+fn empty_eager_inputs() -> Arc<FileHashes<OidHash>> {
     Arc::new(FileHashes(Vec::new()))
 }
 
@@ -137,7 +137,7 @@ fn hash_jit_dependency_and_startup_descendant(
     generate_definition: &TaskDefinition,
     build: &TaskId<'static>,
     build_definition: &TaskDefinition,
-    build_inputs: Arc<FileHashes>,
+    build_inputs: Arc<FileHashes<OidHash>>,
 ) -> (String, String) {
     let run_opts = TestRunOpts {
         single_package: true,
