@@ -8834,6 +8834,7 @@ dependencies = [
  "turborepo-ci",
  "turborepo-config",
  "turborepo-daemon",
+ "turborepo-dirs",
  "turborepo-engine",
  "turborepo-env",
  "turborepo-errors",

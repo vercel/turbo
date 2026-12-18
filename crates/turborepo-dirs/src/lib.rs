@@ -30,9 +30,10 @@ impl ConfigDirs {
     /// Reads `TURBO_CONFIG_DIR_PATH` and `VERCEL_CONFIG_DIR_PATH` and makes any
     /// relative value absolute against the current directory.
     ///
-    /// Unset variables stay `None`. A set-but-unnormalizable value (for example
-    /// the empty string) is preserved verbatim so downstream error handling
-    /// reports it exactly as before.
+    /// Unset variables stay `None`. An empty value is treated as a relative
+    /// path and resolved to the current directory, matching prior startup
+    /// normalization. Unnormalizable values are preserved verbatim so
+    /// downstream error handling reports them as before.
     pub fn resolve() -> Self {
         Self {
             turbo: normalize_override("TURBO_CONFIG_DIR_PATH"),
@@ -56,6 +57,11 @@ impl ConfigDirs {
         let _ = RESOLVED_CONFIG_DIRS.set(self);
     }
 
+    /// Returns the config-directory overrides installed at startup, if any.
+    pub fn installed() -> Option<&'static Self> {
+        RESOLVED_CONFIG_DIRS.get()
+    }
+
     /// The resolved `TURBO_CONFIG_DIR_PATH` override, if it was set.
     pub fn turbo(&self) -> Option<&str> {
         self.turbo.as_deref()
@@ -65,6 +71,27 @@ impl ConfigDirs {
     pub fn vercel(&self) -> Option<&str> {
         self.vercel.as_deref()
     }
+
+    /// Iterates over the resolved environment variable overrides that were set.
+    pub fn env_pairs(&self) -> impl Iterator<Item = (&'static str, &str)> {
+        [
+            self.turbo.as_deref().map(|v| ("TURBO_CONFIG_DIR_PATH", v)),
+            self.vercel
+                .as_deref()
+                .map(|v| ("VERCEL_CONFIG_DIR_PATH", v)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
+    /// Exports the resolved config-directory overrides to a child command's
+    /// environment so subprocesses inherit the same absolute paths without
+    /// mutating this process's environment.
+    pub fn apply_to_command(&self, command: &mut std::process::Command) {
+        for (key, value) in self.env_pairs() {
+            command.env(key, value);
+        }
+    }
 }
 
 fn normalize_override(var: &str) -> Option<String> {
@@ -73,9 +100,6 @@ fn normalize_override(var: &str) -> Option<String> {
 
 fn normalize_override_value(value: Option<String>) -> Option<String> {
     let value = value?;
-    if value.is_empty() {
-        return Some(value);
-    }
     match AbsoluteSystemPathBuf::new(value.as_str()) {
         Ok(_) => Some(value),
         Err(PathError::NotAbsolute(_)) => {
@@ -371,10 +395,11 @@ mod tests {
     #[test]
     fn test_normalize_override_value_unset_or_empty() {
         assert!(normalize_override_value(None).is_none());
-        // Empty stays set so downstream error handling reports it as before.
+        // Empty resolves against cwd, matching the previous startup normalizer.
+        let expected_cwd = AbsoluteSystemPathBuf::cwd().unwrap().as_str().to_owned();
         assert_eq!(
             normalize_override_value(Some(String::new())),
-            Some(String::new())
+            Some(expected_cwd)
         );
     }
 

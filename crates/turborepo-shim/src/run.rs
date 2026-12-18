@@ -546,12 +546,7 @@ where
 /// its environment, so the child sees the same absolute paths the shim used
 /// without mutating this process's environment.
 fn apply_config_dirs(command: &mut process::Command, config_dirs: &ConfigDirs) {
-    if let Some(dir) = config_dirs.turbo() {
-        command.env("TURBO_CONFIG_DIR_PATH", dir);
-    }
-    if let Some(dir) = config_dirs.vercel() {
-        command.env("VERCEL_CONFIG_DIR_PATH", dir);
-    }
+    config_dirs.apply_to_command(command);
 }
 
 fn package_manager_for_download(repo_state: &RepoState) -> PackageManager {

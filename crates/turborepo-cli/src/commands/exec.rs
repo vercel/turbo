@@ -210,6 +210,9 @@ pub(crate) fn spawn(
         .args(arguments)
         .current_dir(cwd.as_std_path())
         .envs(overrides.iter());
+    if let Some(config_dirs) = turborepo_dirs::ConfigDirs::installed() {
+        config_dirs.apply_to_command(&mut child);
+    }
     let status = launch(child).map_err(|source| Error::Spawn {
         program: display(),
         source,

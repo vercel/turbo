@@ -1394,10 +1394,13 @@ impl RunBuilder {
                 .clone()
         };
 
-        let env_at_execution_start = {
+        let mut env_at_execution_start = {
             let _span = tracing::info_span!("env_infer").entered();
             EnvironmentVariableMap::infer()
         };
+        if let Some(config_dirs) = turborepo_dirs::ConfigDirs::installed() {
+            apply_config_dirs_to_env(&mut env_at_execution_start, config_dirs);
+        }
 
         // When filterUsingTasks is active, --affected is handled by the
         // same task-level filter rather than a separate codepath.
@@ -2975,6 +2978,17 @@ fn has_userinfo(url: &Url) -> bool {
     !url.username().is_empty() || url.password().is_some()
 }
 
+fn apply_config_dirs_to_env(
+    env: &mut EnvironmentVariableMap,
+    config_dirs: &turborepo_dirs::ConfigDirs,
+) {
+    for (key, value) in config_dirs.env_pairs() {
+        #[cfg(windows)]
+        env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+        env.insert(key.to_owned(), value.to_owned());
+    }
+}
+
 #[cfg(test)]
 mod task_io_context_tests {
     use std::collections::HashMap;
@@ -4428,5 +4442,29 @@ mod remote_cache_status_tests {
             status,
             RemoteCacheStatus::Unavailable(RemoteCacheUnavailableReason::UnexpectedServerError)
         ));
+    }
+
+    #[test]
+    fn apply_config_dirs_to_env_overwrites_relative_overrides() {
+        let mut env = turborepo_env::EnvironmentVariableMap::default();
+        env.insert("TURBO_CONFIG_DIR_PATH".into(), "./config".into());
+        env.insert("VERCEL_CONFIG_DIR_PATH".into(), "./vercel".into());
+        env.insert("UNRELATED".into(), "keep".into());
+
+        let dirs = turborepo_dirs::ConfigDirs::from_overrides(
+            Some("/repo/config".into()),
+            Some("/repo/vercel".into()),
+        );
+        super::apply_config_dirs_to_env(&mut env, &dirs);
+
+        assert_eq!(
+            env.get("TURBO_CONFIG_DIR_PATH").map(String::as_str),
+            Some("/repo/config")
+        );
+        assert_eq!(
+            env.get("VERCEL_CONFIG_DIR_PATH").map(String::as_str),
+            Some("/repo/vercel")
+        );
+        assert_eq!(env.get("UNRELATED").map(String::as_str), Some("keep"));
     }
 }
