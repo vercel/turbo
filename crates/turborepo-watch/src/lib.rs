@@ -1,6 +1,5 @@
 use std::{
     collections::HashSet,
-    env,
     future::Future,
     ops::DerefMut as _,
     sync::{Arc, Mutex},
@@ -171,6 +170,9 @@ pub struct WatchClient {
     ui_handle: Option<JoinHandle<()>>,
     experimental_write_cache: bool,
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
+    /// Global-install warning carried in from the shim's handoff, re-emitted
+    /// once logging is initialized instead of being read from the environment.
+    global_warning: Option<String>,
 }
 
 /// True when a changed file may have altered the package graph: a workspace
@@ -460,6 +462,7 @@ impl WatchClient {
         query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
         subscriber: &TurboSubscriber,
         verbosity: u8,
+        global_warning: Option<String>,
     ) -> Result<Self, Error> {
         let signal = get_signal()?;
         let handler = SignalHandler::new(signal);
@@ -557,13 +560,12 @@ impl WatchClient {
         let sinks = LogSinks::new(base.color_config);
         sinks.init_logger();
 
-        if let Ok(message) = env::var(turborepo_shim::GLOBAL_WARNING_ENV_VAR) {
+        if let Some(message) = self.global_warning.take() {
             turborepo_log::warn(
                 turborepo_log::Source::turbo(turborepo_log::Subsystem::Shim),
                 message,
             )
             .emit();
-            unsafe { env::remove_var(turborepo_shim::GLOBAL_WARNING_ENV_VAR) };
         }
 
         if verbosity > 0
@@ -622,6 +624,7 @@ impl WatchClient {
             ui_sender,
             ui_handle,
             query_server,
+            global_warning,
         })
     }
 

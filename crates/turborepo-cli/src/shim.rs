@@ -10,8 +10,8 @@ use thiserror::Error;
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_repository::inference::RepoState;
 use turborepo_shim::{
-    ChildSpawner, ConfigProvider, ShimArgs, ShimConfigurationOptions, ShimResult, ShimRuntime,
-    TurboRunner, VersionProvider,
+    ChildSpawner, ConfigProvider, Handoff, ShimArgs, ShimConfigurationOptions, ShimResult,
+    ShimRuntime, TurboRunner, VersionProvider,
 };
 use turborepo_tracing::TurboSubscriber;
 use turborepo_ui::ColorConfig;
@@ -94,8 +94,19 @@ impl TurboRunner for TurboCliRunner<'_> {
         crate::commands::managed::requirement(&base).map_err(Into::into)
     }
 
-    fn run(&self, repo_state: Option<RepoState>, ui: ColorConfig) -> Result<i32, Self::Error> {
-        cli::run(repo_state, self.subscriber, ui, self.query_server.clone())
+    fn run(
+        &self,
+        handoff: &Handoff,
+        repo_state: Option<RepoState>,
+        ui: ColorConfig,
+    ) -> Result<i32, Self::Error> {
+        cli::run(
+            handoff,
+            repo_state,
+            self.subscriber,
+            ui,
+            self.query_server.clone(),
+        )
     }
 }
 
@@ -255,40 +266,6 @@ impl ChildSpawner for TurboChildSpawner {
     }
 }
 
-/// Normalize config directory environment variables.
-///
-/// This must be called early in the shim startup, before arg parsing,
-/// to ensure that relative paths in TURBO_CONFIG_DIR_PATH and
-/// VERCEL_CONFIG_DIR_PATH are resolved to absolute paths.
-fn normalize_config_dir_env_vars() {
-    use camino::Utf8PathBuf;
-    // Normalize relative config dir env vars to absolute paths early in CLI startup
-    for var in ["TURBO_CONFIG_DIR_PATH", "VERCEL_CONFIG_DIR_PATH"] {
-        if let Ok(val) = std::env::var(var) {
-            match turbopath::AbsoluteSystemPathBuf::new(val.as_str()) {
-                Ok(_) => {
-                    // already absolute, nothing to do
-                }
-                Err(turbopath::PathError::NotAbsolute(_)) => {
-                    match turbopath::AbsoluteSystemPathBuf::from_cwd(Utf8PathBuf::from(val)) {
-                        // SAFETY: the binary invokes this during shim startup, before
-                        // starting the runtime or any other threads that read the env.
-                        Ok(abs) => unsafe { std::env::set_var(var, abs.as_str()) },
-                        Err(_) => {
-                            // invalid value; leave as-is so downstream error
-                            // handling can report it
-                        }
-                    }
-                }
-                Err(_) => {
-                    // invalid value; leave as-is so downstream error handling
-                    // can report it
-                }
-            }
-        }
-    }
-}
-
 /// Main entry point for the shim.
 ///
 /// This function creates the runtime with all the necessary implementations
@@ -296,15 +273,15 @@ fn normalize_config_dir_env_vars() {
 /// binary.
 ///
 /// The execution flow matches the original shim behavior exactly:
-/// 1. Normalize config dir environment variables
-/// 2. Parse command-line arguments
-/// 3. Create TurboSubscriber with verbosity and color config
-/// 4. Create runtime with trait implementations
-/// 5. Execute shim logic (miette hook setup, repo inference, turbo execution)
+/// 1. Parse command-line arguments
+/// 2. Create TurboSubscriber with verbosity and color config
+/// 3. Create runtime with trait implementations
+/// 4. Execute shim logic (miette hook setup, repo inference, turbo execution)
+///
+/// The config-directory overrides are resolved and applied once inside
+/// `turborepo_shim::run_with_args`, which carries the resolved value in its
+/// handoff instead of normalizing the environment here.
 pub fn run(query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>) -> Result<i32, Error> {
-    // Normalize env vars first, before arg parsing (matches original behavior)
-    normalize_config_dir_env_vars();
-
     // Parse args to get verbosity and color config for the subscriber
     let args = ShimArgs::parse().map_err(turborepo_shim::Error::from)?;
 

@@ -8234,6 +8234,7 @@ dependencies = [
 name = "turborepo-dirs"
 version = "0.1.0"
 dependencies = [
+ "camino",
  "dirs-next",
  "thiserror 2.0.18",
  "turbopath",
@@ -9115,6 +9116,7 @@ dependencies = [
  "tracing",
  "turbo-updater",
  "turbopath",
+ "turborepo-dirs",
  "turborepo-platform",
  "turborepo-process",
  "turborepo-repository",

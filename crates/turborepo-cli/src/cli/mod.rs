@@ -7,7 +7,7 @@ use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::SharedHttpClient;
 use turborepo_config::ConfigurationFileInputs;
 use turborepo_repository::inference::{RepoMode, RepoState};
-use turborepo_shim::TurboState;
+use turborepo_shim::{Handoff, TurboState};
 use turborepo_signals::{ShutdownReason, SignalHandler, listeners::get_signal};
 use turborepo_telemetry::{
     TelemetryHandle,
@@ -391,6 +391,7 @@ fn setup_dispatch_delegates_only_setup_before_worker_bootstrap()
 ///
 /// returns: Result<i32, Error>
 pub fn run(
+    handoff: &Handoff,
     repo_state: Option<RepoState>,
     logger: &TurboSubscriber,
     color_config: ColorConfig,
@@ -450,6 +451,7 @@ pub fn run(
     let result = runtime.block_on(run_main(
         cli_args,
         repo_state,
+        handoff,
         logger,
         color_config,
         query_server,
@@ -473,6 +475,7 @@ pub fn run(
 async fn run_main(
     mut cli_args: Args,
     repo_state: Option<RepoState>,
+    handoff: &Handoff,
     #[allow(unused_variables)] logger: &TurboSubscriber,
     color_config: ColorConfig,
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
@@ -852,6 +855,7 @@ async fn run_main(
                 query_server.clone(),
                 logger,
                 verbosity,
+                handoff.global_warning().map(str::to_owned),
             )
             .await
             .inspect(|code| {
@@ -928,6 +932,7 @@ async fn run_main(
                 query_server.clone(),
                 logger,
                 verbosity,
+                handoff.global_warning().map(str::to_owned),
             )
             .await?;
             match client.start().await {
