@@ -212,71 +212,36 @@ fn bytes_to_path(raw: &[u8]) -> PathBuf {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::{path::PathBuf, process::Command};
 
     use super::global_excludes_path;
     use crate::GitCli;
 
-    /// When `core.excludesFile` is unset, the snapshot falls back to git's
-    /// default ignore file (`$XDG_CONFIG_HOME/git/ignore`). That fallback reads
-    /// the process environment, which a test must not mutate, so the parent
-    /// test spawns this binary as its own child with a private home and XDG
-    /// directory, and the child performs the assertion.
-    ///
-    /// Unix-only: the private home works because `$HOME` and `$XDG_CONFIG_HOME`
-    /// determine the home and config directories there.
-    #[cfg(unix)]
     #[test]
     fn global_excludes_path_falls_back_to_default_ignore_file() {
-        if std::env::var_os("TURBO_GLOBAL_EXCLUDES_CHILD").is_none() {
-            let tempdir = tempfile::tempdir().unwrap();
-            let repo = tempdir.path().join("repo");
-            std::fs::create_dir_all(&repo).unwrap();
-
-            let xdg = tempdir.path().join("xdg");
-            let git_dir = xdg.join("git");
-            std::fs::create_dir_all(&git_dir).unwrap();
-            std::fs::write(git_dir.join("ignore"), "fallback.txt\n").unwrap();
-
-            let home = tempdir.path().join("home");
-            std::fs::create_dir_all(&home).unwrap();
-
-            // A path that names no file, so neither git nor the ignore crate
-            // finds a `core.excludesFile` in global or system config.
-            let missing = tempdir.path().join("missing-gitconfig");
-
-            let exe = std::env::current_exe().unwrap();
-            let output = Command::new(exe)
-                .arg("global_excludes_path_falls_back_to_default_ignore_file")
-                .env("TURBO_GLOBAL_EXCLUDES_CHILD", "1")
-                .env("TURBO_GLOBAL_EXCLUDES_REPO", &repo)
-                .env("HOME", &home)
-                .env("XDG_CONFIG_HOME", &xdg)
-                .env("GIT_CONFIG_GLOBAL", &missing)
-                .env("GIT_CONFIG_SYSTEM", &missing)
-                .output()
-                .unwrap();
-
-            assert!(
-                output.status.success(),
-                "child failed:\nstdout: {}\nstderr: {}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            );
+        // Isolate HOME and XDG_CONFIG_HOME without mutating the test process.
+        if let Some(root) = std::env::var_os("TURBO_GLOBAL_EXCLUDES_TEST_ROOT") {
+            let root = PathBuf::from(root);
+            let cli = GitCli::new(&root).unwrap();
+            assert_eq!(global_excludes_path(&cli), Some(root.join("git/ignore")));
             return;
         }
 
-        // Child: the fallback must name the isolated XDG default, not anything
-        // from the host's real home or system configuration.
-        let repo = PathBuf::from(std::env::var_os("TURBO_GLOBAL_EXCLUDES_REPO").unwrap());
-        let cli = GitCli::new(&repo).unwrap();
-        let expected =
-            PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()).join("git/ignore");
-        assert_eq!(
-            global_excludes_path(&cli).as_deref(),
-            Some(expected.as_path())
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("git")).unwrap();
+        std::fs::write(root.join("git/ignore"), "fallback.txt\n").unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("global_excludes_path_falls_back_to_default_ignore_file")
+            .env("TURBO_GLOBAL_EXCLUDES_TEST_ROOT", root)
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 }
