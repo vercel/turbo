@@ -86,3 +86,30 @@ pub fn popup(area: Rect) -> List<'static> {
 
     List::new(items).block(outer)
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::tui::{event::Event, input::bound_hint_events};
+
+    #[test]
+    fn test_bind_list_names_bound_keys() {
+        for hint in BIND_LIST {
+            assert!(
+                !bound_hint_events(hint).is_empty(),
+                "no key labels in {hint:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_task_list_hint_matches_sidebar_binding() {
+        let hint = BIND_LIST
+            .iter()
+            .find(|hint| hint.contains("task list"))
+            .expect("task list hint");
+        let events = bound_hint_events(hint);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], Event::ToggleSidebar));
+    }
+}

@@ -1,7 +1,8 @@
-//! File system utilities for used by Turborepo.
-//! At the moment only used for `turbo prune` to copy over package directories.
-
-#![deny(clippy::all)]
+//! Copying repository files and directories into a pruned workspace.
+//!
+//! Copies honor the repository's ignore files and preserve file metadata. A
+//! [`CopyPlan`] copies every selected package from one walk of the repository
+//! instead of one walk per package.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -26,15 +27,6 @@ pub enum Error {
     Walk(#[from] ignore::Error),
 }
 
-pub fn recursive_copy(
-    src: impl AsRef<AbsoluteSystemPath>,
-    dst: impl AsRef<AbsoluteSystemPath>,
-    use_gitignore: bool,
-    gitignore_root: Option<&AbsoluteSystemPath>,
-) -> Result<(), Error> {
-    CopyPlan::unplanned(use_gitignore, gitignore_root).copy(src, dst)
-}
-
 /// One path found beneath a source directory during a walk.
 struct PlannedEntry {
     /// Path of the entry relative to the source directory.
@@ -53,11 +45,11 @@ enum PlannedEntryKind {
 /// Copies of directories out of one repository, sharing a single walk.
 ///
 /// Honoring the ignore files that live *above* a source directory means
-/// anchoring its walk at the repository root (see [`recursive_copy`]). Walking
-/// from the root once per source re-reads every directory on the way down and
-/// recompiles every ignore file above it, so the cost of copying `n` packages
-/// grows with `n * repository fan-out`. Planning the copies together walks the
-/// repository once and hands each source the entries that belong to it.
+/// anchoring the walk at the repository root. Walking from the root once per
+/// source re-reads every directory on the way down and recompiles every ignore
+/// file above it, so the cost of copying `n` packages grows with
+/// `n * repository fan-out`. Planning the copies together walks the repository
+/// once and hands each source the entries that belong to it.
 ///
 /// Sources that were not planned, or that do not resolve their ignore rules
 /// from a shared root, are walked on demand by [`CopyPlan::copy`].
@@ -709,10 +701,10 @@ mod tests {
 
         let (_dst_tmp, dst_dir) = tmp_dir()?;
 
-        recursive_copy(&src_dir, &dst_dir, true, None)?;
+        CopyPlan::unplanned(true, None).copy(&src_dir, &dst_dir)?;
 
         // Ensure double copy doesn't error
-        recursive_copy(&src_dir, &dst_dir, true, None)?;
+        CopyPlan::unplanned(true, None).copy(&src_dir, &dst_dir)?;
 
         let dst_child_path = dst_dir.join_component("child");
         let dst_a_path = dst_child_path.join_component("a");
@@ -784,7 +776,7 @@ mod tests {
         hidden.create_with_contents("polo")?;
 
         let (_dst_tmp, dst_dir) = tmp_dir()?;
-        recursive_copy(&src_dir, &dst_dir, use_gitignore, None)?;
+        CopyPlan::unplanned(use_gitignore, None).copy(&src_dir, &dst_dir)?;
 
         assert!(dst_dir.join_component(".gitignore").exists());
         assert_eq!(
@@ -838,7 +830,7 @@ mod tests {
             .create_with_contents("drop")?;
 
         let (_dst_tmp, dst_dir) = tmp_dir()?;
-        recursive_copy(&web, &dst_dir, use_gitignore, Some(&root))?;
+        CopyPlan::unplanned(use_gitignore, Some(&root)).copy(&web, &dst_dir)?;
 
         assert!(dst_dir.join_component("package.json").exists());
         assert!(
@@ -958,7 +950,7 @@ mod tests {
             let (_single_tmp, single_dst) = tmp_dir()?;
 
             plan.copy(package, &planned_dst)?;
-            recursive_copy(package, &single_dst, use_gitignore, Some(&root))?;
+            CopyPlan::unplanned(use_gitignore, Some(&root)).copy(package, &single_dst)?;
 
             assert_eq!(
                 listing(&planned_dst)?,
@@ -1036,7 +1028,7 @@ mod tests {
         let (_ui_tmp, planned_dst) = tmp_dir()?;
         plan.copy(&ui, &planned_dst)?;
         let (_single_tmp, single_dst) = tmp_dir()?;
-        recursive_copy(&ui, &single_dst, true, Some(&root))?;
+        CopyPlan::unplanned(true, Some(&root)).copy(&ui, &single_dst)?;
 
         assert_eq!(listing(&planned_dst)?, listing(&single_dst)?);
         assert!(!planned_dst.join_component("node_modules").exists());

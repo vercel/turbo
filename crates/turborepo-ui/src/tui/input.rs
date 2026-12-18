@@ -449,6 +449,110 @@ fn encode_modifiers(mods: KeyModifiers) -> u8 {
     number
 }
 
+/// Checks that every key a hint advertises is bound to a TUI action, and
+/// returns the events those keys produce.
+#[cfg(test)]
+pub(super) fn bound_hint_events(hint: &str) -> Vec<Event> {
+    hint_key_labels(hint)
+        .into_iter()
+        .map(|label| {
+            let key = hint_key_event(&label);
+            hint_contexts()
+                .into_iter()
+                .filter_map(|options| translate_key_event(options, key))
+                .find(|event| !matches!(event, Event::Input { .. }))
+                .unwrap_or_else(|| panic!("hint {hint:?} names unbound key {label:?}"))
+        })
+        .collect()
+}
+
+/// The key labels at the start of a hint, such as the `Shift+h` in
+/// `Shift+h - Show task list` or the `u/d` in `u/d - Scroll logs`.
+#[cfg(test)]
+fn hint_key_labels(hint: &str) -> Vec<String> {
+    let Some((keys, _)) = hint.split_once(" - ") else {
+        return Vec::new();
+    };
+    let keys = keys.rsplit_once('(').map_or(keys, |(_, keys)| keys);
+    keys.split(' ')
+        .filter(|token| !token.is_empty() && *token != "or")
+        .flat_map(|token| {
+            if token == "/" {
+                vec![token]
+            } else {
+                token.split('/').filter(|key| !key.is_empty()).collect()
+            }
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+#[cfg(test)]
+fn hint_key_event(label: &str) -> KeyEvent {
+    let (modifiers, code) = match label {
+        "ESC" => (KeyModifiers::empty(), KeyCode::Esc),
+        "↑" => (KeyModifiers::empty(), KeyCode::Up),
+        "↓" => (KeyModifiers::empty(), KeyCode::Down),
+        label => {
+            let (modifiers, name) = if let Some(name) = label.strip_prefix("Shift+") {
+                (KeyModifiers::SHIFT, name)
+            } else if let Some(name) = label
+                .strip_prefix("Ctrl-")
+                .or_else(|| label.strip_prefix("Ctrl+"))
+            {
+                (KeyModifiers::CONTROL, name)
+            } else {
+                (KeyModifiers::empty(), label)
+            };
+            let mut chars = name.chars();
+            let Some(ch) = chars.next() else {
+                panic!("hint key label {label:?} is empty");
+            };
+            assert!(
+                chars.next().is_none(),
+                "hint key label {label:?} is not one key"
+            );
+            (
+                modifiers,
+                normalize_shift_to_upper_case(KeyCode::Char(ch), &modifiers),
+            )
+        }
+    };
+    KeyEvent::new(code, modifiers)
+}
+
+/// The focus contexts a hint can be shown in. The terminal pane is last so its
+/// fallback that forwards keys to the task's stdin does not count as a binding.
+#[cfg(test)]
+fn hint_contexts() -> Vec<InputOptions<'static>> {
+    fn options(focus: &'static LayoutSections, has_selection: bool) -> InputOptions<'static> {
+        InputOptions {
+            focus,
+            has_selection,
+            is_selecting: false,
+            is_help_popup_open: false,
+            is_log_panel_open: false,
+        }
+    }
+
+    static TASK_LIST: std::sync::OnceLock<LayoutSections> = std::sync::OnceLock::new();
+    static SEARCH_LOCKED: std::sync::OnceLock<LayoutSections> = std::sync::OnceLock::new();
+    static PANE: std::sync::OnceLock<LayoutSections> = std::sync::OnceLock::new();
+
+    let task_list = TASK_LIST.get_or_init(|| LayoutSections::TaskList);
+    let search_locked = SEARCH_LOCKED.get_or_init(|| LayoutSections::SearchLocked {
+        results: crate::tui::search::SearchResults::new(&crate::tui::task::TasksByStatus::new()),
+    });
+    let pane = PANE.get_or_init(|| LayoutSections::Pane);
+
+    vec![
+        options(task_list, false),
+        options(task_list, true),
+        options(search_locked, false),
+        options(pane, false),
+    ]
+}
+
 #[cfg(test)]
 mod test {
     use std::{mem, sync::OnceLock};

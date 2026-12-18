@@ -51,7 +51,7 @@ pub enum Error {
     #[error("I/O error while pruning: {0}")]
     Io(#[from] std::io::Error),
     #[error("File system error while pruning. The error from the operating system is: {0}")]
-    Fs(#[from] turborepo_fs::Error),
+    Fs(#[from] copy::Error),
     #[error("JSON error while pruning: {0}")]
     Json(#[from] serde_json::Error),
     #[error("Path error while pruning: {0}")]
@@ -139,6 +139,7 @@ static ADDITIONAL_DIRECTORIES: LazyLock<Vec<(&'static RelativeUnixPath, Option<C
         ]
     });
 
+mod copy;
 mod javascript;
 mod managed_setup;
 mod tasks;
@@ -728,7 +729,7 @@ fn copy_output_file(
 
     let metadata = from.symlink_metadata()?;
     if metadata.file_type().is_symlink() {
-        turborepo_fs::copy_file(from, dest)?;
+        copy::copy_file(from, dest)?;
         return Ok(());
     }
 
@@ -815,7 +816,7 @@ fn sync_prune_finalize_files(
             continue;
         }
 
-        if let Err(error) = turborepo_fs::copy_file(&source, destination) {
+        if let Err(error) = copy::copy_file(&source, destination) {
             warn!("unable to synchronize finalized prune file {path:?}: {error}");
         }
     }
@@ -833,7 +834,7 @@ struct Prune {
     uses_per_workspace_lockfiles: bool,
     /// The contents of the package directories being copied, resolved by a
     /// single walk of the repository. See [`Prune::plan_package_copies`].
-    copy_plan: OnceLock<turborepo_fs::CopyPlan>,
+    copy_plan: OnceLock<copy::CopyPlan>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -996,7 +997,7 @@ impl Prune {
             .map(|context| self.root.resolve(context.directory()))
             .collect();
 
-        let plan = turborepo_fs::CopyPlan::new(
+        let plan = copy::CopyPlan::new(
             directories.iter().map(|directory| directory.as_ref()),
             self.use_gitignore,
             Some(&self.root),
@@ -1008,9 +1009,9 @@ impl Prune {
 
     /// The planned copies, falling back to walking each source on demand for
     /// directories that were not known ahead of time.
-    fn copy_plan(&self) -> &turborepo_fs::CopyPlan {
+    fn copy_plan(&self) -> &copy::CopyPlan {
         self.copy_plan
-            .get_or_init(|| turborepo_fs::CopyPlan::unplanned(self.use_gitignore, Some(&self.root)))
+            .get_or_init(|| copy::CopyPlan::unplanned(self.use_gitignore, Some(&self.root)))
     }
 
     fn docker_directory(&self) -> AbsoluteSystemPathBuf {
@@ -1257,7 +1258,7 @@ impl Prune {
             let docker_package_dir = self.docker_directory().resolve(package_directory);
             docker_package_dir.ensure_dir()?;
             if let Some(manifest_name) = abs_manifest_path.file_name() {
-                turborepo_fs::copy_file(
+                copy::copy_file(
                     &abs_manifest_path,
                     docker_package_dir.join_component(manifest_name),
                 )?;
@@ -1328,7 +1329,7 @@ impl Prune {
                 docker_package_json.ensure_dir()?;
                 docker_package_json.create_with_contents(contents)?;
             } else {
-                turborepo_fs::copy_file(&package_json_path, docker_package_json)?;
+                copy::copy_file(&package_json_path, docker_package_json)?;
             }
             self.create_docker_bin_stubs(
                 &workspace_package_json,
@@ -1346,7 +1347,7 @@ impl Prune {
                 let lockfile_name = package_manager.lockfile_name();
                 let ws_lockfile = original_dir.join_component(lockfile_name);
                 if ws_lockfile.try_exists()? {
-                    turborepo_fs::copy_file(
+                    copy::copy_file(
                         &ws_lockfile,
                         docker_workspace_dir.join_component(lockfile_name),
                     )?;
@@ -1647,7 +1648,7 @@ impl Prune {
         let new_turbo_path = self.full_directory.resolve(turbo_json_name);
         new_turbo_path.create_with_contents(serde_json::to_string_pretty(&pruned_turbo_json)?)?;
         if self.docker && managed_setup {
-            turborepo_fs::copy_file(
+            copy::copy_file(
                 new_turbo_path,
                 self.docker_directory().resolve(turbo_json_name),
             )?;
