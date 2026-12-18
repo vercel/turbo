@@ -134,6 +134,7 @@ turborepo-run-cache = { path = "crates/turborepo-run-cache" }
 turborepo-run-summary = { path = "crates/turborepo-run-summary" }
 turborepo-scm = { path = "crates/turborepo-scm" }
 turborepo-scope = { path = "crates/turborepo-scope" }
+turborepo-secret = { path = "crates/turborepo-secret" }
 turborepo-setup-catalog = { path = "crates/turborepo-setup-catalog" }
 turborepo-signals = { path = "crates/turborepo-signals" }
 turborepo-stdio = { path = "crates/turborepo-stdio" }

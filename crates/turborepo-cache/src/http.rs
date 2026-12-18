@@ -16,7 +16,7 @@ use turborepo_api_client::{
     APIAuth, APIClient, CacheClient, Response,
     analytics::{self, AnalyticsEvent},
 };
-use turborepo_types::Credential;
+use turborepo_secret::Credential;
 use turborepo_vercel_api::ArtifactHeaders;
 
 use crate::{
@@ -1121,7 +1121,7 @@ mod test {
     use turbopath::{AbsoluteSystemPathBuf, AnchoredSystemPathBuf};
     use turborepo_analytics::start_analytics;
     use turborepo_api_client::{APIClient, CacheClient, analytics};
-    use turborepo_types::Credential;
+    use turborepo_secret::Credential;
     use turborepo_vercel_api_mock::start_test_server;
 
     use crate::{

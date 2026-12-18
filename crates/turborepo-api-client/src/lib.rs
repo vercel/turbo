@@ -25,7 +25,7 @@ use rustls_pemfile::{self, Item};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use turborepo_ci::{Vendor, is_ci};
-use turborepo_types::Credential;
+use turborepo_secret::Credential;
 use turborepo_vercel_api::{
     APIError, ArtifactHeaders, CachingStatus, CachingStatusResponse, PreflightResponse, Team,
     TeamsResponse, User, UserResponse, VerificationResponse, VerifiedSsoUser,

@@ -3,7 +3,7 @@ use turborepo_auth::{
     TURBO_AUTH_FILE, TURBO_TOKEN_DIR, TURBO_TOKEN_FILE, VERCEL_TOKEN_DIR, VERCEL_TOKEN_FILE,
 };
 use turborepo_dirs::{config_dir, vercel_config_dir};
-use turborepo_types::Credential;
+use turborepo_secret::Credential;
 
 use crate::{ConfigurationOptions, Error, ResolvedConfigurationOptions};
 

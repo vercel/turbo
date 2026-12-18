@@ -7,7 +7,7 @@ use std::{
 pub use error::Error;
 use tracing::warn;
 use turborepo_api_client::{CacheClient, Client, TokenClient};
-use turborepo_types::Credential;
+use turborepo_secret::Credential;
 use turborepo_ui::{BOLD, ColorConfig, start_spinner};
 use url::Url;
 

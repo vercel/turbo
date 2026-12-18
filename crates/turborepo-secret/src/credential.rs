@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::SecretString;
+use crate::{REDACTED, SecretString};
 
 /// A credential and its inseparable runtime destination restriction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,7 +38,7 @@ impl<'de> Deserialize<'de> for Credential {
 
 impl Serialize for Credential {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(crate::secret::REDACTED)
+        serializer.serialize_str(REDACTED)
     }
 }
 
@@ -73,5 +73,18 @@ mod tests {
                 .unwrap()
                 .is_saved_vercel()
         );
+    }
+
+    #[test]
+    fn destination_restriction_is_part_of_identity() {
+        let generic = Credential::generic("same-secret".into());
+        let saved = Credential::saved_vercel("same-secret".into());
+        assert_ne!(generic, saved);
+        assert!(!generic.is_saved_vercel());
+        assert!(saved.is_saved_vercel());
+        assert_eq!(generic.expose(), "same-secret");
+        assert_eq!(saved.expose(), "same-secret");
+        assert_eq!(Credential::from("same-secret"), generic);
+        assert_eq!(Credential::from("same-secret".to_string()), generic);
     }
 }

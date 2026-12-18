@@ -6,8 +6,8 @@ use turborepo_auth::{
     AuthTokens, LoginOptions, TURBO_AUTH_FILE, TURBO_TOKEN_DIR, Token, TokenSet,
     login as auth_login, sso_login as auth_sso_login,
 };
+use turborepo_secret::SecretString;
 use turborepo_telemetry::events::command::{CommandEventBuilder, LoginMethod};
-use turborepo_types::SecretString;
 
 use crate::commands::CommandBase;
 
@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn login_persistence_uses_completed_flow_origin_not_token_prefix() {
-        use turborepo_types::Credential;
+        use turborepo_secret::Credential;
         for secret in ["synthetic-legacy-sentinel", "vca_synthetic-oauth-sentinel"] {
             for vercel_flow in [false, true] {
                 let tmp = tempdir().unwrap();
@@ -315,7 +315,7 @@ mod tests {
 
         let turbo_auth_path = config_root.join_components(&[TURBO_TOKEN_DIR, TURBO_AUTH_FILE]);
         AuthTokens {
-            token: Some(turborepo_types::Credential::saved_vercel(
+            token: Some(turborepo_secret::Credential::saved_vercel(
                 "vca_stale_token".into(),
             )),
             refresh_token: Some(SecretString::new("stale_refresh_token".to_owned())),
