@@ -6,7 +6,6 @@
 
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
-mod oid_hash;
 mod traits;
 
 use std::{collections::HashMap, fmt, sync::Arc};
@@ -15,7 +14,6 @@ use capnp::{
     message::{Builder, HeapAllocator},
     traits::{Owned, SetterInput},
 };
-pub use oid_hash::OidHash;
 pub use traits::TurboHash;
 use turborepo_types::{EnvMode, TaskOutputs};
 
@@ -122,8 +120,12 @@ pub struct LockFilePackages(pub Vec<turborepo_lockfiles::Package>);
 
 pub struct LockFilePackagesRef<'a>(pub Vec<&'a turborepo_lockfiles::Package>);
 
+/// File hashes keyed by their repository-relative path.
+///
+/// The hash type is a parameter because this crate only writes each hash out as
+/// a string: the source control crate owns the git object ID it produces.
 #[derive(Debug, Clone)]
-pub struct FileHashes(pub Vec<(turbopath::RelativeUnixPathBuf, OidHash)>);
+pub struct FileHashes<T>(pub Vec<(turbopath::RelativeUnixPathBuf, T)>);
 
 /// Wrapper type for TaskOutputs to enable capnp serialization.
 /// This is needed due to Rust's orphan rule - we can't implement From
@@ -252,70 +254,50 @@ impl HashableMessage for LockFilePackagesRef<'_> {
     }
 }
 
-impl HashableMessage for FileHashes {
+impl<T: AsRef<str>> HashableMessage for FileHashes<T> {
     fn into_builder(self) -> Result<Builder<HeapAllocator>, Error> {
         let FileHashes(file_hashes) = self;
-        debug_assert!(
-            file_hashes.windows(2).all(|w| w[0].0 <= w[1].0),
-            "FileHashes inner Vec must be sorted by key"
-        );
-
-        let mut message = ::capnp::message::TypedBuilder::<
-            proto_capnp::file_hashes::Owned,
-            HeapAllocator,
-        >::new_default();
-        let mut builder = message.init_root();
-
-        {
-            let mut entries = builder
-                .reborrow()
-                .init_file_hashes(file_hashes.len() as u32);
-
-            for (i, (key, value)) in file_hashes.iter().enumerate() {
-                let mut entry = entries.reborrow().get(i as u32);
-                entry.set_key(key.as_str());
-                entry.set_value(&**value);
-            }
-        }
-
-        canonical_builder::<proto_capnp::file_hashes::Owned>(
-            builder.total_size(),
-            builder.reborrow_as_reader(),
-        )
+        file_hashes_builder(&file_hashes)
     }
 }
 
-impl HashableMessage for &FileHashes {
+impl<T: AsRef<str>> HashableMessage for &FileHashes<T> {
     fn into_builder(self) -> Result<Builder<HeapAllocator>, Error> {
         let FileHashes(file_hashes) = self;
-        debug_assert!(
-            file_hashes.windows(2).all(|w| w[0].0 <= w[1].0),
-            "FileHashes inner Vec must be sorted by key"
-        );
-
-        let mut message = ::capnp::message::TypedBuilder::<
-            proto_capnp::file_hashes::Owned,
-            HeapAllocator,
-        >::new_default();
-        let mut builder = message.init_root();
-
-        {
-            let mut entries = builder
-                .reborrow()
-                .init_file_hashes(file_hashes.len() as u32);
-
-            for (i, (key, value)) in file_hashes.iter().enumerate() {
-                let mut entry = entries.reborrow().get(i as u32);
-                entry.set_key(key.as_str());
-                entry.set_value(&**value);
-            }
-        }
-
-        canonical_builder::<proto_capnp::file_hashes::Owned>(
-            builder.total_size(),
-            builder.reborrow_as_reader(),
-        )
+        file_hashes_builder(file_hashes)
     }
+}
+
+fn file_hashes_builder<T: AsRef<str>>(
+    file_hashes: &[(turbopath::RelativeUnixPathBuf, T)],
+) -> Result<Builder<HeapAllocator>, Error> {
+    debug_assert!(
+        file_hashes.windows(2).all(|w| w[0].0 <= w[1].0),
+        "FileHashes inner Vec must be sorted by key"
+    );
+
+    let mut message = ::capnp::message::TypedBuilder::<
+        proto_capnp::file_hashes::Owned,
+        HeapAllocator,
+    >::new_default();
+    let mut builder = message.init_root();
+
+    {
+        let mut entries = builder
+            .reborrow()
+            .init_file_hashes(file_hashes.len() as u32);
+
+        for (i, (key, value)) in file_hashes.iter().enumerate() {
+            let mut entry = entries.reborrow().get(i as u32);
+            entry.set_key(key.as_str());
+            entry.set_value(value.as_ref());
+        }
+    }
+
+    canonical_builder::<proto_capnp::file_hashes::Owned>(
+        builder.total_size(),
+        builder.reborrow_as_reader(),
+    )
 }
 
 impl HashableMessage for TaskHashable<'_> {
@@ -532,8 +514,7 @@ mod test {
     use turborepo_types::{EnvMode, ExperimentalCIConfig, TaskOutputs};
 
     use super::{
-        FileHashes, GlobalHashable, LockFilePackages, LockFilePackagesRef, OidHash, TaskHashable,
-        TurboHash,
+        FileHashes, GlobalHashable, LockFilePackages, LockFilePackagesRef, TaskHashable, TurboHash,
     };
 
     #[test]
@@ -820,15 +801,10 @@ mod test {
         lock_file_packages(packages.collect(), "4fd770c37194168e");
     }
 
-    fn sorted_file_hashes(pairs: Vec<(&str, &str)>) -> FileHashes {
-        let mut v: Vec<(turbopath::RelativeUnixPathBuf, OidHash)> = pairs
+    fn sorted_file_hashes(pairs: Vec<(&'static str, &'static str)>) -> FileHashes<&'static str> {
+        let mut v: Vec<(turbopath::RelativeUnixPathBuf, &'static str)> = pairs
             .into_iter()
-            .map(|(a, b)| {
-                (
-                    turbopath::RelativeUnixPathBuf::new(a).unwrap(),
-                    OidHash::from_hex_str(b),
-                )
-            })
+            .map(|(a, b)| (turbopath::RelativeUnixPathBuf::new(a).unwrap(), b))
             .collect();
         v.sort_by(|(a, _), (b, _)| a.cmp(b));
         FileHashes(v)
@@ -849,7 +825,7 @@ mod test {
         ("c", OID_B),
         ("a", OID_A),
     ], "03e24e42bd35dcaf" ; "order resistant")]
-    fn file_hashes(pairs: Vec<(&str, &str)>, expected: &str) {
+    fn file_hashes(pairs: Vec<(&'static str, &'static str)>, expected: &str) {
         assert_eq!(sorted_file_hashes(pairs).hash(), expected);
     }
 
@@ -872,7 +848,7 @@ mod test {
                     (
                         turbopath::RelativeUnixPathBuf::new(format!("path/to/file_{i:03}"))
                             .unwrap(),
-                        OidHash::from_hex_str(&format!("{i:040x}")),
+                        format!("{i:040x}"),
                     )
                 })
                 .collect(),

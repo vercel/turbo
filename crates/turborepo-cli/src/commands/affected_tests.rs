@@ -7,7 +7,7 @@ use std::{
     env,
 };
 
-use turborepo_repository::package_graph::PackageName;
+use turborepo_repository::{cargo::CargoTaskContract, package_graph::PackageName};
 use turborepo_run::affected_tests::{
     AffectedTests, AffectedTestsContext, InferredCommand, Narrowed,
 };
@@ -48,7 +48,11 @@ impl AffectedTests for CargoAffectedTests {
             else {
                 continue;
             };
-            let Some(members) = context.task_contract().cargo_workspace_members() else {
+            let Some(members) = context
+                .task_contract()
+                .contract::<CargoTaskContract>()
+                .and_then(CargoTaskContract::workspace_members)
+            else {
                 continue;
             };
             let selection = turborepo_rayon_compat::block_in_place(|| {

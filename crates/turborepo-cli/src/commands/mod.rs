@@ -2,8 +2,6 @@ use std::time::Duration;
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::{APIAuth, APIClient};
-use turborepo_auth::{TURBO_TOKEN_DIR, TURBO_TOKEN_FILE};
-use turborepo_dirs::config_dir;
 use turborepo_run_opts::Opts;
 use turborepo_ui::ColorConfig;
 
@@ -119,12 +117,6 @@ impl CommandBase {
         Ok(input)
     }
 
-    // Getting all of the paths.
-    fn global_config_path(&self) -> Result<AbsoluteSystemPathBuf, ConfigError> {
-        let config_dir = config_dir()?.ok_or(ConfigError::NoGlobalConfigPath)?;
-
-        Ok(config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_TOKEN_FILE]))
-    }
     fn local_config_path(&self) -> AbsoluteSystemPathBuf {
         self.repo_root.join_components(&[".turbo", "config.json"])
     }
