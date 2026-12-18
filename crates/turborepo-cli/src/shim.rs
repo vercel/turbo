@@ -16,7 +16,7 @@ use turborepo_shim::{
 use turborepo_tracing::TurboSubscriber;
 use turborepo_ui::ColorConfig;
 
-use crate::{cli, get_version};
+use crate::{cli, env::Env, get_version};
 
 /// Errors that can occur during shim execution.
 #[derive(Debug, Error, Diagnostic)]
@@ -36,16 +36,19 @@ pub enum Error {
 struct TurboCliRunner<'a> {
     subscriber: &'a TurboSubscriber,
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
+    env: &'a Env,
 }
 
 impl<'a> TurboCliRunner<'a> {
     fn new(
         subscriber: &'a TurboSubscriber,
         query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
+        env: &'a Env,
     ) -> Self {
         Self {
             subscriber,
             query_server,
+            env,
         }
     }
 }
@@ -86,7 +89,8 @@ impl TurboRunner for TurboCliRunner<'_> {
             }
         };
         let discovers = discovers_only(args.command.as_ref());
-        let base = crate::commands::CommandBase::new(args, root.to_owned(), get_version(), ui)?;
+        let base =
+            crate::commands::CommandBase::new(args, root.to_owned(), get_version(), ui, self.env)?;
         // Without a probe that needs a managed tool, routing is unchanged.
         if discovers && !crate::commands::managed::discovery_probes_tools(&base.opts.future_flags) {
             return Ok(None);
@@ -95,7 +99,13 @@ impl TurboRunner for TurboCliRunner<'_> {
     }
 
     fn run(&self, repo_state: Option<RepoState>, ui: ColorConfig) -> Result<i32, Self::Error> {
-        cli::run(repo_state, self.subscriber, ui, self.query_server.clone())
+        cli::run(
+            repo_state,
+            self.subscriber,
+            ui,
+            self.query_server.clone(),
+            self.env,
+        )
     }
 }
 
@@ -146,9 +156,11 @@ fn discovers_only(command: Option<&cli::Command>) -> bool {
 
 /// Implementation of `ConfigProvider` that uses `turborepo-cli`'s configuration
 /// system.
-struct TurboConfigProvider;
+struct TurboConfigProvider<'a> {
+    env: &'a Env,
+}
 
-impl ConfigProvider for TurboConfigProvider {
+impl ConfigProvider for TurboConfigProvider<'_> {
     fn get_config(
         &self,
         root: &AbsoluteSystemPath,
@@ -161,7 +173,7 @@ impl ConfigProvider for TurboConfigProvider {
         // which can cause it to abort before reaching the turbo.json source.
         // Falling back unconditionally would allow turbo.json to override a
         // higher-priority source like `TURBO_NO_UPDATE_NOTIFIER=0`.
-        let no_update_notifier = match crate::cli::configuration_inputs_from_process().and_then(
+        let no_update_notifier = match crate::cli::configuration_inputs(self.env).and_then(
             |(environment, file_inputs)| {
                 crate::config::resolve_configuration_for_shim(
                     root,
@@ -301,7 +313,10 @@ fn normalize_config_dir_env_vars() {
 /// 3. Create TurboSubscriber with verbosity and color config
 /// 4. Create runtime with trait implementations
 /// 5. Execute shim logic (miette hook setup, repo inference, turbo execution)
-pub fn run(query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>) -> Result<i32, Error> {
+pub fn run(
+    query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
+    env: &Env,
+) -> Result<i32, Error> {
     // Normalize env vars first, before arg parsing (matches original behavior)
     normalize_config_dir_env_vars();
 
@@ -337,8 +352,8 @@ pub fn run(query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>) -> R
 
     // Create the runtime with all implementations
     let runtime = ShimRuntime::new(
-        TurboCliRunner::new(&subscriber, query_server),
-        TurboConfigProvider,
+        TurboCliRunner::new(&subscriber, query_server, env),
+        TurboConfigProvider { env },
         TurboChildSpawner,
         TurboVersionProvider,
     );

@@ -34,14 +34,17 @@ const CI_ENV_VARS: &[&str] = [
 .as_slice();
 
 pub fn is_ci() -> bool {
-    *IS_CI.get_or_init(|| {
-        // We purposefully don't do `is_err()` because the Go version
-        // returns false for both an unset env variable
-        // and an env variable set to the empty string.
-        CI_ENV_VARS
-            .iter()
-            .any(|env_var| !env::var(env_var).unwrap_or_default().is_empty())
-    })
+    *IS_CI.get_or_init(|| is_ci_in(|name| env::var(name).ok()))
+}
+
+/// Whether `lookup` reports a non-empty value for any CI variable.
+///
+/// We purposefully don't distinguish unset from empty: the Go version returns
+/// false for both.
+pub fn is_ci_in(lookup: impl Fn(&str) -> Option<String>) -> bool {
+    CI_ENV_VARS
+        .iter()
+        .any(|env_var| lookup(env_var).is_some_and(|value| !value.is_empty()))
 }
 
 impl Vendor {

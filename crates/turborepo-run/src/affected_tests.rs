@@ -37,6 +37,10 @@ pub struct AffectedTestsContext<'a> {
     pub root_turbo_json: &'a AbsoluteSystemPath,
     /// The local cache directory of the run.
     pub cache_dir: &'a AbsoluteSystemPath,
+    /// The base ref configuration resolved, when set.
+    pub scm_base: Option<&'a str>,
+    /// The head ref configuration resolved, when set.
+    pub scm_head: Option<&'a str>,
 }
 
 /// A task of the run whose command a toolchain inferred.

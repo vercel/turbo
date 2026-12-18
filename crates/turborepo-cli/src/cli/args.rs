@@ -1,4 +1,4 @@
-use std::{env, ffi::OsString, fmt, io::Write, str::FromStr};
+use std::{ffi::OsString, fmt, io::Write, str::FromStr};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use miette::{Diagnostic, Report, SourceSpan};
@@ -971,10 +971,6 @@ impl Args {
             args.command.as_mut()
         {
             execution_args.single_package = is_single_package;
-        }
-
-        if env::var("TEST_RUN").is_ok() {
-            args.test_run = true;
         }
 
         Ok(args)

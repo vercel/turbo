@@ -66,9 +66,10 @@ pub(crate) fn cli_overrides_from_args(args: &Args) -> Result<ConfigurationOption
 pub(crate) fn resolve_configuration_from_args(
     repo_root: &AbsoluteSystemPath,
     args: &Args,
+    env: &crate::Env,
 ) -> Result<ConfigurationOptions, ConfigError> {
     let overrides = cli_overrides_from_args(args)?;
-    let (environment, file_inputs) = crate::cli::configuration_inputs_from_process()?;
+    let (environment, file_inputs) = crate::cli::configuration_inputs(env)?;
     let config =
         resolve_configuration_with_overrides(repo_root, overrides, environment, file_inputs)?;
     Ok(config)
