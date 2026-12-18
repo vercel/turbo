@@ -97,8 +97,15 @@ impl<T: TokenClient> LogoutOptions<T> {
             config_dir()?.map(|dir| dir.join_components(&[TURBO_TOKEN_DIR, TURBO_AUTH_FILE]));
         let turbo_config_path =
             config_dir()?.map(|dir| dir.join_components(&[TURBO_TOKEN_DIR, TURBO_TOKEN_FILE]));
-        let legacy_path = vercel_config_dir()?
-            .map(|dir| dir.join_components(&[VERCEL_TOKEN_DIR, VERCEL_TOKEN_FILE]));
+        let has_turbo_auth = turbo_auth_path
+            .as_ref()
+            .is_some_and(|path| path.try_exists().unwrap_or(false));
+        let legacy_path = if has_turbo_auth {
+            None
+        } else {
+            vercel_config_dir()?
+                .map(|dir| dir.join_components(&[VERCEL_TOKEN_DIR, VERCEL_TOKEN_FILE]))
+        };
         let mut revoked = std::collections::HashMap::<String, bool>::new();
         let mut first_error = None;
         for (path, saved_vercel) in [
@@ -335,15 +342,77 @@ mod tests {
                 1,
                 "duplicate saved tokens must be revoked once"
             );
-            for path in [&auth_path, &legacy_path] {
-                assert_eq!(
-                    path.read_to_string().unwrap().contains("synthetic-saved"),
-                    fail,
-                    "failed revocations remain retryable; successful revocations clear all \
-                     duplicate stores"
-                );
-            }
+            assert_eq!(
+                auth_path
+                    .read_to_string()
+                    .unwrap()
+                    .contains("synthetic-saved"),
+                fail,
+                "failed revocations remain retryable; successful revocations clear turbo auth"
+            );
+            assert!(
+                legacy_path
+                    .read_to_string()
+                    .unwrap()
+                    .contains("synthetic-saved"),
+                "legacy Vercel auth file must stay untouched when Turbo has its own auth.json"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn logout_preserves_legacy_auth_across_repeated_calls_when_turbo_auth_exists() {
+        let _lock = crate::auth::tests::ENV_LOCK.lock().await;
+        let turbo_dir = tempdir().unwrap();
+        let vercel_dir = tempdir().unwrap();
+        let auth_path =
+            AbsoluteSystemPathBuf::try_from(turbo_dir.path().join("turborepo/auth.json")).unwrap();
+        let legacy_path =
+            AbsoluteSystemPathBuf::try_from(vercel_dir.path().join("com.vercel.cli/auth.json"))
+                .unwrap();
+        fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        auth_path
+            .create_with_contents(r#"{"token":"turbo-session"}"#)
+            .unwrap();
+        legacy_path
+            .create_with_contents(r#"{"token":"vercel-legacy-session"}"#)
+            .unwrap();
+
+        unsafe {
+            env::set_var("TURBO_CONFIG_DIR_PATH", turbo_dir.path());
+            env::set_var("VERCEL_CONFIG_DIR_PATH", vercel_dir.path());
+        }
+
+        let vercel = VercelRevoker {
+            calls: Default::default(),
+            fail: false,
+        };
+        let options = LogoutOptions {
+            color_config: ColorConfig::new(false),
+            api_client: MockApiClient {
+                succeed_delete_request: true,
+            },
+            invalidate: true,
+            path: None,
+        };
+
+        options.remove_tokens_with_vercel(&vercel).await.unwrap();
+        options.remove_tokens_with_vercel(&vercel).await.unwrap();
+
+        unsafe {
+            env::remove_var("TURBO_CONFIG_DIR_PATH");
+            env::remove_var("VERCEL_CONFIG_DIR_PATH");
+        }
+
+        assert_eq!(auth_path.read_to_string().unwrap(), "{}");
+        assert_eq!(
+            legacy_path.read_to_string().unwrap(),
+            r#"{"token":"vercel-legacy-session"}"#
+        );
+        let revoked = vercel.calls.lock().unwrap();
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(revoked[0].expose(), "turbo-session");
     }
 
     #[tokio::test]

@@ -75,6 +75,12 @@ pub enum RemoteCacheDisabledReason {
     /// The cache config (via `TURBO_CACHE` or `--cache`) explicitly requests
     /// remote caching, but no credentials are configured.
     RequestedWithoutCredentials,
+    /// A team is configured, no Turborepo token was found, and Vercel CLI is
+    /// using a device-bound DPoP login that Turborepo cannot reuse.
+    VercelDpopLogin,
+    /// Remote caching was explicitly requested without credentials, and Vercel
+    /// CLI is using a device-bound DPoP login.
+    RequestedWithVercelDpopLogin,
 }
 
 #[derive(Debug, Error)]
@@ -233,14 +239,21 @@ impl Opts {
                     .ok()
                     .filter(|s| !s.is_empty())
                     .is_some();
+                let has_team = team_id.is_some() || team_slug.is_some();
                 let user_requested_remote = config
                     .cache()
                     .map(|c| c.remote.should_use())
                     .unwrap_or(false);
                 if has_token_env {
                     Some(RemoteCacheDisabledReason::TokenWithoutTeam)
+                } else if config.vercel_dpop_login_detected() && has_team {
+                    Some(RemoteCacheDisabledReason::VercelDpopLogin)
                 } else if user_requested_remote {
-                    Some(RemoteCacheDisabledReason::RequestedWithoutCredentials)
+                    if config.vercel_dpop_login_detected() {
+                        Some(RemoteCacheDisabledReason::RequestedWithVercelDpopLogin)
+                    } else {
+                        Some(RemoteCacheDisabledReason::RequestedWithoutCredentials)
+                    }
                 } else {
                     Some(RemoteCacheDisabledReason::NotLinked)
                 }
@@ -636,6 +649,7 @@ impl<'a> From<OptsInputs<'a>> for APIClientOpts {
         let team_slug = inputs.config.team_slug().map(|s| s.to_string());
         let login_url = inputs.config.login_url().to_string();
         let sso_login_callback_port = inputs.config.sso_login_callback_port();
+        let vercel_dpop_login_detected = inputs.config.vercel_dpop_login_detected();
 
         APIClientOpts {
             api_url,
@@ -649,6 +663,7 @@ impl<'a> From<OptsInputs<'a>> for APIClientOpts {
             login_url_source: inputs.config.login_url_source(),
             preflight,
             sso_login_callback_port,
+            vercel_dpop_login_detected,
         }
     }
 }
@@ -1044,6 +1059,7 @@ mod test {
                 login_url_source: None,
                 preflight: false,
                 sso_login_callback_port: None,
+                vercel_dpop_login_detected: false,
             },
             scope_opts,
             run_opts,
@@ -1418,5 +1434,64 @@ mod test {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn remote_cache_disabled_reason_surfaces_vercel_dpop_login() {
+        let tmp = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+
+        let unlinked_dpop = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector::default(),
+            ConfigurationOptions {
+                vercel_dpop_login_detected: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            unlinked_dpop.remote_cache_disabled_reason,
+            Some(crate::RemoteCacheDisabledReason::NotLinked)
+        );
+
+        let linked_dpop = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector::default(),
+            ConfigurationOptions {
+                team_id: Some("team_123".into()),
+                vercel_dpop_login_detected: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            linked_dpop.remote_cache_disabled_reason,
+            Some(crate::RemoteCacheDisabledReason::VercelDpopLogin)
+        );
+
+        let requested_dpop = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector::default(),
+            ConfigurationOptions {
+                cache: Some(turborepo_cache::CacheConfig {
+                    local: turborepo_cache::CacheActions::default(),
+                    remote: turborepo_cache::CacheActions {
+                        read: true,
+                        write: true,
+                    },
+                }),
+                vercel_dpop_login_detected: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            requested_dpop.remote_cache_disabled_reason,
+            Some(crate::RemoteCacheDisabledReason::RequestedWithVercelDpopLogin)
+        );
     }
 }

@@ -28,6 +28,8 @@ pub struct TeamInfo<'a> {
 
 pub const VERCEL_TOKEN_DIR: &str = "com.vercel.cli";
 pub const VERCEL_TOKEN_FILE: &str = "auth.json";
+pub const VERCEL_CONFIG_FILE: &str = "config.json";
+pub const VERCEL_DPOP_CREDENTIALS_FILE: &str = "credentials.json";
 pub const TURBO_TOKEN_DIR: &str = "turborepo";
 pub const TURBO_AUTH_FILE: &str = "auth.json";
 pub const TURBO_TOKEN_FILE: &str = "config.json";

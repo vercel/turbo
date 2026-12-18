@@ -6,10 +6,10 @@ pub use login::*;
 pub use logout::*;
 use rand::distr::{Alphanumeric, SampleString};
 pub use sso::*;
-use tracing::warn;
-use turbopath::AbsoluteSystemPath;
+use tracing::{debug, warn};
 #[cfg(test)]
 use turbopath::AbsoluteSystemPathBuf;
+use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES};
 use turborepo_api_client::{Client, TokenClient};
 use turborepo_types::{ConfigurationSource, Credential};
 use turborepo_ui::ColorConfig;
@@ -137,8 +137,41 @@ fn generate_csrf_state() -> String {
     Alphanumeric.sample_string(&mut rand::rng(), CSRF_STATE_LENGTH)
 }
 
-const VERCEL_TOKEN_DIR: &str = "com.vercel.cli";
-const VERCEL_TOKEN_FILE: &str = "auth.json";
+/// Reports whether a Vercel CLI config directory has a device-bound DPoP
+/// login (`config.json` has `"dpopLogin": true`, or `credentials.json` exists).
+///
+/// Never reads `credentials.json` contents; DPoP key material stays private to
+/// Vercel CLI.
+pub fn has_vercel_dpop_login_in_dir(vercel_cli_dir: &AbsoluteSystemPath) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct VercelConfig {
+        #[serde(default)]
+        dpop_login: bool,
+    }
+
+    let config_path = vercel_cli_dir.join_component(crate::VERCEL_CONFIG_FILE);
+    let has_dpop_mark = match config_path.read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES) {
+        Ok(Some(contents)) => serde_json::from_str::<VercelConfig>(&contents)
+            .map(|cfg| cfg.dpop_login)
+            .unwrap_or_else(|err| {
+                debug!("Ignoring malformed Vercel CLI config at {config_path}: {err}");
+                false
+            }),
+        Ok(None) => false,
+        Err(err) => {
+            debug!("Ignoring unreadable Vercel CLI config at {config_path}: {err}");
+            false
+        }
+    };
+
+    if has_dpop_mark {
+        return true;
+    }
+
+    let credentials_path = vercel_cli_dir.join_component(crate::VERCEL_DPOP_CREDENTIALS_FILE);
+    credentials_path.try_exists().unwrap_or(false)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExistingTokenSource {
@@ -310,8 +343,8 @@ fn load_legacy_auth_tokens(
     let Some(vercel_config_dir) = turborepo_dirs::vercel_config_dir()? else {
         return Ok(crate::AuthTokens::default());
     };
-    let vercel_auth_path =
-        vercel_config_dir.join_components(&[VERCEL_TOKEN_DIR, VERCEL_TOKEN_FILE]);
+    let vercel_cli_dir = vercel_config_dir.join_component(crate::VERCEL_TOKEN_DIR);
+    let vercel_auth_path = vercel_cli_dir.join_component(crate::VERCEL_TOKEN_FILE);
     let legacy_auth_tokens = match Token::from_auth_file(&vercel_auth_path) {
         Ok(tokens) => tokens,
         Err(Error::InvalidTokenFileFormat { .. }) => {
@@ -320,6 +353,13 @@ fn load_legacy_auth_tokens(
         }
         Err(e) => return Err(e),
     };
+
+    if expected_token.is_none()
+        && legacy_auth_tokens.token.is_none()
+        && has_vercel_dpop_login_in_dir(&vercel_cli_dir)
+    {
+        debug!("Vercel CLI is using a device-bound DPoP login; skipping legacy auth.json fallback");
+    }
 
     if let Some(expected_token) = expected_token
         && legacy_auth_tokens
@@ -555,8 +595,8 @@ mod tests {
 
     use super::{
         ExistingTokenSource, can_refresh_token, classify_existing_vercel_token,
-        get_token_with_refresh, is_vercel, load_auth_tokens, recover_token_after_forbidden,
-        should_skip_existing_token_for_login,
+        get_token_with_refresh, has_vercel_dpop_login_in_dir, is_vercel, load_auth_tokens,
+        recover_token_after_forbidden, should_skip_existing_token_for_login,
     };
     use crate::{
         AuthTokens, TURBO_AUTH_FILE, TURBO_TOKEN_DIR, TURBO_TOKEN_FILE, Token,
@@ -1204,5 +1244,36 @@ mod tests {
             false,
             "https://cache.example.com"
         ));
+    }
+
+    #[test]
+    fn test_has_vercel_dpop_login_in_dir() {
+        let dir = create_mock_vercel_config_dir();
+        let cli_dir = dir.join_component("com.vercel.cli");
+        assert!(!has_vercel_dpop_login_in_dir(&cli_dir));
+
+        fs::create_dir_all(&cli_dir).unwrap();
+        assert!(!has_vercel_dpop_login_in_dir(&cli_dir));
+
+        let config_path = cli_dir.join_component("config.json");
+        config_path
+            .create_with_contents(r#"{"dpopLogin": false}"#)
+            .unwrap();
+        assert!(!has_vercel_dpop_login_in_dir(&cli_dir));
+
+        config_path
+            .create_with_contents(r#"{"dpopLogin": true}"#)
+            .unwrap();
+        assert!(has_vercel_dpop_login_in_dir(&cli_dir));
+
+        config_path.create_with_contents("{not-json").unwrap();
+        assert!(!has_vercel_dpop_login_in_dir(&cli_dir));
+
+        let credentials_path = cli_dir.join_component("credentials.json");
+        credentials_path.create_with_contents("{}").unwrap();
+        assert!(has_vercel_dpop_login_in_dir(&cli_dir));
+
+        fs::remove_file(&config_path).unwrap();
+        assert!(has_vercel_dpop_login_in_dir(&cli_dir));
     }
 }
