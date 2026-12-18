@@ -29,7 +29,7 @@ use turborepo_env::{BySource, DetailedMap, EnvironmentVariableMap, WildcardMapCa
 use turborepo_frameworks::{Framework, Slug as FrameworkSlug, infer_framework};
 use turborepo_hash::{FileHashes, TaskHashable, TurboHash};
 use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageTaskContext};
-use turborepo_scm::{RepoGitIndex, SCM};
+use turborepo_scm::{OidHash, RepoGitIndex, SCM};
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::task::PackageTaskEventBuilder;
 use turborepo_types::{
@@ -92,7 +92,7 @@ pub enum Error {
 #[derive(Debug, Default, Clone)]
 pub struct PackageInputsHashes {
     hashes: HashMap<TaskId<'static>, String>,
-    expanded_hashes: HashMap<TaskId<'static>, Arc<FileHashes>>,
+    expanded_hashes: HashMap<TaskId<'static>, Arc<FileHashes<OidHash>>>,
 }
 
 pub const JIT_DEFERRED_TASK_HASH_MESSAGE: &str = "Deferred because JIT hashing mode was used.";
@@ -224,7 +224,9 @@ impl PackageInputsHashes {
         // in the globwalk and hash_objects layers, so we can safely parallelize
         // all keys on rayon without worrying about fd exhaustion.
         let hash_span = tracing::info_span!("hash_unique_inputs").entered();
-        let file_hash_results: Vec<Result<(Arc<FileHashes>, String), Error>> = unique_keys
+        // A task's file hashes paired with the key they hash to.
+        type FileHashesAndKey = (Arc<FileHashes<OidHash>>, String);
+        let file_hash_results: Vec<Result<FileHashesAndKey, Error>> = unique_keys
             .into_par_iter()
             .map(|(package_path, effective_inputs)| {
                 let inputs = effective_inputs.declared;
@@ -270,7 +272,7 @@ impl PackageInputsHashes {
             })
             .collect();
 
-        let file_hash_results: Vec<(Arc<FileHashes>, String)> = file_hash_results
+        let file_hash_results: Vec<FileHashesAndKey> = file_hash_results
             .into_iter()
             .collect::<Result<Vec<_>, _>>()?;
         drop(hash_span);
@@ -335,7 +337,7 @@ pub struct TaskHashTrackerState {
     #[serde(skip)]
     package_task_cache: HashMap<TaskId<'static>, CacheHitMetadata>,
     #[serde(skip)]
-    package_task_inputs_expanded_hashes: HashMap<TaskId<'static>, Arc<FileHashes>>,
+    package_task_inputs_expanded_hashes: HashMap<TaskId<'static>, Arc<FileHashes<OidHash>>>,
 }
 
 /// Configuration options consumed by [`TaskHasher`].
@@ -365,7 +367,7 @@ pub struct DeferredHashInputs<'a> {
     pub scm: &'a SCM,
     pub repo_root: &'a AbsoluteSystemPath,
     pub repo_index: Option<&'a RepoGitIndex>,
-    pub dependency_output_hashes: Option<Arc<FileHashes>>,
+    pub dependency_output_hashes: Option<Arc<FileHashes<OidHash>>>,
     pub dependency_output_producers: &'a HashSet<TaskId<'static>>,
 }
 
@@ -948,7 +950,7 @@ pub fn file_hashes_for_inputs<S: AsRef<str>>(
     globs: &[S],
     default: bool,
     repo_index: Option<&RepoGitIndex>,
-) -> Result<Arc<FileHashes>, Error> {
+) -> Result<Arc<FileHashes<OidHash>>, Error> {
     scm.get_package_file_hashes(repo_root, package_path, globs, default, None, repo_index)
         .map(|h| {
             let mut v: Vec<_> = h.into_iter().collect();
@@ -958,7 +960,10 @@ pub fn file_hashes_for_inputs<S: AsRef<str>>(
         .map_err(Error::from)
 }
 
-pub fn combine_file_hashes(eager: &FileHashes, jit: &FileHashes) -> Arc<FileHashes> {
+pub fn combine_file_hashes(
+    eager: &FileHashes<OidHash>,
+    jit: &FileHashes<OidHash>,
+) -> Arc<FileHashes<OidHash>> {
     let mut combined = BTreeMap::new();
     for (path, hash) in &eager.0 {
         combined.insert(path.clone(), *hash);
@@ -970,7 +975,7 @@ pub fn combine_file_hashes(eager: &FileHashes, jit: &FileHashes) -> Arc<FileHash
 }
 
 impl TaskHashTracker {
-    pub fn new(input_expanded_hashes: HashMap<TaskId<'static>, Arc<FileHashes>>) -> Self {
+    pub fn new(input_expanded_hashes: HashMap<TaskId<'static>, Arc<FileHashes<OidHash>>>) -> Self {
         Self {
             state: Arc::new(RwLock::new(TaskHashTrackerState {
                 package_task_inputs_expanded_hashes: input_expanded_hashes,
@@ -1066,7 +1071,11 @@ impl TaskHashTracker {
         });
     }
 
-    pub fn insert_expanded_inputs(&self, task_id: TaskId<'static>, inputs: Arc<FileHashes>) {
+    pub fn insert_expanded_inputs(
+        &self,
+        task_id: TaskId<'static>,
+        inputs: Arc<FileHashes<OidHash>>,
+    ) {
         self.with_state_mut(|state| {
             state
                 .package_task_inputs_expanded_hashes
@@ -1084,7 +1093,7 @@ impl TaskHashTracker {
         });
     }
 
-    pub fn get_expanded_inputs(&self, task_id: &TaskId) -> Option<Arc<FileHashes>> {
+    pub fn get_expanded_inputs(&self, task_id: &TaskId) -> Option<Arc<FileHashes<OidHash>>> {
         self.with_state(|state| {
             state
                 .package_task_inputs_expanded_hashes
@@ -1295,7 +1304,7 @@ mod test {
         let task_id = TaskId::new("web", "build").into_owned();
         let other_task_id = TaskId::new("other", "build").into_owned();
         let definition = TaskDefinition::default();
-        let file_hash = FileHashes(Vec::new()).hash();
+        let file_hash = FileHashes::<OidHash>(Vec::new()).hash();
         let external_hashes = compute_external_deps_hashes(&graph).unwrap();
         let calculate = |enabled: bool, public_value: &str, unrelated_value: &str| {
             let config = HashConfig {
@@ -1428,7 +1437,7 @@ mod test {
             ),
             ("VERCEL_DEPLOYMENT_ID".to_string(), "dpl_123".to_string()),
         ]));
-        let file_hash = FileHashes(Vec::new()).hash();
+        let file_hash = FileHashes::<OidHash>(Vec::new()).hash();
 
         let project = |deferred: bool| {
             let config = HashConfig {
@@ -1519,7 +1528,7 @@ mod test {
             env: vec!["NEXT_PUBLIC_API_URL".to_string()],
             ..Default::default()
         };
-        let file_hash = FileHashes(Vec::new()).hash();
+        let file_hash = FileHashes::<OidHash>(Vec::new()).hash();
 
         let calculate = |api_url: &str, deferred: bool| {
             let config = HashConfig {
@@ -1739,7 +1748,7 @@ mod test {
         repository_root: &'a AbsoluteSystemPath,
     ) -> TaskHasher<'a> {
         let mut hashes = HashMap::new();
-        hashes.insert(task_id.clone(), FileHashes(Vec::new()).hash());
+        hashes.insert(task_id.clone(), FileHashes::<OidHash>(Vec::new()).hash());
         TaskHasher::new(
             PackageInputsHashes {
                 hashes,
@@ -2463,15 +2472,15 @@ mod test {
         let file_hashes = FileHashes(vec![
             (
                 RelativeUnixPathBuf::new("package.json").unwrap(),
-                turborepo_hash::OidHash::from_hex_str("def456def456def456def456def456def456def4"),
+                OidHash::from_hex_str("def456def456def456def456def456def456def4"),
             ),
             (
                 RelativeUnixPathBuf::new("src/index.ts").unwrap(),
-                turborepo_hash::OidHash::from_hex_str("abc123abc123abc123abc123abc123abc123abc1"),
+                OidHash::from_hex_str("abc123abc123abc123abc123abc123abc123abc1"),
             ),
             (
                 RelativeUnixPathBuf::new("src/utils/helper.ts").unwrap(),
-                turborepo_hash::OidHash::from_hex_str("0123456789abcdef0123456789abcdef01234567"),
+                OidHash::from_hex_str("0123456789abcdef0123456789abcdef01234567"),
             ),
         ]);
 
@@ -2525,19 +2534,19 @@ mod test {
         let file_hashes = FileHashes(vec![
             (
                 RelativeUnixPathBuf::new("a/first.ts").unwrap(),
-                turborepo_hash::OidHash::from_hex_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                OidHash::from_hex_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
             ),
             (
                 RelativeUnixPathBuf::new("a/second.ts").unwrap(),
-                turborepo_hash::OidHash::from_hex_str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+                OidHash::from_hex_str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
             ),
             (
                 RelativeUnixPathBuf::new("m/middle.ts").unwrap(),
-                turborepo_hash::OidHash::from_hex_str("cccccccccccccccccccccccccccccccccccccccc"),
+                OidHash::from_hex_str("cccccccccccccccccccccccccccccccccccccccc"),
             ),
             (
                 RelativeUnixPathBuf::new("z/last.ts").unwrap(),
-                turborepo_hash::OidHash::from_hex_str("dddddddddddddddddddddddddddddddddddddddd"),
+                OidHash::from_hex_str("dddddddddddddddddddddddddddddddddddddddd"),
             ),
         ]);
 

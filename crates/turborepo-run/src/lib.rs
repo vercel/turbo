@@ -794,22 +794,19 @@ impl Run {
             repo_root,
             scrollback_len,
             Some(interrupt),
-            terminal_sink.clone(),
+            terminal_sink,
         )?;
 
-        // The terminal sink is disabled while the TUI owns the screen.
-        // Whatever ends the render thread — normal shutdown, a render
-        // error, a panic — output must return to the stream sink
-        // immediately: a mid-run TUI death would otherwise leave the rest
-        // of the run executing in silence, with every task's output
-        // dropped. Task output must always have a live sink.
+        // The TUI thread owns the `ScreenGuard` on `terminal_sink`, so normal
+        // shutdown, render errors, and panics all drop the guard and restore
+        // streaming automatically. This task surfaces render errors and panics
+        // in tracing.
         let handle = tokio::spawn(async move {
             match handle.await {
                 Ok(Err(e)) => tracing::error!("error encountered rendering tui: {e}"),
                 Err(e) => tracing::error!("render thread panicked: {e}"),
                 Ok(Ok(())) => {}
             }
-            terminal_sink.enable();
         });
 
         Ok(Some((sender, handle)))
@@ -1936,6 +1933,19 @@ impl turborepo_query_api::QueryRun for Run {
         self.execution
             .engine
             .collect_task_dependencies(&task_ids)
+            .iter()
+            .map(query_task_id)
+            .collect()
+    }
+
+    fn collect_task_dependents(
+        &self,
+        task_ids: &HashSet<turborepo_query_api::QueryTaskId>,
+    ) -> HashSet<turborepo_query_api::QueryTaskId> {
+        let task_ids = task_ids.iter().map(engine_task_id).collect();
+        self.execution
+            .engine
+            .collect_task_dependents(&task_ids)
             .iter()
             .map(query_task_id)
             .collect()

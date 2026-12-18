@@ -7875,7 +7875,7 @@ dependencies = [
  "tokio",
  "tracing",
  "turborepo-api-client",
- "turborepo-types",
+ "turborepo-secret",
  "turborepo-vercel-api",
  "uuid",
 ]
@@ -7902,8 +7902,8 @@ dependencies = [
  "tracing",
  "turborepo-ai-agents",
  "turborepo-ci",
+ "turborepo-secret",
  "turborepo-tls",
- "turborepo-types",
  "turborepo-vercel-api",
  "turborepo-vercel-api-mock",
  "url",
@@ -7947,6 +7947,7 @@ dependencies = [
  "turborepo-api-client",
  "turborepo-dirs",
  "turborepo-json-rewrite",
+ "turborepo-secret",
  "turborepo-stdio",
  "turborepo-types",
  "turborepo-ui",
@@ -8026,7 +8027,7 @@ dependencies = [
  "turborepo-api-client",
  "turborepo-auth",
  "turborepo-log",
- "turborepo-types",
+ "turborepo-secret",
  "turborepo-vercel-api",
  "turborepo-vercel-api-mock",
  "windows-sys 0.59.0",
@@ -8113,6 +8114,7 @@ dependencies = [
  "turborepo-run",
  "turborepo-run-context",
  "turborepo-run-opts",
+ "turborepo-secret",
  "turborepo-setup",
  "turborepo-setup-catalog",
  "turborepo-shim",
@@ -8157,6 +8159,7 @@ dependencies = [
  "turborepo-otel",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-secret",
  "turborepo-stdio",
  "turborepo-turbo-json",
  "turborepo-types",
@@ -8358,19 +8361,6 @@ dependencies = [
  "serde_json",
  "test-case",
  "turborepo-repository",
-]
-
-[[package]]
-name = "turborepo-fs"
-version = "0.1.0"
-dependencies = [
- "fs-err",
- "ignore",
- "rayon",
- "tempfile",
- "test-case",
- "thiserror 2.0.18",
- "turbopath",
 ]
 
 [[package]]
@@ -8605,7 +8595,7 @@ dependencies = [
  "tonic",
  "tracing",
  "turborepo-api-client",
- "turborepo-types",
+ "turborepo-secret",
 ]
 
 [[package]]
@@ -8679,11 +8669,15 @@ dependencies = [
 name = "turborepo-prune"
 version = "0.1.0"
 dependencies = [
+ "fs-err",
  "globwalk",
+ "ignore",
  "libc",
  "miette",
+ "rayon",
  "serde_json",
  "tempfile",
+ "test-case",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -8691,7 +8685,6 @@ dependencies = [
  "turborepo-config",
  "turborepo-engine",
  "turborepo-errors",
- "turborepo-fs",
  "turborepo-lockfiles",
  "turborepo-microfrontends-config",
  "turborepo-package-watcher",
@@ -8852,6 +8845,7 @@ dependencies = [
  "turborepo-run-summary",
  "turborepo-scm",
  "turborepo-scope",
+ "turborepo-secret",
  "turborepo-setup",
  "turborepo-shim",
  "turborepo-signals",
@@ -8926,6 +8920,7 @@ dependencies = [
  "turborepo-ci",
  "turborepo-config",
  "turborepo-log",
+ "turborepo-secret",
  "turborepo-task-executor",
  "turborepo-task-graph",
  "turborepo-task-hash",
@@ -8962,6 +8957,7 @@ dependencies = [
  "turborepo-rayon-compat",
  "turborepo-repository",
  "turborepo-scm",
+ "turborepo-secret",
  "turborepo-stdio",
  "turborepo-task-id",
  "turborepo-types",
@@ -9033,6 +9029,15 @@ dependencies = [
  "turborepo-scm",
  "turborepo-types",
  "wax",
+]
+
+[[package]]
+name = "turborepo-secret"
+version = "0.1.0"
+dependencies = [
+ "secrecy",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -9643,13 +9648,13 @@ dependencies = [
  "biome_deserialize_macros",
  "globwalk",
  "schemars",
- "secrecy",
  "serde",
  "serde_json",
  "sha2 0.10.8",
  "ts-rs",
  "turbopath",
  "turborepo-errors",
+ "turborepo-secret",
  "turborepo-task-id",
  "wax",
 ]
@@ -9706,7 +9711,7 @@ dependencies = [
  "serde",
  "serde_json",
  "test-case",
- "turborepo-types",
+ "turborepo-secret",
  "url",
 ]
 

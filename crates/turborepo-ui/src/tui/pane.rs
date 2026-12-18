@@ -16,7 +16,7 @@ const HAS_SELECTION: &str = "c - Copy to clipboard | Click to unselect";
 const SCROLL_LOGS: &str = "u/d - Scroll logs";
 const PAGE_LOGS: &str = "U/D - Page logs";
 const JUMP_IN_LOGS: &str = "t/b - Jump to top/bottom";
-const TASK_LIST_HIDDEN: &str = "h - Show task list";
+const TASK_LIST_HIDDEN: &str = "Shift+h - Show task list";
 
 pub struct TerminalPane<'a, W> {
     terminal_output: &'a mut TerminalOutput<W>,
@@ -143,6 +143,54 @@ impl<W> TerminalPane<'_, W> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::tui::{
+        event::{Event, StreamScope},
+        input::bound_hint_events,
+    };
+
+    const FOOTER_HINTS: &[&str] = &[
+        EXIT_INTERACTIVE_HINT,
+        ENTER_INTERACTIVE_HINT,
+        HAS_SELECTION,
+        SCROLL_LOGS,
+        PAGE_LOGS,
+        JUMP_IN_LOGS,
+        TASK_LIST_HIDDEN,
+    ];
+
+    #[test]
+    fn test_footer_hints_name_bound_keys() {
+        for hint in FOOTER_HINTS {
+            assert!(!bound_hint_events(hint).is_empty());
+        }
+    }
+
+    #[test]
+    fn test_task_list_hint_matches_sidebar_binding() {
+        let events = bound_hint_events(TASK_LIST_HIDDEN);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(events[0], Event::ToggleSidebar));
+
+        let stream = bound_hint_events("h - Show selected task logs");
+        assert!(matches!(
+            stream[0],
+            Event::ToggleStream {
+                scope: StreamScope::SelectedTask
+            }
+        ));
+    }
+
+    #[test]
+    fn test_footer_hidden_task_list_hint() {
+        let mut term: TerminalOutput<Vec<u8>> =
+            TerminalOutput::new(16, 16, None, 2048).expect("terminal output");
+        let pane = TerminalPane::new(&mut term, "foo", &LayoutSections::TaskList, false, false);
+        assert_eq!(
+            String::from(pane.footer()),
+            "   u/d - Scroll logs   U/D - Page logs   t/b - Jump to top/bottom   Shift+h - Show \
+             task list"
+        );
+    }
 
     #[test]
     fn test_footer_interactive() {

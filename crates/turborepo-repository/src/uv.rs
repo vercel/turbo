@@ -58,6 +58,10 @@ use crate::{
     package_json::PackageJson,
     prune_knowledge::{PruneDomain, PrunePlan},
     relationships::{DependencyKind, Relationship},
+    task_contracts::{
+        CommandMapTarget, DependencySourceInputs, PrunePackageMode, ScopeTaskContract,
+        TaskContract, TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
+    },
     toolchain::{
         self, DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
         DiscoveredPackageScope, DiscoveredPackageScopes, DiscoveredPackages, RepositoryContributor,
@@ -2179,19 +2183,39 @@ impl UvTaskContract {
         }
     }
 
+    pub(crate) fn into_scope_contract(self) -> ScopeTaskContract {
+        let mut environment_vars = HASHED_ENV_VARS.to_vec();
+        environment_vars.extend(PROJECTED_ONLY_ENV_VARS);
+        ScopeTaskContract::dynamic(
+            ToolchainId::PYTHON,
+            Some(TaskEnvironmentRequirement::new(
+                TaskEnvironmentDomain::new("uv-task-io"),
+                environment_vars,
+            )),
+            Arc::new(self),
+        )
+        .with_command_map_target(CommandMapTarget::Python)
+        .with_entrypoint_domain(TaskEntrypointDomain::new("uv"))
+        .with_prune_package_mode(PrunePackageMode::NativeDomain(
+            crate::prune_knowledge::PYTHON_PRUNE_DOMAIN.clone(),
+        ))
+    }
+}
+
+impl TaskContract for UvTaskContract {
     /// Classifies Python package sources for dependent derived-input
     /// closures. Workspace aggregates have no package source directory to
     /// include.
-    pub(crate) fn dependency_source_inputs(&self) -> crate::task_contracts::DependencySourceInputs {
+    fn dependency_source_inputs(&self) -> DependencySourceInputs {
         match self.kind {
             UvPackageKind::Package | UvPackageKind::VirtualPackage => {
-                crate::task_contracts::DependencySourceInputs::Include
+                DependencySourceInputs::Include
             }
-            UvPackageKind::Workspace => crate::task_contracts::DependencySourceInputs::Exclude,
+            UvPackageKind::Workspace => DependencySourceInputs::Exclude,
         }
     }
 
-    pub(crate) fn derived_task_io(
+    fn derived_task_io(
         &self,
         package: &crate::package_graph::PackageTaskContext<'_>,
         task: &str,
@@ -2231,11 +2255,18 @@ impl UvTaskContract {
                 if wants_automatic_inputs {
                     io.package_default_inputs = Some(true);
                     if task == "test" || task == "check" || task.starts_with("check:") {
+                        let mut unknown = false;
                         let mut globs: Vec<String> = dependencies
                             .iter()
                             .filter(|dependency| {
-                                dependency.task_contract().dependency_source_inputs()
-                                    == crate::task_contracts::DependencySourceInputs::Include
+                                match dependency.task_contract().dependency_source_inputs() {
+                                    DependencySourceInputs::Include => true,
+                                    DependencySourceInputs::Exclude => false,
+                                    DependencySourceInputs::Unknown => {
+                                        unknown = true;
+                                        false
+                                    }
+                                }
                             })
                             .flat_map(|dependency| {
                                 let directory = join_prefix(
@@ -2253,6 +2284,12 @@ impl UvTaskContract {
                         globs.sort();
                         globs.dedup();
                         io.input_globs.extend(globs);
+                        if unknown {
+                            io.input_safety = toolchain::DerivedInputSafety::Untracked;
+                            io.cache_reason.get_or_insert_with(|| {
+                                "a Python dependency has unclassified source inputs".to_string()
+                            });
+                        }
                     }
                 }
                 if task_class == UvTaskClass::Build {
@@ -3513,9 +3550,7 @@ fn assemble_uv_contribution(
             )
             .with_native_relationships(package.relationships)
             .with_native_tasks(native_tasks)
-            .with_task_contract(crate::task_contracts::ScopeTaskContract::python(
-                task_contract,
-            )),
+            .with_task_contract(task_contract.into_scope_contract()),
         );
     }
 
@@ -3556,9 +3591,7 @@ fn assemble_uv_contribution(
         )
         .with_native_relationships(workspace_relationships)
         .with_native_tasks(workspace_native_tasks)
-        .with_task_contract(crate::task_contracts::ScopeTaskContract::python(
-            workspace_task_contract,
-        )),
+        .with_task_contract(workspace_task_contract.into_scope_contract()),
     );
 
     let members = resolutions
@@ -5756,9 +5789,7 @@ version = "0.1.0"
             PackageTaskContextKind::Package,
             None,
             None,
-            Some(crate::task_contracts::ScopeTaskContract::python(
-                UvTaskContract::new(UvPackageKind::Package, "lib"),
-            )),
+            Some(UvTaskContract::new(UvPackageKind::Package, "lib").into_scope_contract()),
         );
         let environment = toolchain::TaskIOEnvironment::default();
         let context = toolchain::TaskIOContext {
@@ -5801,6 +5832,85 @@ version = "0.1.0"
             .derived_task_io(&package, "check", "../..", &[], true, &context)
             .unwrap();
         assert_eq!(io.input_safety, toolchain::DerivedInputSafety::Untracked);
+    }
+
+    #[test]
+    fn uv_derived_io_fails_closed_on_unknown_dependency_source_inputs() {
+        let root =
+            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
+        let package = PackageTaskContext::new_for_test(
+            PackageName::from("app"),
+            &root,
+            turbopath::AnchoredSystemPath::new("apps/app").unwrap(),
+            PackageTaskContextKind::Package,
+            None,
+        );
+        let unknown_dependency = PackageTaskContext::new_for_test_with_native_tasks(
+            PackageName::from("unclassified"),
+            &root,
+            turbopath::AnchoredSystemPath::new("packages/unclassified").unwrap(),
+            PackageTaskContextKind::Package,
+            None,
+            None,
+            Some(ScopeTaskContract::empty()),
+        );
+        let excluded_dependency = PackageTaskContext::new_for_test_with_native_tasks(
+            PackageName::from("js-lib"),
+            &root,
+            turbopath::AnchoredSystemPath::new("packages/js-lib").unwrap(),
+            PackageTaskContextKind::Package,
+            None,
+            None,
+            Some(ScopeTaskContract::javascript()),
+        );
+        let environment = toolchain::TaskIOEnvironment::default();
+        let context = toolchain::TaskIOContext {
+            task_args: None,
+            environment: &environment,
+        };
+
+        let unknown_io = UvTaskContract::new(UvPackageKind::VirtualPackage, "app")
+            .derived_task_io(
+                &package,
+                "test",
+                "../..",
+                &[unknown_dependency],
+                true,
+                &context,
+            )
+            .unwrap();
+        assert_eq!(
+            unknown_io.input_safety,
+            toolchain::DerivedInputSafety::Untracked
+        );
+        assert!(unknown_io.cache_reason.is_some());
+        assert!(
+            !unknown_io
+                .input_globs
+                .iter()
+                .any(|glob| glob.contains("unclassified"))
+        );
+
+        let excluded_io = UvTaskContract::new(UvPackageKind::VirtualPackage, "app")
+            .derived_task_io(
+                &package,
+                "test",
+                "../..",
+                &[excluded_dependency],
+                true,
+                &context,
+            )
+            .unwrap();
+        assert_eq!(
+            excluded_io.input_safety,
+            toolchain::DerivedInputSafety::Tracked
+        );
+        assert!(
+            !excluded_io
+                .input_globs
+                .iter()
+                .any(|glob| glob.contains("js-lib"))
+        );
     }
 
     #[test]
@@ -6023,9 +6133,7 @@ version = "0.1.0"
             PackageTaskContextKind::Package,
             None,
             None,
-            Some(crate::task_contracts::ScopeTaskContract::python(
-                UvTaskContract::new(UvPackageKind::Package, "lib"),
-            )),
+            Some(UvTaskContract::new(UvPackageKind::Package, "lib").into_scope_contract()),
         );
         let environment = toolchain::TaskIOEnvironment::default();
         let context = toolchain::TaskIOContext {

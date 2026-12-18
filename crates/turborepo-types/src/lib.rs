@@ -13,16 +13,12 @@
 //! - [`RunOptsInfo`]: Provides access to run options
 //! - [`HashTrackerInfo`]: Provides access to task hash information
 
-mod credential;
-pub use credential::Credential;
-pub mod secret;
 pub mod task_input_matching;
 use std::{fmt, str::FromStr, sync::Arc};
 
 use biome_deserialize_macros::Deserializable;
 use globwalk::{GlobError, ValidatedGlob};
 use schemars::JsonSchema;
-pub use secret::SecretString;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
@@ -30,6 +26,7 @@ use turbopath::{
     AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf, RelativeUnixPathBuf,
 };
 use turborepo_errors::Spanned;
+use turborepo_secret::Credential;
 use turborepo_task_id::{TaskId, TaskName};
 
 /// Configuration file names.

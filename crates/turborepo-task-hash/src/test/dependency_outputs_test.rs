@@ -10,7 +10,7 @@ fn dependency_output_hashes(
     repo_root: &AbsoluteSystemPathBuf,
     graph: &PackageGraph,
     packages: &[&str],
-) -> Arc<FileHashes> {
+) -> Arc<FileHashes<OidHash>> {
     let scm = SCM::new(repo_root);
     let mut combined = BTreeMap::new();
     for package in packages {
@@ -42,7 +42,7 @@ fn dependency_output_hashes(
 fn consumer_hash_with_outputs(
     repo_root: &AbsoluteSystemPathBuf,
     graph: &PackageGraph,
-    dependency_outputs: Arc<FileHashes>,
+    dependency_outputs: Arc<FileHashes<OidHash>>,
     producers: &[(&TaskId<'static>, &str)],
 ) -> String {
     let consumer = TaskId::new("app", "build").into_owned();

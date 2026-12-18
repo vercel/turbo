@@ -14,7 +14,7 @@ use tracing::warn;
 use turborepo_api_client::{CacheClient, Client};
 use turborepo_gitignore::ensure_turbo_is_gitignored;
 use turborepo_json_rewrite::{RewriteError, set_path, unset_path};
-use turborepo_types::Credential;
+use turborepo_secret::Credential;
 #[cfg(not(test))]
 use turborepo_ui::CYAN;
 use turborepo_ui::{BOLD, DialoguerTheme, GREY};
@@ -522,7 +522,7 @@ mod test {
     /// unchanged after a single attempt.
     #[tokio::test]
     async fn test_link_returns_a_rejected_token_unchanged_without_a_replacement() {
-        let mut token = turborepo_types::Credential::from("expired-token");
+        let mut token = turborepo_secret::Credential::from("expired-token");
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let operation_attempts = attempts.clone();
 
@@ -545,7 +545,7 @@ mod test {
     /// failure back unchanged.
     #[tokio::test]
     async fn test_link_does_not_recover_after_an_unavailable_response() {
-        let mut token = turborepo_types::Credential::from("expired-token");
+        let mut token = turborepo_secret::Credential::from("expired-token");
         let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let operation_attempts = attempts.clone();
 

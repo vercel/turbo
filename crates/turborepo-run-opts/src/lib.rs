@@ -843,7 +843,7 @@ mod test {
 
     #[test]
     fn resolved_api_options_preserve_credential_restriction() {
-        use turborepo_types::Credential;
+        use turborepo_secret::Credential;
         let tempdir = TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
         for credential in [

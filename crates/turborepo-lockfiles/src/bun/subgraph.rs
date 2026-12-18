@@ -667,13 +667,20 @@ impl BunLockfile {
                 .or_insert_with(|| PackageKey::parse(key).parent())
                 .clone()
         };
-        // The package name of a non-workspace ident, `None` for workspaces.
-        let mut non_workspace_name = |ident: &str| -> Option<String> {
+        // The top-level package name of a non-workspace ident, or `None` for
+        // workspaces and malformed names that are not valid top-level keys.
+        let mut promotable_name = |ident: &str| -> Option<String> {
             ident_names
                 .entry(ident.to_string())
                 .or_insert_with(|| {
                     let ident = PackageIdent::parse(ident);
-                    (!ident.is_workspace()).then(|| ident.name().to_string())
+                    if ident.is_workspace() {
+                        return None;
+                    }
+                    let name = ident.name();
+                    PackageKey::parse(name)
+                        .is_top_level()
+                        .then(|| name.to_string())
                 })
                 .clone()
         };
@@ -684,7 +691,7 @@ impl BunLockfile {
         let mut top_level_pkg_names: HashMap<String, usize> = HashMap::new();
         for (key, entry) in &pruned_data.packages {
             if parent_of(key).is_none()
-                && let Some(name) = non_workspace_name(&entry.ident)
+                && let Some(name) = promotable_name(&entry.ident)
             {
                 *top_level_pkg_names.entry(name).or_default() += 1;
             }
@@ -710,10 +717,10 @@ impl BunLockfile {
                     continue;
                 }
 
-                let Some(pkg_name) = non_workspace_name(&entry.ident) else {
+                let Some(pkg_name) = promotable_name(&entry.ident) else {
                     continue;
                 };
-                if patched_pkg_names.contains(&pkg_name) {
+                if pkg_name == *key || patched_pkg_names.contains(&pkg_name) {
                     continue;
                 }
                 if !top_level_pkg_names.contains_key(&pkg_name) {
@@ -742,15 +749,15 @@ impl BunLockfile {
             for (old, new) in renames {
                 if let Some(entry) = pruned_data.packages.remove(&old) {
                     if parent_of(&old).is_none()
-                        && let Some(name) = non_workspace_name(&entry.ident)
+                        && let Some(name) = promotable_name(&entry.ident)
                     {
                         remove_top_level_name(&mut top_level_pkg_names, &name);
                     }
                     let new_is_top_level = parent_of(&new).is_none();
-                    let added_name = non_workspace_name(&entry.ident);
+                    let added_name = promotable_name(&entry.ident);
                     if let Some(replaced) = pruned_data.packages.insert(new, entry)
                         && new_is_top_level
-                        && let Some(name) = non_workspace_name(&replaced.ident)
+                        && let Some(name) = promotable_name(&replaced.ident)
                     {
                         remove_top_level_name(&mut top_level_pkg_names, &name);
                     }
@@ -810,7 +817,10 @@ impl BunLockfile {
                 }
                 let ident = PackageIdent::parse(&entry.ident);
                 let pkg_name = ident.name();
-                if key != pkg_name && !top_level_pkg_names.contains(pkg_name) {
+                if key != pkg_name
+                    && PackageKey::parse(pkg_name).is_top_level()
+                    && !top_level_pkg_names.contains(pkg_name)
+                {
                     renames.push((key.clone(), pkg_name.to_string()));
                 }
             }
