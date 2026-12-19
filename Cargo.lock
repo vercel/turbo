@@ -8205,6 +8205,7 @@ dependencies = [
  "tracing",
  "tracing-test",
  "turbopath",
+ "turborepo-dirs",
  "turborepo-filewatch",
  "turborepo-repository",
  "turborepo-scm",
@@ -8404,6 +8405,8 @@ dependencies = [
  "serde_json",
  "test-case",
  "turbopath",
+ "turborepo-lockfile-hash",
+ "turborepo-lockfiles",
  "turborepo-types",
  "xxhash-rust",
 ]
