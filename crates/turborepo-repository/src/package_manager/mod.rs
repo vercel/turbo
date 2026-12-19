@@ -1231,7 +1231,7 @@ impl PackageManager {
         }
     }
 
-    #[tracing::instrument(skip(self, root_package_json))]
+    #[tracing::instrument(skip(self, root_package_json, repo_files))]
     pub fn read_lockfile(
         &self,
         root_path: &AbsoluteSystemPath,

@@ -10,7 +10,7 @@
 //! host (the daemon, the language server) starts each request without the
 //! previous request's parses.
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use turbopath::AbsoluteSystemPath;
 
@@ -22,10 +22,19 @@ use crate::{
     workspaces::{self, WorkspaceGlobs, WorkspaceGlobsCache},
 };
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct RepoFiles {
     workspace_globs: Arc<WorkspaceGlobsCache>,
     pnpm_workspace: Arc<PnpmWorkspaceCache>,
+}
+
+impl fmt::Debug for RepoFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Cached repository files (such as `pnpm-workspace.yaml`) may contain
+        // raw file contents including credentials; never format them into logs
+        // or traces.
+        f.debug_struct("RepoFiles").finish_non_exhaustive()
+    }
 }
 
 impl RepoFiles {
@@ -101,5 +110,20 @@ mod tests {
             .unwrap();
         assert_eq!(changed.packages, vec!["libs/*"]);
         assert!(!Arc::ptr_eq(&first, &changed));
+    }
+
+    #[test]
+    fn debug_does_not_leak_cached_file_contents() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = AbsoluteSystemPath::from_std_path(temp.path()).unwrap();
+        let path = root.join_component("pnpm-workspace.yaml");
+        path.create_with_contents("packages:\n  - \"apps/*\"\n# secret-registry-token\n")
+            .unwrap();
+        let repo_files = RepoFiles::new();
+        let _ = repo_files
+            .pnpm_workspace(root, "pnpm-workspace.yaml")
+            .unwrap();
+        let formatted = format!("{repo_files:?}");
+        assert!(!formatted.contains("secret-registry-token"), "{formatted}");
     }
 }
