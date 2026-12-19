@@ -432,44 +432,6 @@ impl RunOpts {
     }
 }
 
-impl turborepo_task_graph::TaskGraphRunOpts for RunOpts {
-    fn task_args(&self) -> TaskArgs<'_> {
-        self.task_args()
-    }
-
-    fn concurrency(&self) -> u32 {
-        self.concurrency
-    }
-
-    fn env_mode(&self) -> EnvMode {
-        self.env_mode
-    }
-
-    fn continue_on_error(&self) -> ContinueMode {
-        self.continue_on_error
-    }
-
-    fn log_order(&self) -> ResolvedLogOrder {
-        self.log_order
-    }
-
-    fn log_prefix(&self) -> ResolvedLogPrefix {
-        self.log_prefix
-    }
-
-    fn single_package(&self) -> bool {
-        self.single_package
-    }
-
-    fn is_github_actions(&self) -> bool {
-        self.is_github_actions
-    }
-
-    fn ui_mode(&self) -> UIMode {
-        self.ui_mode
-    }
-}
-
 impl<'a> From<OptsInputs<'a>> for RepoOpts {
     fn from(inputs: OptsInputs<'a>) -> Self {
         let root_turbo_json_path = inputs
@@ -741,24 +703,21 @@ impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
     }
 }
 
-impl RunOpts {
-    pub fn should_redirect_stderr_to_stdout(&self) -> bool {
-        // If we're running on GitHub Actions, force everything to stdout
-        // so as not to have out-of-order log lines
-        matches!(self.log_order, ResolvedLogOrder::Grouped) && self.is_github_actions
+// Implement RunOptsInfo for RunOpts to allow use with turborepo-run-summary
+impl turborepo_types::RunOptsHashInfo for RunOpts {
+    fn framework_inference(&self) -> bool {
+        self.framework_inference
     }
 
-    pub fn hash_config(&self) -> turborepo_task_hash::HashConfig {
-        turborepo_task_hash::HashConfig {
-            framework_inference: self.framework_inference,
-            single_package: self.single_package,
-            env_mode: self.env_mode,
-            pass_through_args: self.pass_through_args.clone(),
-        }
+    fn single_package(&self) -> bool {
+        self.single_package
+    }
+
+    fn pass_through_args(&self) -> &[String] {
+        &self.pass_through_args
     }
 }
 
-// Implement RunOptsInfo for RunOpts to allow use with turborepo-run-summary
 impl RunOptsInfo for RunOpts {
     fn dry_run(&self) -> Option<DryRunMode> {
         self.dry_run
@@ -789,24 +748,6 @@ impl<'a> From<OptsInputs<'a>> for TuiOpts {
     fn from(inputs: OptsInputs) -> Self {
         TuiOpts {
             scrollback_length: inputs.config.tui_scrollback_length(),
-        }
-    }
-}
-
-// Convert RunOpts to ExecutorConfig for use with the generic task executor
-impl From<&RunOpts> for turborepo_task_executor::ExecutorConfig {
-    fn from(opts: &RunOpts) -> Self {
-        Self {
-            env_mode: opts.env_mode,
-            log_order: opts.log_order,
-            log_prefix: opts.log_prefix,
-            single_package: opts.single_package,
-            is_github_actions: opts.is_github_actions,
-            concurrency: opts.concurrency,
-            ui_mode: opts.ui_mode,
-            continue_on_error: opts.continue_on_error,
-            redirect_stderr_to_stdout: opts.should_redirect_stderr_to_stdout(),
-            framework_inference: opts.framework_inference,
         }
     }
 }
@@ -1413,54 +1354,5 @@ mod test {
         );
 
         Ok(())
-    }
-
-    #[test]
-    fn run_opts_hash_config_maps_resolved_hashing_fields() {
-        let mut run_opts = RunOpts {
-            tasks: vec!["build".to_string()],
-            concurrency: 4,
-            parallel: false,
-            env_mode: EnvMode::Loose,
-            cache_dir: camino::Utf8PathBuf::from(".turbo/cache"),
-            is_shared_worktree_cache: false,
-            framework_inference: false,
-            profile: None,
-            continue_on_error: ContinueMode::Never,
-            pass_through_args: vec!["--flag".to_string(), "value".to_string()],
-            only: false,
-            dry_run: None,
-            graph: None,
-            daemon: None,
-            single_package: false,
-            log_prefix: ResolvedLogPrefix::Task,
-            log_order: ResolvedLogOrder::Stream,
-            summarize: false,
-            is_github_actions: false,
-            ui_mode: UIMode::Stream,
-        };
-
-        assert_eq!(
-            run_opts.hash_config(),
-            turborepo_task_hash::HashConfig {
-                framework_inference: false,
-                single_package: false,
-                env_mode: EnvMode::Loose,
-                pass_through_args: vec!["--flag".to_string(), "value".to_string()],
-            }
-        );
-
-        run_opts.single_package = true;
-        run_opts.framework_inference = true;
-        run_opts.env_mode = EnvMode::Strict;
-        assert_eq!(
-            run_opts.hash_config(),
-            turborepo_task_hash::HashConfig {
-                framework_inference: true,
-                single_package: true,
-                env_mode: EnvMode::Strict,
-                pass_through_args: vec!["--flag".to_string(), "value".to_string()],
-            }
-        );
     }
 }
