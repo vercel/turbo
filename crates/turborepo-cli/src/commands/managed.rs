@@ -135,6 +135,7 @@ pub(crate) fn select_tools(
         base.opts.repo_opts.root_turbo_json_path.as_std_path(),
         true,
         None,
+        &base.env,
         context,
     )
     .map_err(turborepo_run::Error::ManagedTools)
@@ -158,9 +159,16 @@ impl ManagedTools {
         store: Option<&Path>,
         context: impl FnOnce() -> Result<ExecutionContext, String>,
     ) -> Result<Option<Arc<ManagedRun>>, String> {
-        Self::inspect_tools(root, config, enabled, store, context)?
-            .map(Self::into_run)
-            .transpose()
+        Self::inspect_tools(
+            root,
+            config,
+            enabled,
+            store,
+            &crate::Env::capture(),
+            context,
+        )?
+        .map(Self::into_run)
+        .transpose()
     }
 
     /// A root turbo.lock, or without one this clone's `turbo setup --no-lock`
@@ -172,6 +180,7 @@ impl ManagedTools {
         config: &Path,
         enabled: bool,
         store: Option<&Path>,
+        env: &crate::Env,
         context: impl FnOnce() -> Result<ExecutionContext, String>,
     ) -> Result<Option<Arc<Self>>, String> {
         // A lock alone must never change unconfigured-repository behavior.
@@ -206,7 +215,7 @@ impl ManagedTools {
                 "managed run requires a root turbo.json or turbo.jsonc; run turbo setup".into(),
             );
         }
-        let ci = turborepo_ci::is_ci();
+        let ci = env.ci();
         let explain = |e: authorization::Error| guidance(&e, ci, clone_local);
         let authorization = if clone_local {
             Authorization::inspect_clone_local(&canonical, store, context()?)

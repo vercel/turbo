@@ -15,6 +15,7 @@ mod cli;
 mod commands;
 mod config;
 pub mod devtools;
+mod env;
 #[cfg(feature = "heap-dhat")]
 mod heap_profile;
 mod invocation;
@@ -38,7 +39,7 @@ pub use turborepo_daemon::{
 };
 pub use turborepo_query_api::QueryServer;
 
-pub use crate::{cli::Args, panic_handler::panic_handler};
+pub use crate::{cli::Args, env::Env, panic_handler::panic_handler};
 
 #[cfg(feature = "heap-dhat")]
 pub fn finish_heap_profile() {
@@ -83,7 +84,11 @@ pub fn main(
         ));
     }
     raise_open_file_limit();
-    shim::run(query_server, invocation::Invocation::scan(&args))
+    shim::run(
+        query_server,
+        &Env::capture(),
+        invocation::Invocation::scan(&args),
+    )
 }
 
 /// Raise the process's soft `RLIMIT_NOFILE` to its hard limit.

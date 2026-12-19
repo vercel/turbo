@@ -116,10 +116,6 @@ pub struct GlobalHashable<'a> {
     pub global_configuration: bool,
 }
 
-pub struct LockFilePackages(pub Vec<turborepo_lockfiles::Package>);
-
-pub struct LockFilePackagesRef<'a>(pub Vec<&'a turborepo_lockfiles::Package>);
-
 /// File hashes keyed by their repository-relative path.
 ///
 /// The hash type is a parameter because this crate only writes each hash out as
@@ -139,7 +135,6 @@ pub enum Error {
     ReadTaskOutputs(capnp::Error),
     SetTaskOutputs(capnp::Error),
     SerializeExperimentalCi(serde_json::Error),
-    Lockfile(turborepo_lockfile_hash::Error),
 }
 
 impl fmt::Display for Error {
@@ -158,7 +153,6 @@ impl fmt::Display for Error {
             Self::SerializeExperimentalCi(err) => {
                 write!(f, "unable to serialize experimentalCI configuration: {err}")
             }
-            Self::Lockfile(err) => write!(f, "unable to hash lockfile packages: {err}"),
         }
     }
 }
@@ -171,7 +165,6 @@ impl std::error::Error for Error {
             | Self::ReadTaskOutputs(err)
             | Self::SetTaskOutputs(err) => Some(err),
             Self::SerializeExperimentalCi(err) => Some(err),
-            Self::Lockfile(err) => Some(err),
         }
     }
 }
@@ -227,30 +220,6 @@ impl From<HashableTaskOutputs> for Builder<HeapAllocator> {
         }
 
         message.into_inner()
-    }
-}
-
-impl HashableMessage for LockFilePackages {
-    fn into_builder(self) -> Result<Builder<HeapAllocator>, Error> {
-        let LockFilePackages(packages) = self;
-        turborepo_lockfile_hash::canonical_builder(
-            packages
-                .iter()
-                .map(|package| (package.key.as_str(), package.version.as_str())),
-        )
-        .map_err(Error::Lockfile)
-    }
-}
-
-impl HashableMessage for LockFilePackagesRef<'_> {
-    fn into_builder(self) -> Result<Builder<HeapAllocator>, Error> {
-        let LockFilePackagesRef(packages) = self;
-        turborepo_lockfile_hash::canonical_builder(
-            packages
-                .into_iter()
-                .map(|package| (package.key.as_str(), package.version.as_str())),
-        )
-        .map_err(Error::Lockfile)
     }
 }
 
@@ -510,12 +479,9 @@ mod test {
     use std::sync::Arc;
 
     use test_case::test_case;
-    use turborepo_lockfiles::Package;
     use turborepo_types::{EnvMode, ExperimentalCIConfig, TaskOutputs};
 
-    use super::{
-        FileHashes, GlobalHashable, LockFilePackages, LockFilePackagesRef, TaskHashable, TurboHash,
-    };
+    use super::{FileHashes, GlobalHashable, TaskHashable, TurboHash};
 
     #[test]
     fn task_hashable() {
@@ -763,44 +729,6 @@ mod test {
         );
     }
 
-    #[test_case(vec![], "459c029558afe716" ; "empty")]
-    #[test_case(vec![Package {
-        key: "key".to_string(),
-        version: "version".to_string(),
-    }], "1b266409f3ae154e" ; "non-empty")]
-    #[test_case(vec![Package {
-        key: "key".to_string(),
-        version: "".to_string(),
-    }], "bde280722f61644a" ; "empty version")]
-    #[test_case(vec![Package {
-        key: "key".to_string(),
-        version: "version".to_string(),
-    }, Package {
-        key: "zey".to_string(),
-        version: "version".to_string(),
-    }], "6c0185544234b6dc" ; "multiple in-order")]
-    #[test_case(vec![Package {
-        key: "zey".to_string(),
-        version: "version".to_string(),
-    }, Package {
-        key: "key".to_string(),
-        version: "version".to_string(),
-    }], "26a67c9beeb0d16f" ; "care about order")]
-    fn lock_file_packages(vec: Vec<Package>, expected: &str) {
-        let packages = LockFilePackages(vec);
-        assert_eq!(packages.hash(), expected);
-    }
-
-    #[test]
-    fn long_lock_file_packages() {
-        let packages = (0..100).map(|i| Package {
-            key: format!("key{}", i),
-            version: format!("version{}", i),
-        });
-
-        lock_file_packages(packages.collect(), "4fd770c37194168e");
-    }
-
     fn sorted_file_hashes(pairs: Vec<(&'static str, &'static str)>) -> FileHashes<&'static str> {
         let mut v: Vec<(turbopath::RelativeUnixPathBuf, &'static str)> = pairs
             .into_iter()
@@ -857,43 +785,6 @@ mod test {
         let ref_hash = (&file_hashes).hash();
         let owned_hash = file_hashes.hash();
         assert_eq!(ref_hash, owned_hash);
-    }
-
-    #[test_case(vec![], "459c029558afe716" ; "empty")]
-    #[test_case(vec![Package {
-        key: "key".to_string(),
-        version: "version".to_string(),
-    }], "1b266409f3ae154e" ; "non-empty")]
-    #[test_case(vec![Package {
-        key: "key".to_string(),
-        version: "version".to_string(),
-    }, Package {
-        key: "zey".to_string(),
-        version: "version".to_string(),
-    }], "6c0185544234b6dc" ; "multiple in-order")]
-    fn lock_file_packages_ref(vec: Vec<Package>, expected: &str) {
-        // Verify LockFilePackagesRef produces the same hash as LockFilePackages
-        let refs: Vec<&Package> = vec.iter().collect();
-        let ref_hash = LockFilePackagesRef(refs).hash();
-        let owned_hash = LockFilePackages(vec).hash();
-        assert_eq!(ref_hash, owned_hash);
-        assert_eq!(ref_hash, expected);
-    }
-
-    #[test]
-    fn long_lock_file_packages_ref() {
-        let packages: Vec<Package> = (0..100)
-            .map(|i| Package {
-                key: format!("key{}", i),
-                version: format!("version{}", i),
-            })
-            .collect();
-
-        let refs: Vec<&Package> = packages.iter().collect();
-        let ref_hash = LockFilePackagesRef(refs).hash();
-        let owned_hash = LockFilePackages(packages).hash();
-        assert_eq!(ref_hash, owned_hash);
-        assert_eq!(ref_hash, "4fd770c37194168e");
     }
 
     // Regression: FileHashes constructed from a pre-sorted Vec must produce

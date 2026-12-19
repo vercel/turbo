@@ -13,7 +13,7 @@ use turbopath::{
 };
 use turborepo_analytics::{AnalyticsHandle, start_analytics};
 use turborepo_api_client::{APIAuth, APIClient, CacheClient, SharedHttpClient};
-use turborepo_cache::{AsyncCache, CacheScmState, LazyScmState};
+use turborepo_cache::AsyncCache;
 use turborepo_engine::{Built, Engine, EngineBuilder, task_has_command, task_participates};
 use turborepo_env::EnvironmentVariableMap;
 use turborepo_errors::Spanned;
@@ -28,7 +28,7 @@ use turborepo_repository::{
 use turborepo_run_context::RepoContext;
 use turborepo_run_opts::{Opts, RemoteCacheDisabledReason};
 use turborepo_run_summary::{ScmStatePrefetch, observability};
-use turborepo_scm::SCM;
+use turborepo_scm::{GitState, LazyGitState, SCM};
 use turborepo_scope::{
     ChangedFilesDetector, GitChangeDetector, GitRange, TargetSelector, filter::ResolutionError,
 };
@@ -153,6 +153,7 @@ struct ExecutionContextInput<'a> {
     micro_frontend_configs: Option<MicrofrontendsConfigs>,
     untracked_scan_scope_tx: Option<tokio::sync::oneshot::Sender<Option<Vec<RelativeUnixPathBuf>>>>,
     async_cache: AsyncCache,
+    scm_state: LazyGitState,
 }
 
 struct BuiltExecutionContext {
@@ -400,7 +401,7 @@ fn map_api_error_to_status(err: turborepo_api_client::Error) -> RemoteCacheStatu
 struct RunServicesInput<'a> {
     preflight_handle: Option<RemoteCachePreflight>,
     async_cache: AsyncCache,
-    scm_state: LazyScmState,
+    scm_state: LazyGitState,
     scm_state_task: Option<tokio::task::JoinHandle<Option<String>>>,
     scm: &'a SCM,
     repo_index: &'a PendingRepoIndex,
@@ -1355,6 +1356,7 @@ impl RunBuilder {
             micro_frontend_configs,
             untracked_scan_scope_tx,
             async_cache,
+            scm_state,
         } = input;
         // Graph-dependent queries (dependency/dependent expansion, git
         // ranges), affectedness, watch reruns, whole-graph engines, and the
@@ -1451,6 +1453,7 @@ impl RunBuilder {
                 async_cache.clone(),
                 scm,
                 task_access_enabled,
+                scm_state.clone(),
             );
             ta.restore_config().await;
             ta
@@ -1514,6 +1517,8 @@ impl RunBuilder {
                     scm,
                     root_turbo_json: &self.opts.repo_opts.root_turbo_json_path,
                     cache_dir: &cache_dir,
+                    scm_base: self.opts.scm_base(),
+                    scm_head: self.opts.scm_head(),
                 },
                 &mut engine,
             );
@@ -2254,6 +2259,7 @@ impl RunBuilder {
             self.output_watcher.clone(),
             self.color_config,
             self.opts.run_opts.dry_run.is_some(),
+            scm_state.clone(),
         ));
 
         // futureFlags are hard gates: reject observability config when disabled.
@@ -2320,7 +2326,7 @@ impl RunBuilder {
                         .ok()
                         .flatten();
                     let state = if sha.is_some() || dirty_hash.is_some() {
-                        Some(CacheScmState { sha, dirty_hash })
+                        Some(GitState { sha, dirty_hash })
                     } else {
                         None
                     };
@@ -2421,7 +2427,7 @@ impl RunBuilder {
             })
             .unzip();
 
-        let scm_state = LazyScmState::new();
+        let scm_state = LazyGitState::new();
         // The SCM state is provenance for cache writes. Runs that execute no
         // tasks (dry and graph runs) never write, so skip the git subprocesses.
         let capture_scm_state = !self.skip_repo_index_and_scm_state && self.will_execute_tasks();
@@ -2442,7 +2448,6 @@ impl RunBuilder {
                 api_client.clone(),
                 self.api_auth.clone(),
                 analytics_sender,
-                scm_state.clone(),
             )?
         };
         // Apply a read-only status whenever the preflight resolves, without
@@ -2475,6 +2480,7 @@ impl RunBuilder {
                 micro_frontend_configs,
                 untracked_scan_scope_tx,
                 async_cache: async_cache.clone(),
+                scm_state: scm_state.clone(),
             })
             .await?;
 
