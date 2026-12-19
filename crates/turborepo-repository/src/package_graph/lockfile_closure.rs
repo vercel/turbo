@@ -21,6 +21,7 @@ use crate::{
     external_resolution::{DeclaredDependency, PeerDeclarations, external_declarations},
     package_json::PackageJson,
     package_manager::{self, PackageManager},
+    repo_files::RepoFiles,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -47,8 +48,9 @@ pub fn external_packages(
     package_manager: &PackageManager,
     root_package_json: &PackageJson,
     lockfile: &dyn Lockfile,
+    repo_files: &RepoFiles,
 ) -> Result<Vec<Package>, Error> {
-    let workspace_paths = match package_manager.get_package_jsons(repo_root) {
+    let workspace_paths = match package_manager.get_package_jsons(repo_root, repo_files) {
         Ok(paths) => paths.collect::<Vec<_>>(),
         // No configured workspaces is not an error: only the root manifest
         // contributes declarations.
@@ -88,8 +90,8 @@ pub fn external_packages(
             Some((directory.as_ref(), name))
         },
     ));
-    let link_workspace_packages = package_manager.link_workspace_packages(repo_root);
-    let catalogs = package_manager.read_catalogs(repo_root);
+    let link_workspace_packages = package_manager.link_workspace_packages(repo_root, repo_files);
+    let catalogs = package_manager.read_catalogs(repo_root, repo_files);
     // Built once so alias dependency lookups borrow workspace entries instead
     // of allocating an owned `PackageName` per dependency query.
     let name_index = WorkspaceNameIndex::from_workspaces(&workspaces);
@@ -219,6 +221,7 @@ mod tests {
             &PackageManager::Npm,
             &root_package_json,
             &lockfile,
+            &RepoFiles::new(),
         )
         .unwrap();
         let keys: Vec<&str> = packages.iter().map(|pkg| pkg.key.as_str()).collect();
@@ -290,6 +293,7 @@ mod tests {
             &PackageManager::Vlt,
             &root_package_json,
             &lockfile,
+            &RepoFiles::new(),
         )
         .unwrap();
         let keys: Vec<&str> = packages.iter().map(|pkg| pkg.key.as_str()).collect();

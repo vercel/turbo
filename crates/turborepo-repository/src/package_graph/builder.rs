@@ -30,6 +30,7 @@ use crate::{
     package_json::{DependencyKind, PackageJson, PackageJsonLoader},
     package_manager::{PackageManager, pnpm::PnpmCatalogs},
     relationships::{Relationship, RelationshipTarget},
+    repo_files::RepoFiles,
     toolchain::{
         DiscoveredPackage, DiscoveredPackageParts, DiscoveredPackageScopes, DiscoveredPackages,
         DiscoveredScopeKind, JavaScriptContributor, RepositoryContributor, ToolchainId,
@@ -38,6 +39,9 @@ use crate::{
 
 pub struct PackageGraphBuilder<'a, T> {
     repo_root: &'a AbsoluteSystemPath,
+    /// The calling invocation's parsed repository files, shared by discovery,
+    /// lockfile reading, and dependency splitting.
+    repo_files: RepoFiles,
     /// The root `package.json`, when the repository has one. Absent for a
     /// pure Cargo workspace (`futureFlags.experimentalCargoWorkspaces` with
     /// no root `package.json`): there is no JavaScript project, so no
@@ -277,6 +281,7 @@ impl<'a> PackageGraphBuilder<'a, LocalPackageDiscoveryBuilder> {
         Self {
             package_discovery,
             repo_root,
+            repo_files: RepoFiles::new(),
             root_package_json,
             is_single_package: false,
             package_jsons: None,
@@ -301,6 +306,14 @@ impl<'a> PackageGraphBuilder<'a, LocalPackageDiscoveryBuilder> {
         self.package_manager = Some(package_manager.clone());
         self.package_discovery
             .with_package_manager(Some(package_manager));
+        self
+    }
+
+    /// Share the calling invocation's parsed repository files with this graph
+    /// and with workspace discovery.
+    pub fn with_repo_files(mut self, repo_files: RepoFiles) -> Self {
+        self.repo_files = repo_files.clone();
+        self.package_discovery.with_repo_files(repo_files);
         self
     }
 }
@@ -428,6 +441,7 @@ impl<'a, P> PackageGraphBuilder<'a, P> {
     ) -> PackageGraphBuilder<'a, P2> {
         PackageGraphBuilder {
             repo_root: self.repo_root,
+            repo_files: self.repo_files,
             root_package_json: self.root_package_json,
             is_single_package: self.is_single_package,
             package_jsons: self.package_jsons,
@@ -481,9 +495,11 @@ where
                 (known_pm.clone(), self.root_package_json.clone())
             {
                 let repo_root = self.repo_root.to_owned();
+                let repo_files = self.repo_files.clone();
                 Some(tokio::task::spawn_blocking(
                     move || -> Option<Box<dyn Lockfile>> {
-                        pm.read_lockfile(&repo_root, &root_package_json).ok()
+                        pm.read_lockfile(&repo_root, &root_package_json, &repo_files)
+                            .ok()
                     },
                 ))
             } else {
@@ -537,6 +553,7 @@ where
 
         let repo_root = self.repo_root;
         let PackageGraphBuilder {
+            repo_files,
             root_package_json,
             package_discovery,
             package_manager,
@@ -623,6 +640,7 @@ where
 
         let mut plan = LazyPlan {
             repo_root: repo_root.to_owned(),
+            repo_files,
             root_package_json,
             lockfile,
             load_lockfile,
@@ -746,6 +764,7 @@ impl ContributorObservation {
 /// runtime.
 pub struct LazyPlan<P> {
     repo_root: AbsoluteSystemPathBuf,
+    repo_files: RepoFiles,
     root_package_json: Option<PackageJson>,
     /// Reused across every recomputation so `with_lockfile` inputs are not
     /// lost or re-read. Refreshed from each produced graph.
@@ -799,6 +818,7 @@ impl<P> LazyPlan<P> {
     fn empty(repo_root: AbsoluteSystemPathBuf) -> Self {
         Self {
             repo_root,
+            repo_files: RepoFiles::new(),
             root_package_json: None,
             lockfile: None,
             load_lockfile: false,
@@ -881,9 +901,11 @@ impl<P: PackageDiscovery + Send + Sync> LazyPlan<P> {
             match (self.package_manager.clone(), self.root_package_json.clone()) {
                 (Some(pm), Some(root_package_json)) => {
                     let repo_root = self.repo_root.clone();
+                    let repo_files = self.repo_files.clone();
                     Some(tokio::task::spawn_blocking(
                         move || -> Option<Box<dyn Lockfile>> {
-                            pm.read_lockfile(&repo_root, &root_package_json).ok()
+                            pm.read_lockfile(&repo_root, &root_package_json, &repo_files)
+                                .ok()
                         },
                     ))
                 }
@@ -895,6 +917,7 @@ impl<P: PackageDiscovery + Send + Sync> LazyPlan<P> {
 
         let state = BuildState {
             repo_root,
+            repo_files: self.repo_files.clone(),
             single: false,
             assembler: PackageGraphAssembler::new(self.root_package_json.clone()),
             knowledge: None,
@@ -923,6 +946,7 @@ impl<P: PackageDiscovery + Send + Sync> LazyPlan<P> {
 
 struct BuildState<'a, S, T> {
     repo_root: &'a AbsoluteSystemPath,
+    repo_files: RepoFiles,
     single: bool,
     assembler: PackageGraphAssembler,
     knowledge: Option<Arc<RepositoryKnowledge>>,
@@ -1186,6 +1210,7 @@ where
     {
         let PackageGraphBuilder {
             repo_root,
+            repo_files,
             root_package_json,
             is_single_package: single,
 
@@ -1218,6 +1243,7 @@ where
 
         Ok(BuildState {
             repo_root,
+            repo_files,
             single,
 
             assembler,
@@ -1526,10 +1552,12 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             javascript,
             extra_contributors,
             unloaded_scopes,
+            repo_files,
             ..
         } = self;
         Ok(BuildState {
             repo_root,
+            repo_files,
             single,
             assembler,
             knowledge,
@@ -1737,9 +1765,10 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
         // Without hoisting, classifying each JavaScript descriptor would
         // redundantly read the same file. Cargo supplies classified internal
         // relationships, so its empty descriptors never reach this fallback.
-        let link_workspace_packages =
-            package_manager.is_some_and(|pm| pm.link_workspace_packages(self.repo_root));
-        let catalogs = package_manager.and_then(|pm| pm.read_catalogs(self.repo_root));
+        let link_workspace_packages = package_manager
+            .is_some_and(|pm| pm.link_workspace_packages(self.repo_root, &self.repo_files));
+        let catalogs =
+            package_manager.and_then(|pm| pm.read_catalogs(self.repo_root, &self.repo_files));
         let identities: Vec<_> = knowledge
             .root_javascript_scope()
             .map(|_| "//")
@@ -1892,7 +1921,11 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
                     .root_package_json
                     .as_ref()
                     .expect("JavaScript package manager requires a root package.json");
-                let lockfile = package_manager.read_lockfile(self.repo_root, root_package_json)?;
+                let lockfile = package_manager.read_lockfile(
+                    self.repo_root,
+                    root_package_json,
+                    &self.repo_files,
+                )?;
                 Ok(Arc::from(lockfile))
             }
         }
@@ -1966,10 +1999,12 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedWorkspaces, T
             javascript,
             extra_contributors,
             unloaded_scopes,
+            repo_files,
             ..
         } = self;
         Ok(BuildState {
             repo_root,
+            repo_files,
             single,
             assembler,
             knowledge,
