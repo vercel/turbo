@@ -30,9 +30,9 @@ mod file_hash_mode_tests;
 pub mod git;
 mod git_cli;
 mod hash_object;
-mod ignore_snapshot;
 mod ls_tree;
 pub mod manual;
+mod oid_hash;
 pub mod package_deps;
 mod repo_index;
 pub mod slowest_files;
@@ -51,10 +51,9 @@ mod test_utils;
 
 pub use file_hash_mode::FileHashMode;
 pub use git_cli::GitCli;
-pub use ignore_snapshot::IgnoreSnapshot;
+pub use oid_hash::OidHash;
 pub use repo_index::{RepoGitIndex, walk_candidate_files};
 pub use slowest_files::{SlowestFile, SlowestFiles};
-pub use turborepo_hash::OidHash;
 pub use worktree::WorktreeInfo;
 
 #[derive(Debug, Error)]
