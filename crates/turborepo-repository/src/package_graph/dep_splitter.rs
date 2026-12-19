@@ -7,7 +7,10 @@ use turbopath::{
 
 use super::PackageName;
 use crate::{
-    knowledge::RepositoryKnowledge, package_json::PackageJson, package_manager::pnpm::PnpmCatalogs,
+    knowledge::RepositoryKnowledge,
+    package_json::{DependencyKind, PackageJson},
+    package_manager::pnpm::PnpmCatalogs,
+    relationships::{Relationship, RelationshipTarget},
 };
 
 /// Reverse index from package path to package name, built once and shared
@@ -198,6 +201,149 @@ impl<'a> DependencySplitter<'a> {
     }
 }
 
+/// Classifies one manifest's declared dependencies against the repository's
+/// JavaScript workspaces.
+///
+/// This is the single rule that turns a `package.json` dependency declaration
+/// into an internal relationship or an unresolved external one. The JavaScript
+/// contributor calls it for every manifest it discovers, and the package graph
+/// builder calls it for the root manifest it owns.
+pub(crate) struct ManifestRelationshipClassifier<'a> {
+    repo_root: &'a AbsoluteSystemPath,
+    workspaces: &'a HashMap<PackageName, PackageJson>,
+    path_index: &'a WorkspacePathIndex<'a>,
+    name_index: &'a WorkspaceNameIndex<'a>,
+    link_workspace_packages: bool,
+    catalogs: Option<&'a PnpmCatalogs>,
+}
+
+impl<'a> ManifestRelationshipClassifier<'a> {
+    pub(crate) fn new(
+        repo_root: &'a AbsoluteSystemPath,
+        workspaces: &'a HashMap<PackageName, PackageJson>,
+        path_index: &'a WorkspacePathIndex<'a>,
+        name_index: &'a WorkspaceNameIndex<'a>,
+        link_workspace_packages: bool,
+        catalogs: Option<&'a PnpmCatalogs>,
+    ) -> Self {
+        Self {
+            repo_root,
+            workspaces,
+            path_index,
+            name_index,
+            link_workspace_packages,
+            catalogs,
+        }
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "package.json paths have a parent directory"
+    )]
+    pub(crate) fn classify<'b, I>(
+        &self,
+        manifest_path: &AnchoredSystemPath,
+        dependencies: I,
+    ) -> Vec<Relationship>
+    where
+        I: IntoIterator<Item = (&'b String, &'b String, DependencyKind)>,
+    {
+        let resolved_manifest_path = self.repo_root.resolve(manifest_path);
+        let workspace_dir = resolved_manifest_path
+            .parent()
+            .expect("package.json path should have parent");
+        let dependencies = dependencies.into_iter();
+        let mut relationships = Vec::with_capacity(dependencies.size_hint().0);
+        let splitter = DependencySplitter::new(
+            self.repo_root,
+            workspace_dir,
+            self.workspaces,
+            self.link_workspace_packages,
+            self.path_index,
+            self.name_index,
+            self.catalogs,
+        );
+        for (name, version, kind) in dependencies {
+            let target = splitter.is_internal(name, version).map_or_else(
+                || RelationshipTarget::UnresolvedExternal {
+                    name: name.clone(),
+                    specifier: version.clone(),
+                },
+                |workspace| RelationshipTarget::Internal(workspace.as_str().to_string()),
+            );
+            relationships.push(Relationship::new(name, kind, target));
+        }
+        relationships
+    }
+}
+
+/// Below this many manifests, dependency classification runs on the calling
+/// thread instead of the rayon pool.
+const PARALLEL_CLASSIFICATION_MIN_MANIFESTS: usize = 32;
+
+/// Classifies each manifest's declared dependencies against the repository's
+/// JavaScript workspaces.
+///
+/// The workspace set is the root package, when present, plus every named
+/// `package.json` manifest outside the repository root. A manifest at the
+/// repository root is the root package, so it never enters the indexes under
+/// its own name: a dependency that shares the root package's name stays
+/// external. The result aligns with `manifests`.
+pub(crate) fn classify_manifests(
+    repo_root: &AbsoluteSystemPath,
+    manifests: &[(&AnchoredSystemPath, &PackageJson)],
+    root_package_json: Option<&PackageJson>,
+    link_workspace_packages: bool,
+    catalogs: Option<&PnpmCatalogs>,
+) -> Vec<Vec<Relationship>> {
+    let mut workspaces = HashMap::with_capacity(manifests.len());
+    let mut directories = Vec::with_capacity(manifests.len());
+    for (manifest_path, package_json) in manifests {
+        if manifest_path.as_path().file_name() != Some("package.json".as_ref()) {
+            continue;
+        }
+        let Some(directory) = manifest_path.parent() else {
+            continue;
+        };
+        if directory.as_str().is_empty() && root_package_json.is_some() {
+            continue;
+        }
+        let Some(name) = package_json.name.as_ref().map(|name| name.as_inner()) else {
+            continue;
+        };
+        let package_name = PackageName::from(name.clone());
+        directories.push((directory.to_owned(), package_name.clone()));
+        workspaces.insert(package_name, (*package_json).clone());
+    }
+    if let Some(root_package_json) = root_package_json {
+        directories.push((AnchoredSystemPathBuf::default(), PackageName::Root));
+        workspaces.insert(PackageName::Root, root_package_json.clone());
+    }
+    let path_index = WorkspacePathIndex::from_directories(
+        directories
+            .iter()
+            .map(|(directory, name)| (directory.as_ref(), name.clone())),
+    );
+    let name_index = WorkspaceNameIndex::from_workspaces(&workspaces);
+    let classifier = ManifestRelationshipClassifier::new(
+        repo_root,
+        &workspaces,
+        &path_index,
+        &name_index,
+        link_workspace_packages,
+        catalogs,
+    );
+    let classify = |(manifest_path, package_json): &(&AnchoredSystemPath, &PackageJson)| {
+        classifier.classify(manifest_path, package_json.dependencies_with_kind())
+    };
+    if manifests.len() < PARALLEL_CLASSIFICATION_MIN_MANIFESTS {
+        manifests.iter().map(classify).collect()
+    } else {
+        use rayon::prelude::*;
+        manifests.par_iter().map(classify).collect()
+    }
+}
+
 // A parsed variant of a package dependency that uses the workspace protocol
 // The specifier can either be a package name or a relative path
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,6 +486,7 @@ impl fmt::Display for DependencyVersion<'_> {
 mod test {
     use test_case::test_case;
     use turbopath::AbsoluteSystemPathBuf;
+    use turborepo_errors::Spanned;
 
     use super::*;
     use crate::{
@@ -512,6 +659,43 @@ mod test {
         assert_eq!(
             splitter.is_internal(dependency_name.unwrap_or("@scope/foo"), range),
             expected.as_ref()
+        );
+    }
+
+    #[test]
+    fn root_manifest_name_never_resolves_as_a_workspace_target() {
+        let root =
+            AbsoluteSystemPathBuf::new(if cfg!(windows) { r"C:\repo" } else { "/repo" }).unwrap();
+        let root_json = PackageJson {
+            name: Some(Spanned::new("root".to_string())),
+            version: Some("1.0.0".to_string()),
+            ..Default::default()
+        };
+        let app_json = PackageJson {
+            name: Some(Spanned::new("app".to_string())),
+            dependencies: Some(
+                [("root".to_string(), "^1.0.0".to_string())]
+                    .into_iter()
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let root_path = AnchoredSystemPath::new("package.json").unwrap();
+        let app_path = AnchoredSystemPath::new("packages/app/package.json").unwrap();
+        let manifests = [(root_path, &root_json), (app_path, &app_json)];
+
+        let classified = classify_manifests(&root, &manifests, Some(&root_json), true, None);
+
+        assert_eq!(
+            classified[1],
+            vec![Relationship::new(
+                "root",
+                DependencyKind::Production,
+                RelationshipTarget::UnresolvedExternal {
+                    name: "root".to_string(),
+                    specifier: "^1.0.0".to_string(),
+                },
+            )]
         );
     }
 

@@ -31,7 +31,7 @@ use crate::{
 };
 
 pub mod builder;
-mod dep_splitter;
+pub(crate) mod dep_splitter;
 mod javascript;
 pub mod lockfile_closure;
 mod lockfile_snapshot;

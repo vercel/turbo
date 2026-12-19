@@ -29,9 +29,8 @@
 //! abstraction.
 //!
 //! - [`JavaScriptContributor::package_manager`]: package-manager resolution
-//!   feeds dependency splitting and lockfile handling in the package graph
-//!   builder. Lockfile handling gains a trait surface with external dependency
-//!   hashing; dependency splitting remains JS-native for now.
+//!   feeds lockfile handling in the package graph builder. Lockfile handling
+//!   gains a trait surface with external dependency hashing.
 //! - The prune command's JavaScript machinery (lockfile subgraphing,
 //!   workspace-file rewriting, patches) remains on its native path rather than
 //!   the immutable prune-knowledge path.
@@ -40,13 +39,16 @@ use std::{
     borrow::Cow, collections::HashMap, ffi::OsString, fmt, future::Future, pin::Pin, sync::Arc,
 };
 
-use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
+use turbopath::{
+    AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
+};
 use turborepo_errors::Spanned;
 
 use crate::{
     change_knowledge::ChangeObservation,
     discovery::{self, PackageDiscovery},
     external_resolution::ExternalResolutionDomain,
+    package_graph::dep_splitter::classify_manifests,
     package_json::{FileSystemPackageJsonLoader, PackageJson, PackageJsonLoader},
     package_manager::PackageManager,
     prune_knowledge::PruneDomain,
@@ -95,6 +97,16 @@ impl ToolchainId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// This toolchain's key in a task's `command` map.
+    ///
+    /// `turbo.json` keys per-toolchain `command` defaults by canonical
+    /// toolchain id, so the key is the id itself. A scope still opts in to a
+    /// key separately from its provenance, because a producer may resolve the
+    /// commands of a toolchain other than its own.
+    pub fn into_command_map_key(self) -> Cow<'static, str> {
+        self.0
+    }
 }
 
 impl Default for ToolchainId {
@@ -132,10 +144,9 @@ impl RootDependencyInputs {
 /// Output from native package discovery.
 ///
 /// Identity and source facts feed [`crate::knowledge::RepositoryKnowledge`].
-/// `descriptor` remains transient construction input for relationship
-/// classification and JavaScript construction paths. Native producers can
-/// contribute normalized relationships and tasks separately without
-/// synthesizing JavaScript dependency maps.
+/// `descriptor` remains transient construction input for compatibility task
+/// derivation; producers contribute normalized relationships and tasks
+/// directly.
 #[derive(Debug, Clone)]
 pub struct DiscoveredPackage {
     /// Real user-facing identity, extracted by the native producer. `None`
@@ -146,19 +157,17 @@ pub struct DiscoveredPackage {
     name_source: Option<Spanned<()>>,
     /// Whether this is a real package or an execution-only aggregate scope.
     scope_kind: DiscoveredScopeKind,
-    /// Transient relationship/task construction data; never identity or path
-    /// authority.
+    /// Transient task construction data; never identity or path authority.
     descriptor: PackageJson,
     /// Absolute path to the package's native manifest (`package.json`,
     /// `Cargo.toml`, ...).
     manifest_path: AbsoluteSystemPathBuf,
-    /// Native relationship facts, already classified by the producer. `None`
-    /// preserves compatibility by asking core to classify `descriptor`,
-    /// regardless of the producer's toolchain id.
-    native_relationships: Option<Vec<Relationship>>,
+    /// Native relationship facts, already classified by the producer. An empty
+    /// list declares that this package has no relationships.
+    native_relationships: Vec<Relationship>,
     /// Native task facts contributed at discovery time. `None` means the
     /// graph builder should derive tasks from `descriptor.scripts` when
-    /// present (JavaScript). Cargo fills this with verb-table facts.
+    /// present. JavaScript and Cargo fill this with their own task facts.
     native_tasks: Option<Vec<crate::native_tasks::NativeTask>>,
     task_contract: Option<crate::task_contracts::ScopeTaskContract>,
 }
@@ -175,7 +184,7 @@ pub(crate) struct DiscoveredPackageParts {
     pub scope_kind: DiscoveredScopeKind,
     pub descriptor: PackageJson,
     pub manifest_path: AbsoluteSystemPathBuf,
-    pub native_relationships: Option<Vec<Relationship>>,
+    pub native_relationships: Vec<Relationship>,
     pub native_tasks: Option<Vec<crate::native_tasks::NativeTask>>,
     pub task_contract: Option<crate::task_contracts::ScopeTaskContract>,
 }
@@ -233,7 +242,7 @@ impl DiscoveredPackages {
                 name.clone_from(identity);
                 package.descriptor.name = Some(Spanned::new(identity.clone()));
             }
-            for edge in package.native_relationships.iter_mut().flatten() {
+            for edge in package.native_relationships.iter_mut() {
                 edge.qualify_target(names);
             }
         }
@@ -311,7 +320,7 @@ impl DiscoveredPackage {
             scope_kind: DiscoveredScopeKind::Package,
             descriptor,
             manifest_path,
-            native_relationships: None,
+            native_relationships: Vec::new(),
             native_tasks: None,
             task_contract: None,
         }
@@ -331,17 +340,16 @@ impl DiscoveredPackage {
             scope_kind: DiscoveredScopeKind::Aggregate,
             descriptor,
             manifest_path,
-            native_relationships: None,
+            native_relationships: Vec::new(),
             native_tasks: None,
             task_contract: None,
         }
     }
 
-    /// Supply already-classified native relationship facts. `Some(Vec::new())`
-    /// explicitly declares that this package has no relationships; leaving
-    /// this unset makes core classify `descriptor` for compatibility.
+    /// Supply already-classified native relationship facts. An empty list
+    /// declares that this package has no relationships.
     pub fn with_native_relationships(mut self, relationships: Vec<Relationship>) -> Self {
-        self.native_relationships = Some(relationships);
+        self.native_relationships = relationships;
         self
     }
 
@@ -818,6 +826,7 @@ pub struct JavaScriptContributor<P> {
     repo_root: AbsoluteSystemPathBuf,
     known_package_manager: Option<PackageManager>,
     package_json_loader: Arc<dyn PackageJsonLoader>,
+    root_package_json: Option<PackageJson>,
 }
 
 impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
@@ -825,12 +834,14 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
         discovery: P,
         repo_root: AbsoluteSystemPathBuf,
         known_package_manager: Option<PackageManager>,
+        root_package_json: Option<PackageJson>,
     ) -> Self {
         Self {
             discovery,
             repo_root,
             known_package_manager,
             package_json_loader: Arc::new(FileSystemPackageJsonLoader),
+            root_package_json,
         }
     }
 
@@ -859,13 +870,53 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
         ))
     }
 
-    fn package_from_json(
-        manifest_path: AbsoluteSystemPathBuf,
-        descriptor: PackageJson,
-    ) -> DiscoveredPackage {
-        let name = descriptor.name.as_ref().map(|name| name.as_inner().clone());
-        DiscoveredPackage::package(name, descriptor, manifest_path)
-            .with_task_contract(crate::task_contracts::ScopeTaskContract::javascript())
+    /// Converts parsed manifests into JavaScript packages: each manifest's
+    /// dependencies are classified against the discovered workspaces and its
+    /// `scripts` become its native tasks.
+    fn packages_from_manifests(
+        &self,
+        package_manager: &PackageManager,
+        manifests: Vec<(AbsoluteSystemPathBuf, PackageJson)>,
+    ) -> Vec<DiscoveredPackage> {
+        let package_manager = package_manager
+            .clone()
+            .with_resolved_nub_lockfile(&self.repo_root);
+        let link_workspace_packages = package_manager.link_workspace_packages(&self.repo_root);
+        let catalogs = package_manager.read_catalogs(&self.repo_root);
+        let relative_paths: Vec<AnchoredSystemPathBuf> = manifests
+            .iter()
+            .map(|(manifest_path, _)| {
+                AnchoredSystemPathBuf::relative_path_between(&self.repo_root, manifest_path)
+            })
+            .collect();
+        let inputs: Vec<(&AnchoredSystemPath, &PackageJson)> = relative_paths
+            .iter()
+            .zip(manifests.iter())
+            .map(|(path, (_, package_json))| (path.as_ref(), package_json))
+            .collect();
+        let classified = classify_manifests(
+            &self.repo_root,
+            &inputs,
+            self.root_package_json.as_ref(),
+            link_workspace_packages,
+            catalogs.as_ref(),
+        );
+        manifests
+            .into_iter()
+            .zip(classified)
+            .map(|((manifest_path, descriptor), relationships)| {
+                let name = descriptor.name.as_ref().map(|name| name.as_inner().clone());
+                let tasks = crate::native_tasks::observation_from_package_json(
+                    name.clone().unwrap_or_default(),
+                    &descriptor,
+                )
+                .tasks;
+                DiscoveredPackage::package(name, descriptor, manifest_path)
+                    .with_native_relationships(relationships)
+                    .with_native_tasks(tasks)
+                    .with_task_contract(crate::task_contracts::ScopeTaskContract::javascript())
+            })
+            .collect()
     }
 
     /// Converts typed pre-parsed manifests into the same package and workspace
@@ -874,11 +925,12 @@ impl<P: PackageDiscovery + Send + Sync> JavaScriptContributor<P> {
         &self,
         package_jsons: std::collections::HashMap<AbsoluteSystemPathBuf, PackageJson>,
     ) -> Result<DiscoveredPackages, Error> {
-        let workspace_root = self.workspace_root().await?;
-        let packages = package_jsons
-            .into_iter()
-            .map(|(path, descriptor)| Self::package_from_json(path, descriptor))
-            .collect();
+        let package_manager = self.package_manager().await?;
+        let workspace_root = WorkspaceRoot::new(package_manager.command(), self.repo_root.clone());
+        let manifests = package_jsons.into_iter().collect();
+        let packages = turborepo_rayon_compat::block_in_place(|| {
+            self.packages_from_manifests(&package_manager, manifests)
+        });
         Ok(DiscoveredPackages::new(packages, vec![workspace_root]))
     }
 }
@@ -1047,8 +1099,8 @@ impl<P: PackageDiscovery + Send + Sync> RepositoryContributor for JavaScriptCont
                     ))
                     .into());
                 }
-                Some(known) => known,
-                None => &response.package_manager,
+                Some(known) => known.clone(),
+                None => response.package_manager.clone(),
             };
             let workspace_root =
                 WorkspaceRoot::new(package_manager.command(), self.repo_root.clone());
@@ -1061,22 +1113,24 @@ impl<P: PackageDiscovery + Send + Sync> RepositoryContributor for JavaScriptCont
                 let parse = |workspace: discovery::WorkspaceData| -> Result<_, Error> {
                     let (package_json, _) = workspace.into_paths();
                     let descriptor = self.package_json_loader.load(&package_json)?;
-                    Ok(Self::package_from_json(package_json, descriptor))
+                    Ok((package_json, descriptor))
                 };
-                if response.workspaces.len() < PARALLEL_MANIFEST_PARSE_MIN_WORKSPACES {
-                    response
-                        .workspaces
-                        .into_iter()
-                        .map(parse)
-                        .collect::<Result<Vec<_>, Error>>()
-                } else {
-                    use rayon::prelude::*;
-                    response
-                        .workspaces
-                        .into_par_iter()
-                        .map(parse)
-                        .collect::<Result<Vec<_>, Error>>()
-                }
+                let manifests =
+                    if response.workspaces.len() < PARALLEL_MANIFEST_PARSE_MIN_WORKSPACES {
+                        response
+                            .workspaces
+                            .into_iter()
+                            .map(parse)
+                            .collect::<Result<Vec<_>, Error>>()
+                    } else {
+                        use rayon::prelude::*;
+                        response
+                            .workspaces
+                            .into_par_iter()
+                            .map(parse)
+                            .collect::<Result<Vec<_>, Error>>()
+                    }?;
+                Ok::<_, Error>(self.packages_from_manifests(&package_manager, manifests))
             })?;
             Ok(DiscoveredPackages::new(packages, vec![workspace_root]))
         })
@@ -1099,6 +1153,24 @@ impl<P: PackageDiscovery + Send + Sync> RepositoryContributor for JavaScriptCont
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relationships::{DependencyKind, RelationshipTarget};
+
+    #[derive(Clone)]
+    struct StubDiscovery(discovery::DiscoveryResponse);
+
+    impl PackageDiscovery for StubDiscovery {
+        async fn discover_packages(
+            &self,
+        ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
+            Ok(self.0.clone())
+        }
+
+        async fn discover_packages_blocking(
+            &self,
+        ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
+            self.discover_packages().await
+        }
+    }
 
     #[test]
     fn test_toolchain_id_is_open() {
@@ -1206,23 +1278,6 @@ mod tests {
 
     #[tokio::test]
     async fn javascript_discovery_reports_only_the_base_canonical_manager_root() {
-        #[derive(Clone)]
-        struct StubDiscovery(discovery::DiscoveryResponse);
-
-        impl PackageDiscovery for StubDiscovery {
-            async fn discover_packages(
-                &self,
-            ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
-                Ok(self.0.clone())
-            }
-
-            async fn discover_packages_blocking(
-                &self,
-            ) -> Result<discovery::DiscoveryResponse, discovery::Error> {
-                self.discover_packages().await
-            }
-        }
-
         let tempdir = tempfile::tempdir().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
         let package_root = repo_root.join_components(&["packages", "app"]);
@@ -1237,6 +1292,7 @@ mod tests {
                 package_manager: PackageManager::Pnpm6,
             }),
             repo_root.clone(),
+            None,
             None,
         );
 
@@ -1255,6 +1311,76 @@ mod tests {
             contract.command_map_argv(&[("javascript".into(), vec!["node".into()])]),
             Some(vec!["node".into()])
         );
+    }
+
+    #[tokio::test]
+    async fn javascript_discovery_classifies_relationships_and_scripts_into_tasks() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
+        let app_root = repo_root.join_components(&["packages", "app"]);
+        let lib_root = repo_root.join_components(&["packages", "lib"]);
+        std::fs::create_dir_all(app_root.as_std_path()).unwrap();
+        std::fs::create_dir_all(lib_root.as_std_path()).unwrap();
+        let app_json = app_root.join_component("package.json");
+        let lib_json = lib_root.join_component("package.json");
+        app_json
+            .create_with_contents(
+                r#"{"name":"app","version":"1.0.0","dependencies":{"lib":"workspace:*","react":"^18.0.0"},"scripts":{"build":"next build"}}"#,
+            )
+            .unwrap();
+        lib_json
+            .create_with_contents(r#"{"name":"lib","version":"1.0.0"}"#)
+            .unwrap();
+        let toolchain = JavaScriptContributor::new(
+            StubDiscovery(discovery::DiscoveryResponse {
+                workspaces: vec![
+                    discovery::WorkspaceData::new(app_json, None).unwrap(),
+                    discovery::WorkspaceData::new(lib_json, None).unwrap(),
+                ],
+                package_manager: PackageManager::Pnpm6,
+            }),
+            repo_root.clone(),
+            None,
+            None,
+        );
+
+        let discovered = toolchain.discover_packages().await.unwrap();
+        let app = discovered
+            .packages()
+            .iter()
+            .find(|package| package.name() == Some("app"))
+            .unwrap()
+            .clone()
+            .into_parts();
+        assert_eq!(
+            app.native_relationships,
+            vec![
+                Relationship::internal("lib", DependencyKind::Production),
+                Relationship::new(
+                    "react",
+                    DependencyKind::Production,
+                    RelationshipTarget::UnresolvedExternal {
+                        name: "react".to_string(),
+                        specifier: "^18.0.0".to_string(),
+                    },
+                ),
+            ]
+        );
+        let tasks = app
+            .native_tasks
+            .expect("JavaScript discovery supplies native tasks");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].name(), "build");
+        assert_eq!(tasks[0].display(), Some("next build"));
+
+        let lib = discovered
+            .packages()
+            .iter()
+            .find(|package| package.name() == Some("lib"))
+            .unwrap()
+            .clone()
+            .into_parts();
+        assert!(lib.native_relationships.is_empty());
     }
 
     #[test]
