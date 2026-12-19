@@ -20,7 +20,7 @@ use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::{
     EventBuilder, generic::GenericEventBuilder, task::PackageTaskEventBuilder,
 };
-use turborepo_types::{EnvMode, RunOptsHashInfo, TaskDefinitionHashInfo};
+use turborepo_types::{EnvMode, TaskDefinitionHashInfo};
 
 use crate::{DeferredHashInputs, Error, TaskHashRequest, TaskHasher};
 
@@ -70,16 +70,16 @@ impl ComputedHashes {
 
 /// The one plan that decides the order in which a run's tasks are hashed, and
 /// which of those hashes must wait for a dependency to run.
-pub struct HashPlan<'a, R> {
-    hasher: TaskHasher<'a, R>,
+pub struct HashPlan<'a> {
+    hasher: TaskHasher<'a>,
     package_graph: &'a PackageGraph,
     scm: &'a SCM,
     global_env_mode: EnvMode,
 }
 
-impl<'a, R> HashPlan<'a, R> {
+impl<'a> HashPlan<'a> {
     pub fn new(
-        hasher: TaskHasher<'a, R>,
+        hasher: TaskHasher<'a>,
         package_graph: &'a PackageGraph,
         scm: &'a SCM,
         global_env_mode: EnvMode,
@@ -92,12 +92,12 @@ impl<'a, R> HashPlan<'a, R> {
         }
     }
 
-    pub fn hasher(&self) -> &TaskHasher<'a, R> {
+    pub fn hasher(&self) -> &TaskHasher<'a> {
         &self.hasher
     }
 }
 
-impl<'a, R: RunOptsHashInfo + Sync> HashPlan<'a, R> {
+impl<'a> HashPlan<'a> {
     /// Hashes every task in the graph, dependencies first.
     ///
     /// Independent tasks are hashed in parallel within topological waves, so a
@@ -177,7 +177,6 @@ impl<'a, R: RunOptsHashInfo + Sync> HashPlan<'a, R> {
                 let task_definition = engine
                     .task_definition(task_id)
                     .ok_or_else(|| Error::MissingPipelineEntry(task_id.clone()))?;
-                let task_env_mode = task_definition.env_mode().unwrap_or(self.global_env_mode);
 
                 let dependency_set = engine
                     .dependencies(task_id)
@@ -204,7 +203,6 @@ impl<'a, R: RunOptsHashInfo + Sync> HashPlan<'a, R> {
                         self.hasher.insert_deferred_hash(
                             task_id,
                             task_definition,
-                            task_env_mode,
                             &package_context,
                         )?;
                     }
@@ -263,7 +261,6 @@ impl<'a, R: RunOptsHashInfo + Sync> HashPlan<'a, R> {
         let task_definition = engine
             .task_definition(task_id)
             .ok_or_else(|| Error::MissingPipelineEntry(task_id.clone()))?;
-        let task_env_mode = task_definition.env_mode().unwrap_or(self.global_env_mode);
         let dependency_set = engine
             .dependencies(task_id)
             .ok_or_else(|| Error::MissingPipelineEntry(task_id.clone()))?;
@@ -277,7 +274,6 @@ impl<'a, R: RunOptsHashInfo + Sync> HashPlan<'a, R> {
                 TaskHashRequest {
                     task_id,
                     task_definition,
-                    task_env_mode,
                     package_context: &package_context,
                     dependency_set: &dependency_set,
                     telemetry: task_hash_telemetry,
@@ -296,14 +292,13 @@ impl<'a, R: RunOptsHashInfo + Sync> HashPlan<'a, R> {
             self.hasher.calculate_task_hash(
                 task_id,
                 task_definition,
-                task_env_mode,
                 &package_context,
                 &dependency_set,
                 task_hash_telemetry,
             )?
         };
 
-        let execution_env = self.hasher.env(task_id, task_env_mode, task_definition)?;
+        let execution_env = self.hasher.env(task_id, task_definition)?;
 
         self.unblock_waiting_tasks(computed, engine, telemetry)?;
 
@@ -346,13 +341,12 @@ impl<'a, R: RunOptsHashInfo + Sync> HashPlan<'a, R> {
         let task_hash = self.hasher.calculate_task_hash(
             task_id,
             task_definition,
-            task_env_mode,
             &package_context,
             &dependency_set,
             task_hash_telemetry,
         )?;
 
-        let execution_env = self.hasher.env(task_id, task_env_mode, task_definition)?;
+        let execution_env = self.hasher.env(task_id, task_definition)?;
 
         Ok(PrecomputedTask::Ready(HashedTask {
             task_hash,

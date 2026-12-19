@@ -1572,9 +1572,6 @@ pub trait TaskDefinitionHashInfo {
     fn pass_through_env(&self) -> Option<&[String]>;
     /// Returns the task inputs configuration
     fn inputs(&self) -> &TaskInputs;
-    /// Returns the environment mode this task declares, if any. Without one,
-    /// the run's global mode applies.
-    fn env_mode(&self) -> Option<EnvMode>;
     /// Returns the task outputs configuration
     fn outputs(&self) -> &TaskOutputs;
     /// Returns the hashable outputs for this task (includes log file)
@@ -1588,10 +1585,6 @@ impl TaskDefinitionHashInfo for TaskDefinition {
 
     fn env(&self) -> &[String] {
         &self.env
-    }
-
-    fn env_mode(&self) -> Option<EnvMode> {
-        self.env_mode
     }
 
     fn command(&self) -> Option<&TaskCommandOverride> {
