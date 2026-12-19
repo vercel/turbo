@@ -22,7 +22,7 @@ use turbopath::{
     AbsoluteSystemPath, AbsoluteSystemPathBuf, AnchoredSystemPath, AnchoredSystemPathBuf,
 };
 use turborepo_cache::{
-    AsyncCache, CacheError, CacheHitMetadata, CacheOpts, CacheSource, http::UploadMap,
+    AsyncCache, CacheError, CacheHitMetadata, CacheOpts, CacheSource, UploadMap,
 };
 use turborepo_hash::{FileHashes, TurboHash};
 use turborepo_repository::package_graph::PackageTaskContext;

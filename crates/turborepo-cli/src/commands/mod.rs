@@ -2,14 +2,13 @@ use std::time::Duration;
 
 use turbopath::{AbsoluteSystemPath, AbsoluteSystemPathBuf};
 use turborepo_api_client::{APIAuth, APIClient};
-use turborepo_auth::{TURBO_TOKEN_DIR, TURBO_TOKEN_FILE};
-use turborepo_dirs::config_dir;
 use turborepo_run_opts::Opts;
+use turborepo_turbo_json::RootConfig;
 use turborepo_ui::ColorConfig;
 
 use crate::{
     Args,
-    cli::{self, resolve_configuration_from_args},
+    cli::{self, resolve_configuration_from_args, resolve_configuration_from_args_and_root},
     config::{ConfigurationOptions, Error as ConfigError, resolve_turbo_config_path},
 };
 
@@ -44,6 +43,13 @@ pub struct CommandBase {
     pub color_config: ColorConfig,
     pub opts: Opts,
     version: &'static str,
+    /// The root configuration loaded while resolving settings. `None` when the
+    /// command is constructed from options without reading configuration.
+    #[expect(
+        dead_code,
+        reason = "the loaded root config is not read within this crate yet"
+    )]
+    root_config: Option<RootConfig>,
 }
 
 impl CommandBase {
@@ -54,7 +60,7 @@ impl CommandBase {
         version: &'static str,
         color_config: ColorConfig,
     ) -> Result<Self, cli::Error> {
-        let config = Self::load_config(&repo_root, &args)?;
+        let (config, root_config) = resolve_configuration_from_args_and_root(&repo_root, &args)?;
         let (run_selector, execution_selector) = args.selectors();
         let opts = Opts::new(&repo_root, &run_selector, &execution_selector, config)?;
 
@@ -63,6 +69,7 @@ impl CommandBase {
             color_config,
             opts,
             version,
+            root_config,
         })
     }
 
@@ -79,6 +86,7 @@ impl CommandBase {
             color_config,
             version,
             opts,
+            root_config: None,
         }
     }
 
@@ -119,12 +127,6 @@ impl CommandBase {
         Ok(input)
     }
 
-    // Getting all of the paths.
-    fn global_config_path(&self) -> Result<AbsoluteSystemPathBuf, ConfigError> {
-        let config_dir = config_dir()?.ok_or(ConfigError::NoGlobalConfigPath)?;
-
-        Ok(config_dir.join_components(&[TURBO_TOKEN_DIR, TURBO_TOKEN_FILE]))
-    }
     fn local_config_path(&self) -> AbsoluteSystemPathBuf {
         self.repo_root.join_components(&[".turbo", "config.json"])
     }

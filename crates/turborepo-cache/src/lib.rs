@@ -16,23 +16,23 @@ pub(crate) mod artifact_body;
 /// A wrapper for the cache that uses a worker pool to perform cache operations
 mod async_cache;
 /// The core cache creation and restoration logic.
-pub mod cache_archive;
+mod cache_archive;
 pub mod config;
 /// Human-readable duration parsing (e.g. "7d", "24h")
 pub mod duration;
 /// On-disk file names for local cache entries.
 mod format;
 /// File system cache
-pub mod fs;
+mod fs;
 /// Remote cache
-pub mod http;
+mod http;
 /// A wrapper that allows reads and writes from the file system and remote
 /// cache.
 mod multiplexer;
 mod outage_breaker;
 /// Cache signature authentication lets users provide a private key to sign
 /// their cache payloads.
-pub mod signature_authentication;
+mod signature_authentication;
 /// Human-readable byte size parsing (e.g. "10GB", "500MB")
 pub mod size;
 mod store;
@@ -45,6 +45,7 @@ use std::time::Duration;
 pub use async_cache::AsyncCache;
 use camino::Utf8PathBuf;
 pub use format::{EntryFile, EntryFileKind, EntryPaths, parse_entry_file_name};
+pub use http::UploadMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

@@ -58,11 +58,13 @@ use turborepo_repository::package_graph::{PackageGraph, PackageName, PackageNode
 pub use turborepo_run_cache::RunCache;
 use turborepo_run_context::RepoContext;
 use turborepo_run_opts::{Opts, RemoteCacheDisabledReason};
-use turborepo_run_summary::{ObservabilityHandle, RunTracker, ScmStatePrefetch};
+use turborepo_run_summary::{
+    GlobalEnvVarSummary, GlobalHashSummary, ObservabilityHandle, RunTracker, ScmStatePrefetch,
+};
 use turborepo_scm::{RepoGitIndex, SCM};
 use turborepo_signals::{ShutdownReason, SignalHandler};
 use turborepo_task_access::TaskAccess;
-use turborepo_task_graph::Visitor;
+use turborepo_task_graph::{ExecConfig, Visitor};
 use turborepo_task_hash::{
     GlobalHashableInputs, GlobalHashes, PackageInputsHashes, TaskHasher,
     collect_global_file_hash_inputs, compute_external_deps_hashes, deferred_task_hash_message,
@@ -375,6 +377,64 @@ fn remote_cache_status_message(status: RemoteCacheStatus, api_url: &str) -> (Str
             (msg, true)
         }
     }
+}
+
+/// The run summary's record of the global hash, made from the same inputs
+/// the run's cache key came from.
+fn summarize_global_hash<'a>(
+    inputs: GlobalHashableInputs<'a>,
+) -> Result<GlobalHashSummary<'a>, turborepo_run_summary::Error> {
+    let GlobalHashableInputs {
+        global_cache_key,
+        global_file_hash_map,
+        root_external_dependencies_hash,
+        root_internal_dependencies_hash,
+        env,
+        resolved_env_vars,
+        pass_through_env,
+        env_at_execution_start,
+        engines,
+        ..
+    } = inputs;
+
+    let pass_through =
+        pass_through_env
+            .map(
+                |pass_through_env| -> Result<
+                    turborepo_env::EnvironmentVariablePairs,
+                    turborepo_run_summary::Error,
+                > {
+                    Ok(env_at_execution_start
+                        .from_wildcards(pass_through_env)
+                        .map_err(turborepo_run_summary::Error::Env)?
+                        .to_secret_hashable())
+                },
+            )
+            .transpose()?;
+
+    let engines = engines.map(|engines| engines.into_iter().collect::<BTreeMap<_, _>>());
+
+    Ok(GlobalHashSummary {
+        root_key: global_cache_key,
+        files: global_file_hash_map.into_iter().collect(),
+        // This can be empty in single package mode
+        hash_of_external_dependencies: root_external_dependencies_hash.unwrap_or_default(),
+        hash_of_internal_dependencies: root_internal_dependencies_hash.unwrap_or_default(),
+        environment_variables: GlobalEnvVarSummary {
+            specified: turborepo_run_summary::GlobalEnvConfiguration {
+                env,
+                pass_through_env,
+            },
+            configured: resolved_env_vars
+                .as_ref()
+                .map(|vars| vars.by_source.explicit.to_secret_hashable()),
+            inferred: resolved_env_vars
+                .as_ref()
+                .map(|vars| vars.by_source.matching.to_secret_hashable()),
+            pass_through,
+        },
+        engines,
+    })
 }
 
 impl Run {
@@ -797,22 +857,19 @@ impl Run {
             repo_root,
             scrollback_len,
             Some(interrupt),
-            terminal_sink.clone(),
+            terminal_sink,
         )?;
 
-        // The terminal sink is disabled while the TUI owns the screen.
-        // Whatever ends the render thread — normal shutdown, a render
-        // error, a panic — output must return to the stream sink
-        // immediately: a mid-run TUI death would otherwise leave the rest
-        // of the run executing in silence, with every task's output
-        // dropped. Task output must always have a live sink.
+        // The TUI thread owns the `ScreenGuard` on `terminal_sink`, so normal
+        // shutdown, render errors, and panics all drop the guard and restore
+        // streaming automatically. This task surfaces render errors and panics
+        // in tracing.
         let handle = tokio::spawn(async move {
             match handle.await {
                 Ok(Err(e)) => tracing::error!("error encountered rendering tui: {e}"),
                 Err(e) => tracing::error!("render thread panicked: {e}"),
                 Ok(Ok(())) => {}
             }
-            terminal_sink.enable();
         });
 
         Ok(Some((sender, handle)))
@@ -1455,6 +1512,7 @@ impl Run {
         }
 
         let global_hash_inputs = self.global_hashable_inputs(hash_inputs);
+        let global_hash_summary = summarize_global_hash(global_hash_inputs)?;
 
         let run_tracker = RunTracker::new(
             self.execution.start_at,
@@ -1465,12 +1523,29 @@ impl Run {
         )
         .with_scm_state_prefetch(scm_state_prefetch);
 
+        let run_opts = &self.execution.opts.run_opts;
+        // The task graph reads execution settings from a plain struct the run
+        // builds here, not from the CLI's option type.
+        let exec = ExecConfig {
+            pass_through_args: &run_opts.pass_through_args,
+            tasks: &run_opts.tasks,
+            concurrency: run_opts.concurrency,
+            env_mode: run_opts.env_mode,
+            continue_on_error: run_opts.continue_on_error,
+            log_order: run_opts.log_order,
+            log_prefix: run_opts.log_prefix,
+            single_package: run_opts.single_package,
+            is_github_actions: run_opts.is_github_actions,
+            ui_mode: run_opts.ui_mode,
+        };
+
         let mut visitor = Visitor::new(
             self.repo.as_ref(),
             self.services.run_cache.clone(),
             run_tracker,
             &self.execution.task_access,
-            &self.execution.opts.run_opts,
+            run_opts,
+            exec,
             hash_inputs.package_inputs_hashes.clone(),
             &self.execution.env_at_execution_start,
             &hash_inputs.global_hashes,
@@ -1533,7 +1608,7 @@ impl Run {
             .finish(
                 exit_code,
                 &self.execution.filtered_pkgs,
-                global_hash_inputs,
+                global_hash_summary,
                 &self.execution.engine,
                 &self.execution.env_at_execution_start,
                 self.execution.opts.scope_opts.pkg_inference_root.as_deref(),
@@ -1943,6 +2018,19 @@ impl turborepo_query_api::QueryRun for Run {
             .collect()
     }
 
+    fn collect_task_dependents(
+        &self,
+        task_ids: &HashSet<turborepo_query_api::QueryTaskId>,
+    ) -> HashSet<turborepo_query_api::QueryTaskId> {
+        let task_ids = task_ids.iter().map(engine_task_id).collect();
+        self.execution
+            .engine
+            .collect_task_dependents(&task_ids)
+            .iter()
+            .map(query_task_id)
+            .collect()
+    }
+
     fn calculate_affected_packages(
         &self,
         base: Option<String>,
@@ -2059,15 +2147,97 @@ fn emit_graphviz_warning() -> Result<(), io::Error> {
 
 #[cfg(test)]
 mod tests {
-    use std::{future::pending, time::Duration};
+    use std::{
+        collections::{BTreeMap, HashMap},
+        future::pending,
+        time::Duration,
+    };
 
+    use turbopath::RelativeUnixPathBuf;
+    use turborepo_env::EnvironmentVariableMap;
     use turborepo_run_opts::RemoteCacheDisabledReason;
     use turborepo_signals::ShutdownReason;
+    use turborepo_task_hash::GlobalHashableInputs;
+    use turborepo_types::EnvMode;
 
     use super::{
         CacheShutdownOutcome, ForceShutdownReason, RemoteCacheStatus, RemoteCacheUnavailableReason,
-        Run, remote_cache_status_message,
+        Run, remote_cache_status_message, summarize_global_hash,
     };
+
+    #[test]
+    fn summary_records_the_global_hash_inputs() {
+        let env_at_execution_start = EnvironmentVariableMap::default();
+        let summary = summarize_global_hash(GlobalHashableInputs {
+            global_cache_key: "cache-key",
+            global_file_hash_map: HashMap::from([(
+                RelativeUnixPathBuf::new(".gitignore").unwrap(),
+                "file-hash".to_string(),
+            )]),
+            root_external_dependencies_hash: Some("external-deps"),
+            root_internal_dependencies_hash: Some("internal-deps"),
+            engines: Some(HashMap::from([("node", ">=18")])),
+            env: &[],
+            resolved_env_vars: None,
+            pass_through_env: None,
+            env_mode: EnvMode::Strict,
+            framework_inference: false,
+            env_at_execution_start: &env_at_execution_start,
+            global_configuration: false,
+        })
+        .unwrap();
+
+        assert_eq!(summary.root_key, "cache-key");
+        assert_eq!(
+            summary.files,
+            BTreeMap::from([(
+                RelativeUnixPathBuf::new(".gitignore").unwrap(),
+                "file-hash".to_string()
+            )])
+        );
+        assert_eq!(summary.hash_of_external_dependencies, "external-deps");
+        assert_eq!(summary.hash_of_internal_dependencies, "internal-deps");
+        assert_eq!(summary.engines, Some(BTreeMap::from([("node", ">=18")])));
+        assert!(summary.environment_variables.pass_through.is_none());
+    }
+
+    #[test]
+    fn summary_resolves_pass_through_variables() {
+        let env_at_execution_start = EnvironmentVariableMap::from(HashMap::from([(
+            "NEXT_PUBLIC_URL".to_string(),
+            "https://example.com".to_string(),
+        )]));
+        let pass_through_env = [String::from("NEXT_PUBLIC_*")];
+        let summary = summarize_global_hash(GlobalHashableInputs {
+            global_cache_key: "cache-key",
+            global_file_hash_map: HashMap::default(),
+            root_external_dependencies_hash: None,
+            root_internal_dependencies_hash: None,
+            engines: None,
+            env: &[],
+            resolved_env_vars: None,
+            pass_through_env: Some(&pass_through_env),
+            env_mode: EnvMode::Strict,
+            framework_inference: false,
+            env_at_execution_start: &env_at_execution_start,
+            global_configuration: false,
+        })
+        .unwrap();
+
+        assert_eq!(
+            summary.environment_variables.specified.pass_through_env,
+            Some(pass_through_env.as_slice())
+        );
+        let pass_through = summary
+            .environment_variables
+            .pass_through
+            .expect("pass-through variables are resolved");
+        assert_eq!(pass_through.len(), 1);
+        assert!(
+            pass_through[0].starts_with("NEXT_PUBLIC_URL="),
+            "{pass_through:?}"
+        );
+    }
 
     #[test]
     fn remote_cache_status_messages_match_prelude_contract() {

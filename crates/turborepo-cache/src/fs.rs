@@ -31,7 +31,7 @@ pub enum Error {
     #[error("Failed to write cache metadata file")]
     MetadataWriteFailure(serde_json::Error, #[backtrace] Backtrace),
     #[error("Invalid file path: {0}")]
-    PathError(#[from] turbopath::PathError, #[backtrace] Backtrace),
+    Path(#[from] turbopath::PathError, #[backtrace] Backtrace),
     #[error(transparent)]
     Archive(#[from] crate::cache_archive::Error),
 }
@@ -361,6 +361,7 @@ impl FSCache {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn evict(&self, max_age: Option<Duration>, max_size: Option<u64>) -> (u64, u64) {
         evict_cache_dir(self.cache_directory.as_ref(), max_age, max_size)
     }
@@ -670,7 +671,7 @@ mod test {
     use turbopath::AnchoredSystemPath;
     use turborepo_analytics::start_analytics;
     use turborepo_api_client::{APIAuth, APIClient};
-    use turborepo_types::Credential;
+    use turborepo_secret::Credential;
     use turborepo_vercel_api_mock::start_test_server;
 
     use super::*;
