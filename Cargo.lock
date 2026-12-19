@@ -8997,7 +8997,6 @@ dependencies = [
  "turborepo-hash",
  "turborepo-log",
  "turborepo-stdio",
- "turborepo-telemetry",
  "wax",
  "which",
 ]

@@ -52,6 +52,7 @@ mod test_utils;
 pub use file_hash_mode::FileHashMode;
 pub use git_cli::GitCli;
 pub use oid_hash::OidHash;
+pub use package_deps::FileHashMethod;
 pub use repo_index::{RepoGitIndex, walk_candidate_files};
 pub use slowest_files::{SlowestFile, SlowestFiles};
 pub use worktree::WorktreeInfo;
