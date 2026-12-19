@@ -47,6 +47,8 @@ pub enum Error {
     #[error(transparent)]
     GlobalHash(#[from] global_hash::Error),
     #[error(transparent)]
+    RunSummary(#[from] turborepo_run_summary::Error),
+    #[error(transparent)]
     TaskHash(#[from] TaskHashError),
     #[error(transparent)]
     #[diagnostic(transparent)]

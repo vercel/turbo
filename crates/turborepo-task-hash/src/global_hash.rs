@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{HashMap, HashSet},
     str::FromStr,
 };
 
@@ -17,7 +17,6 @@ use turborepo_repository::{
     package_manager::{self, PackageManager},
     toolchain::RootDependencyInputs,
 };
-use turborepo_run_summary::{GlobalEnvVarSummary, GlobalHashSummary};
 use turborepo_scm::SCM;
 use turborepo_types::{EnvMode, GlobalHashInputs as GlobalHashInputsTrait};
 
@@ -274,64 +273,6 @@ impl<'a> GlobalHashableInputs<'a> {
         };
 
         global_hashable.hash()
-    }
-}
-
-// Implement TryFrom for GlobalHashSummary from GlobalHashableInputs
-impl<'a> TryFrom<GlobalHashableInputs<'a>> for GlobalHashSummary<'a> {
-    type Error = turborepo_run_summary::Error;
-
-    fn try_from(global_hashable_inputs: GlobalHashableInputs<'a>) -> Result<Self, Self::Error> {
-        let GlobalHashableInputs {
-            global_cache_key,
-            global_file_hash_map,
-            root_external_dependencies_hash,
-            root_internal_dependencies_hash,
-            env,
-            resolved_env_vars,
-            pass_through_env,
-            env_at_execution_start,
-            engines,
-            ..
-        } = global_hashable_inputs;
-
-        let pass_through = pass_through_env
-            .map(
-                |pass_through_env| -> Result<
-                    turborepo_env::EnvironmentVariablePairs,
-                    turborepo_run_summary::Error,
-                > {
-                    Ok(env_at_execution_start
-                        .from_wildcards(pass_through_env)
-                        .map_err(turborepo_run_summary::Error::Env)?
-                        .to_secret_hashable())
-                },
-            )
-            .transpose()?;
-
-        let engines = engines.map(|engines| engines.into_iter().collect::<BTreeMap<_, _>>());
-
-        Ok(Self {
-            root_key: global_cache_key,
-            files: global_file_hash_map.into_iter().collect(),
-            // This can be empty in single package mode
-            hash_of_external_dependencies: root_external_dependencies_hash.unwrap_or_default(),
-            hash_of_internal_dependencies: root_internal_dependencies_hash.unwrap_or_default(),
-            environment_variables: GlobalEnvVarSummary {
-                specified: turborepo_run_summary::GlobalEnvConfiguration {
-                    env,
-                    pass_through_env,
-                },
-                configured: resolved_env_vars
-                    .as_ref()
-                    .map(|vars| vars.by_source.explicit.to_secret_hashable()),
-                inferred: resolved_env_vars
-                    .as_ref()
-                    .map(|vars| vars.by_source.matching.to_secret_hashable()),
-                pass_through,
-            },
-            engines,
-        })
     }
 }
 
