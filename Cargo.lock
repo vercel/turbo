@@ -9274,7 +9274,6 @@ dependencies = [
  "turborepo-hash",
  "turborepo-repository",
  "turborepo-scm",
- "turborepo-task-executor",
  "turborepo-task-id",
  "turborepo-telemetry",
  "turborepo-types",
