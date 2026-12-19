@@ -10,6 +10,7 @@ use crate::{
     Args,
     cli::{self, resolve_configuration_from_args, resolve_configuration_from_args_and_root},
     config::{ConfigurationOptions, Error as ConfigError, resolve_turbo_config_path},
+    env::Env,
 };
 
 pub(crate) mod affected_tests;
@@ -42,6 +43,7 @@ pub struct CommandBase {
     pub repo_root: AbsoluteSystemPathBuf,
     pub color_config: ColorConfig,
     pub opts: Opts,
+    pub env: Env,
     version: &'static str,
     /// The root configuration loaded while resolving settings. `None` when the
     /// command is constructed from options without reading configuration.
@@ -59,8 +61,10 @@ impl CommandBase {
         repo_root: AbsoluteSystemPathBuf,
         version: &'static str,
         color_config: ColorConfig,
+        env: &Env,
     ) -> Result<Self, cli::Error> {
-        let (config, root_config) = resolve_configuration_from_args_and_root(&repo_root, &args)?;
+        let (config, root_config) =
+            resolve_configuration_from_args_and_root(&repo_root, &args, env)?;
         let (run_selector, execution_selector) = args.selectors();
         let opts = Opts::new(&repo_root, &run_selector, &execution_selector, config)?;
 
@@ -68,6 +72,7 @@ impl CommandBase {
             repo_root,
             color_config,
             opts,
+            env: env.clone(),
             version,
             root_config,
         })
@@ -80,12 +85,14 @@ impl CommandBase {
         repo_root: AbsoluteSystemPathBuf,
         version: &'static str,
         color_config: ColorConfig,
+        env: Env,
     ) -> Self {
         Self {
             repo_root,
             color_config,
             version,
             opts,
+            env,
             root_config: None,
         }
     }
@@ -94,8 +101,9 @@ impl CommandBase {
     pub fn load_config(
         repo_root: &AbsoluteSystemPath,
         args: &Args,
+        env: &Env,
     ) -> Result<ConfigurationOptions, ConfigError> {
-        resolve_configuration_from_args(repo_root, args)
+        resolve_configuration_from_args(repo_root, args, env)
     }
 
     pub fn opts(&self) -> &Opts {
