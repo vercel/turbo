@@ -2348,6 +2348,58 @@ mod tests {
         assert_eq!(scoped, vec![path(".gitignore"), path("pkg/keep.js")]);
     }
 
+    /// Post-filtering with a newly discovered untracked `.gitignore` that has
+    /// no negations must still check ancestor directories (e.g. `dist/`).
+    #[test]
+    fn test_untracked_gitignore_directory_rule_prunes_descendants_on_post_filter() {
+        let tempdir = TempDir::new().unwrap();
+        let root = tempdir.path();
+        git(root, &["init"]);
+        let repo = test_git_repo(root);
+
+        write_file(root, "packages/new/.gitignore", "dist/\n");
+        write_file(root, "packages/new/dist/output.js", "ignored build output");
+        write_file(
+            root,
+            "packages/new/dist/nested/bundle.js",
+            "ignored nested output",
+        );
+        write_file(root, "packages/new/src/index.js", "tracked source");
+
+        let index = make_index(vec![], vec![]);
+
+        let mut full =
+            find_untracked_files(&repo, &index.ls_tree_hashes, &index.status_entries, None)
+                .unwrap()
+                .paths;
+        full.sort();
+        assert_eq!(
+            full,
+            vec![
+                path("packages/new/.gitignore"),
+                path("packages/new/src/index.js"),
+            ]
+        );
+
+        let prefixes = [path("packages/new")];
+        let mut scoped = find_untracked_files(
+            &repo,
+            &index.ls_tree_hashes,
+            &index.status_entries,
+            Some(&prefixes),
+        )
+        .unwrap()
+        .paths;
+        scoped.sort();
+        assert_eq!(
+            scoped,
+            vec![
+                path("packages/new/.gitignore"),
+                path("packages/new/src/index.js"),
+            ]
+        );
+    }
+
     /// `info/exclude` is located by asking git and its rules are applied to the
     /// untracked walk.
     #[test]

@@ -125,15 +125,30 @@ impl IgnoreSnapshot {
         has_whitelists
     }
 
-    /// Evaluates whether `path` is ignored using the full ancestor chain
-    /// followed by `info/exclude` and the global excludes file.
+    /// Evaluates whether `path` or any of its ancestor directories beneath
+    /// `self.root` is ignored using the full ancestor chain followed by
+    /// `info/exclude` and the global excludes file.
     pub fn is_ignored_path(&self, path: &Path, is_dir: bool) -> bool {
         let mut chain = Vec::new();
-        let parent = if is_dir {
-            path
-        } else {
-            path.parent().unwrap_or(&self.root)
-        };
+        let mut ancestors = Vec::new();
+        let mut current = path.parent();
+        while let Some(dir) = current {
+            if dir == self.root {
+                break;
+            }
+            ancestors.push(dir);
+            current = dir.parent();
+        }
+        // Check from shallowest ancestor directory downward: git cannot
+        // re-include files beneath an excluded directory.
+        for ancestor in ancestors.into_iter().rev() {
+            let parent = ancestor.parent().unwrap_or(&self.root);
+            self.ancestor_chain(parent, &mut chain);
+            if self.is_ignored(&chain, ancestor, true) {
+                return true;
+            }
+        }
+        let parent = path.parent().unwrap_or(&self.root);
         self.ancestor_chain(parent, &mut chain);
         self.is_ignored(&chain, path, is_dir)
     }
