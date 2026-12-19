@@ -33,21 +33,21 @@ use turborepo_task_executor::{
     InternalError as TaskInternalError, TaskOutput, command_invokes_turbo,
 };
 use turborepo_task_hash::{
-    DeferredHashInputs, Error as TaskHashError, GlobalHashableInputs, GlobalHashes,
-    PackageInputsHashes, TaskHashRequest, TaskHasher,
+    DeferredHashInputs, Error as TaskHashError, GlobalHashes, PackageInputsHashes, TaskHashRequest,
+    TaskHasher,
 };
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::{
     EventBuilder, TrackedErrors, generic::GenericEventBuilder, task::PackageTaskEventBuilder,
 };
-use turborepo_types::{EnvMode, ResolvedLogOrder, ResolvedLogPrefix};
+use turborepo_types::{EnvMode, ResolvedLogOrder, ResolvedLogPrefix, RunOptsHashInfo, RunOptsInfo};
 use turborepo_ui::{ColorSelector, sender::UISender};
 use wax::Program;
 
-use crate::{Engine, TaskGraphRunOpts};
+use crate::{Engine, ExecConfig};
 
 // This holds the whole world
-pub struct Visitor<'a, R: TaskGraphRunOpts> {
+pub struct Visitor<'a, R> {
     color_cache: ColorSelector,
     dry: bool,
     global_env_mode: EnvMode,
@@ -55,6 +55,7 @@ pub struct Visitor<'a, R: TaskGraphRunOpts> {
     manager: ProcessManager,
     repo: &'a RepoContext,
     run_opts: &'a R,
+    exec: ExecConfig<'a>,
     run_cache: Arc<RunCache>,
     run_tracker: RunTracker,
     task_access: &'a TaskAccess,
@@ -233,7 +234,7 @@ type DependencyOutputHashes = (
     HashSet<TaskId<'static>>,
 );
 
-impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
+impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> Visitor<'a, R> {
     pub fn with_managed_environment(
         mut self,
         tools: Arc<dyn turborepo_task_executor::ManagedEnvironment>,
@@ -252,6 +253,7 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
         run_tracker: RunTracker,
         task_access: &'a TaskAccess,
         run_opts: &'a R,
+        exec: ExecConfig<'a>,
         package_inputs_hashes: PackageInputsHashes,
         env_at_execution_start: &'a EnvironmentVariableMap,
         global_hashes: &'a GlobalHashes,
@@ -288,7 +290,7 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
 
             let color_cache = ColorSelector::default();
 
-            let grouping_mode = match run_opts.log_order() {
+            let grouping_mode = match exec.log_order {
                 ResolvedLogOrder::Stream => GroupingMode::Passthrough,
                 ResolvedLogOrder::Grouped => GroupingMode::Grouped,
             };
@@ -312,11 +314,12 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
         Ok(Self {
             color_cache,
             dry: false,
-            global_env_mode: run_opts.env_mode(),
+            global_env_mode: exec.env_mode,
             grouping_layer,
             manager,
             repo,
             run_opts,
+            exec,
             run_cache,
             run_tracker,
             task_access,
@@ -736,7 +739,7 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
             self.precompute_task_hashes(&engine, telemetry)
         })?;
 
-        let concurrency = self.run_opts.concurrency() as usize;
+        let concurrency = self.exec.concurrency as usize;
         let (node_sender, mut node_stream) = mpsc::channel(concurrency);
 
         let engine_handle = {
@@ -1001,7 +1004,7 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
                     let task_prefix = self.prefix(&info);
                     // The display label always includes the task name for
                     // CI group markers, even when log_prefix is None.
-                    let display_label = if TaskGraphRunOpts::single_package(self.run_opts) {
+                    let display_label = if self.exec.single_package {
                         info.task().to_string()
                     } else {
                         format!("{}:{}", info.package(), info.task())
@@ -1154,7 +1157,7 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
     #[tracing::instrument(skip(
         self,
         packages,
-        global_hash_inputs,
+        global_hash_summary,
         engine,
         env_at_execution_start,
     ))]
@@ -1162,7 +1165,7 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
         self,
         exit_code: i32,
         packages: &HashSet<PackageName>,
-        global_hash_inputs: GlobalHashableInputs<'_>,
+        global_hash_summary: GlobalHashSummary<'_>,
         engine: &Engine,
         env_at_execution_start: &EnvironmentVariableMap,
         pkg_inference_root: Option<&AnchoredSystemPath>,
@@ -1176,8 +1179,6 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
             ..
         } = self;
         let ui = repo.color_config;
-
-        let global_hash_summary = GlobalHashSummary::try_from(global_hash_inputs)?;
 
         // output any warnings that we collected while running tasks
         if let Ok(warnings) = self.warnings.lock()
@@ -1223,10 +1224,8 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
     }
 
     pub(crate) fn prefix<'b>(&self, task_id: &'b TaskId) -> Cow<'b, str> {
-        match self.run_opts.log_prefix() {
-            ResolvedLogPrefix::Task if TaskGraphRunOpts::single_package(self.run_opts) => {
-                task_id.task().into()
-            }
+        match self.exec.log_prefix {
+            ResolvedLogPrefix::Task if self.exec.single_package => task_id.task().into(),
             ResolvedLogPrefix::Task => format!("{}:{}", task_id.package(), task_id.task()).into(),
             ResolvedLogPrefix::None => "".into(),
         }
@@ -1234,7 +1233,7 @@ impl<'a, R: TaskGraphRunOpts> Visitor<'a, R> {
 
     // Task ID as displayed in error messages
     pub(crate) fn display_task_id(&self, task_id: &TaskId) -> String {
-        match TaskGraphRunOpts::single_package(self.run_opts) {
+        match self.exec.single_package {
             true => task_id.task().to_string(),
             false => task_id.to_string(),
         }
