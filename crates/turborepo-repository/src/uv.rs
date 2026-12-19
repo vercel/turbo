@@ -59,8 +59,8 @@ use crate::{
     prune_knowledge::{PruneDomain, PrunePlan},
     relationships::{DependencyKind, Relationship},
     task_contracts::{
-        CommandMapTarget, DependencySourceInputs, PrunePackageMode, ScopeTaskContract,
-        TaskContract, TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
+        DependencySourceInputs, PrunePackageMode, ScopeTaskContract, TaskContract,
+        TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
     },
     toolchain::{
         self, DiscoverPackageScopesFuture, DiscoverPackagesFuture, DiscoveredPackage,
@@ -2194,7 +2194,7 @@ impl UvTaskContract {
             )),
             Arc::new(self),
         )
-        .with_command_map_target(CommandMapTarget::Python)
+        .with_command_map_key(ToolchainId::PYTHON.into_command_map_key())
         .with_entrypoint_domain(TaskEntrypointDomain::new("uv"))
         .with_prune_package_mode(PrunePackageMode::NativeDomain(
             crate::prune_knowledge::PYTHON_PRUNE_DOMAIN.clone(),

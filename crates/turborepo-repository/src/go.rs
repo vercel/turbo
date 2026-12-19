@@ -39,8 +39,8 @@ use crate::{
     prune_knowledge::{PruneDomain, PrunePlan},
     relationships::{DependencyKind, Relationship, RelationshipTarget},
     task_contracts::{
-        CommandMapTarget, DependencySourceInputs, PrunePackageMode, ScopeTaskContract,
-        TaskContract, TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
+        DependencySourceInputs, PrunePackageMode, ScopeTaskContract, TaskContract,
+        TaskEntrypointDomain, TaskEnvironmentDomain, TaskEnvironmentRequirement,
     },
     toolchain::{
         self, DerivedInputSafety, DerivedOutputs, DiscoverPackageScopesFuture,
@@ -1770,7 +1770,7 @@ impl GoTaskContract {
             )),
             Arc::new(self),
         )
-        .with_command_map_target(CommandMapTarget::Go)
+        .with_command_map_key(ToolchainId::GO.into_command_map_key())
         .with_entrypoint_domain(TaskEntrypointDomain::new("go"))
         .with_prune_package_mode(PrunePackageMode::NativeDomain(
             crate::prune_knowledge::GO_PRUNE_DOMAIN.clone(),

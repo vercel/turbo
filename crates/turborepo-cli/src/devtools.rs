@@ -24,6 +24,7 @@ use turborepo_turbo_json::TurboJsonReader;
 use crate::{
     Args,
     commands::{CommandBase, managed},
+    env::Env,
 };
 
 /// Task graph builder that uses the proper `EngineBuilder` logic.
@@ -34,16 +35,18 @@ use crate::{
 pub struct ProperTaskGraphBuilder {
     repo_root: AbsoluteSystemPathBuf,
     args: Args,
+    env: Env,
     /// The identity of the managed tools activated for turbo's probes.
     managed: Option<String>,
 }
 
 impl ProperTaskGraphBuilder {
     /// Create a new proper task graph builder
-    pub fn new(repo_root: AbsoluteSystemPathBuf, args: Args) -> Self {
+    pub fn new(repo_root: AbsoluteSystemPathBuf, args: Args, env: Env) -> Self {
         Self {
             repo_root,
             args,
+            env,
             managed: None,
         }
     }
@@ -82,11 +85,12 @@ impl ProperTaskGraphBuilder {
             self.repo_root.clone(),
             crate::get_version(),
             ColorConfig::new(true),
+            self.env.clone(),
         )
     }
 
     fn resolve_opts(&self) -> Result<Opts, TaskGraphError> {
-        let config = CommandBase::load_config(&self.repo_root, &self.args)
+        let config = CommandBase::load_config(&self.repo_root, &self.args, &self.env)
             .map_err(|error| TaskGraphError::BuildError(error.to_string()))?;
         let root_turbo_json_path = config
             .root_turbo_json_path(&self.repo_root)
@@ -292,7 +296,7 @@ mod tests {
     use turborepo_devtools::RepositoryGraphBuilder;
 
     use super::ProperTaskGraphBuilder;
-    use crate::Args;
+    use crate::{Args, Env};
 
     fn setup_cargo(root: &AbsoluteSystemPathBuf) {
         root.join_components(&["crates", "rust-app", "src"])
@@ -327,7 +331,7 @@ mod tests {
                 .collect(),
         )
         .expect("parse devtools arguments");
-        ProperTaskGraphBuilder::new(root.clone(), args)
+        ProperTaskGraphBuilder::new(root.clone(), args, Env::capture())
     }
 
     fn builder_with_config(
@@ -341,7 +345,7 @@ mod tests {
             OsString::from("--no-open"),
         ])
         .expect("parse devtools arguments");
-        ProperTaskGraphBuilder::new(root.clone(), args)
+        ProperTaskGraphBuilder::new(root.clone(), args, Env::capture())
     }
 
     fn setup_javascript(root: &AbsoluteSystemPathBuf) {

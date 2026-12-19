@@ -22,7 +22,7 @@ use turborepo_secret::Credential;
 use turborepo_vercel_api::ArtifactHeaders;
 
 use crate::{
-    CacheError, CacheHitMetadata, CacheOpts, CacheSource, LazyScmState,
+    CacheError, CacheHitMetadata, CacheOpts, CacheSource,
     artifact_body::{ARTIFACT_MEMORY_THRESHOLD, Artifact, ArtifactBody},
     cache_archive,
     signature_authentication::{ArtifactSignatureAuthenticator, SignatureError},
@@ -224,7 +224,6 @@ pub struct HTTPCache {
     outage_breaker: crate::outage_breaker::OutageBreaker,
     analytics_recorder: Option<AnalyticsSender>,
     uploads: Arc<Mutex<UploadMap>>,
-    scm_state: LazyScmState,
     prefetched: Mutex<HashMap<String, PrefetchSlot>>,
 }
 
@@ -235,7 +234,6 @@ impl HTTPCache {
         opts: &CacheOpts,
         api_auth: APIAuth,
         analytics_recorder: Option<AnalyticsSender>,
-        scm_state: LazyScmState,
     ) -> Result<HTTPCache, Error> {
         let remote_cache_opts = opts.remote_cache_opts.as_ref();
         let wants_signature = remote_cache_opts.is_some_and(|o| o.signature);
@@ -278,7 +276,6 @@ impl HTTPCache {
             availability: RemoteAvailability::new(),
             outage_breaker: Default::default(),
             analytics_recorder,
-            scm_state,
             prefetched: Mutex::new(HashMap::new()),
         })
     }
@@ -557,6 +554,8 @@ impl HTTPCache {
         hash: &str,
         files: &[AnchoredSystemPathBuf],
         duration: u64,
+        sha: Option<&str>,
+        dirty_hash: Option<&str>,
     ) -> Result<(), Error> {
         // Spool the compressed artifact: small artifacts stay in memory while
         // large ones roll to an anonymous temporary file, so retained memory
@@ -567,18 +566,25 @@ impl HTTPCache {
         let files = files.to_vec();
         let artifact =
             tokio::task::spawn_blocking(move || Artifact::from_files(&anchor, &files)).await??;
-        self.put_body(hash, artifact.body().clone(), duration).await
+        self.put_body(hash, artifact.body().clone(), duration, sha, dirty_hash)
+            .await
     }
 
     /// Uploads an already-built archive. Shared with the local cache so a
     /// combined local+remote write builds and compresses the artifact exactly
     /// once.
+    ///
+    /// `sha` and `dirty_hash` are the Git state the entry records as its
+    /// provenance, sent as the `x-artifact-*` headers. They arrive as data
+    /// from the caller, which decides when they are worth waiting for.
     #[tracing::instrument(skip_all)]
     pub(crate) async fn put_body(
         &self,
         hash: &str,
         body: Arc<ArtifactBody>,
         duration: u64,
+        sha: Option<&str>,
+        dirty_hash: Option<&str>,
     ) -> Result<(), Error> {
         let body_len = body.len();
 
@@ -588,9 +594,8 @@ impl HTTPCache {
             .map(|signer| body.generate_tag(signer, hash))
             .transpose()?;
 
-        let resolved_scm = self.scm_state.get_resolved().await;
-        let sha = resolved_scm.and_then(|s| s.sha.clone());
-        let dirty_hash = resolved_scm.and_then(|s| s.dirty_hash.clone());
+        let sha = sha.map(str::to_owned);
+        let dirty_hash = dirty_hash.map(str::to_owned);
 
         tracing::debug!("uploading {}", hash);
 
@@ -1086,10 +1091,12 @@ impl ArtifactStore for HTTPCache {
         key: &'a str,
         artifact: &'a Arc<Artifact>,
         duration: u64,
+        sha: Option<&'a str>,
+        dirty_hash: Option<&'a str>,
     ) -> StoreFuture<'a, Result<(), CacheError>> {
         let body = artifact.body().clone();
         Box::pin(async move {
-            self.put_body(key, body, duration)
+            self.put_body(key, body, duration, sha, dirty_hash)
                 .await
                 .map_err(CacheError::from)
         })
@@ -1129,7 +1136,7 @@ mod test {
     use turborepo_vercel_api_mock::start_test_server;
 
     use crate::{
-        CacheOpts, CacheSource, LazyScmState,
+        CacheOpts, CacheSource,
         http::{APIAuth, HTTPCache},
         signature_authentication::{ArtifactSignatureAuthenticator, SignatureError},
         test_cases::{TestCase, get_test_cases, validate_analytics},
@@ -1158,14 +1165,7 @@ mod test {
             team_slug: None,
         };
 
-        HTTPCache::new(
-            api_client,
-            &opts,
-            api_auth,
-            None,
-            LazyScmState::resolved(None),
-        )
-        .unwrap()
+        HTTPCache::new(api_client, &opts, api_auth, None).unwrap()
     }
 
     /// A compressed archive containing one file, `name`, with `contents`.
@@ -1202,7 +1202,6 @@ mod test {
             &opts,
             api_auth,
             None,
-            LazyScmState::resolved(None),
         )
         .unwrap()
     }
@@ -1344,7 +1343,6 @@ mod test {
                 team_slug: None,
             },
             None,
-            LazyScmState::resolved(None),
         )?);
 
         let put = server
@@ -1404,7 +1402,9 @@ mod test {
             assert!(!cache.is_disabled());
             assert!(!cache.disable_writes_read_only());
             assert!(matches!(
-                cache.put(&repo_root_path, "later-upload", &[], 1).await,
+                cache
+                    .put(&repo_root_path, "later-upload", &[], 1, None, None)
+                    .await,
                 Err(crate::http::Error::ForbiddenRemoteCacheWrite)
             ));
         }
@@ -1476,7 +1476,7 @@ mod test {
         ));
         assert!(matches!(
             cache
-                .put(&repo_root_path, "after-read-denied", &[], 1)
+                .put(&repo_root_path, "after-read-denied", &[], 1, None, None)
                 .await,
             Err(crate::http::Error::ForbiddenRemoteCacheWrite)
         ));
@@ -1554,14 +1554,7 @@ mod test {
         let (analytics_recorder, analytics_handle) =
             start_analytics(api_auth.clone(), api_client.clone());
 
-        let cache = HTTPCache::new(
-            api_client,
-            &opts,
-            api_auth,
-            Some(analytics_recorder),
-            LazyScmState::resolved(None),
-        )
-        .unwrap();
+        let cache = HTTPCache::new(api_client, &opts, api_auth, Some(analytics_recorder)).unwrap();
 
         // Should be a cache miss at first
         let miss = cache.fetch(&repo_root_path, hash).await?;
@@ -1569,7 +1562,7 @@ mod test {
 
         let anchored_files: Vec<_> = files.iter().map(|f| f.path().to_owned()).collect();
         cache
-            .put(&repo_root_path, hash, &anchored_files, duration)
+            .put(&repo_root_path, hash, &anchored_files, duration, None, None)
             .await?;
 
         let cache_response = cache.exists(hash).await?.unwrap();
@@ -1653,7 +1646,6 @@ mod test {
                 &opts,
                 api_auth.clone(),
                 None,
-                LazyScmState::resolved(None),
             )
             .unwrap()
         };
@@ -1665,6 +1657,8 @@ mod test {
                 hash,
                 std::slice::from_ref(&file_path),
                 duration,
+                None,
+                None,
             )
             .await?;
 
@@ -1721,12 +1715,7 @@ mod test {
             team_slug: None,
         };
 
-        let scm_state = LazyScmState::resolved(Some(crate::CacheScmState {
-            sha: Some("abc123def456".to_string()),
-            dirty_hash: Some("dirty789".to_string()),
-        }));
-
-        let cache = HTTPCache::new(api_client, &opts, api_auth, None, scm_state).unwrap();
+        let cache = HTTPCache::new(api_client, &opts, api_auth, None).unwrap();
 
         let anchored_files: Vec<_> = test_case
             .files
@@ -1734,7 +1723,14 @@ mod test {
             .map(|f| f.path().to_owned())
             .collect();
         cache
-            .put(&repo_root_path, &hash, &anchored_files, test_case.duration)
+            .put(
+                &repo_root_path,
+                &hash,
+                &anchored_files,
+                test_case.duration,
+                Some("abc123def456"),
+                Some("dirty789"),
+            )
             .await?;
 
         // Verify exists returns scm metadata
@@ -1792,14 +1788,7 @@ mod test {
         };
 
         // No SCM state available
-        let cache = HTTPCache::new(
-            api_client,
-            &opts,
-            api_auth,
-            None,
-            LazyScmState::resolved(None),
-        )
-        .unwrap();
+        let cache = HTTPCache::new(api_client, &opts, api_auth, None).unwrap();
 
         let anchored_files: Vec<_> = test_case
             .files
@@ -1807,7 +1796,14 @@ mod test {
             .map(|f| f.path().to_owned())
             .collect();
         cache
-            .put(&repo_root_path, &hash, &anchored_files, test_case.duration)
+            .put(
+                &repo_root_path,
+                &hash,
+                &anchored_files,
+                test_case.duration,
+                None,
+                None,
+            )
             .await?;
 
         // Without SCM state, sha and dirty_hash should be None
@@ -2646,16 +2642,7 @@ mod test {
             team_slug: None,
         };
 
-        let cache = Arc::new(
-            HTTPCache::new(
-                api_client,
-                &opts,
-                api_auth,
-                None,
-                LazyScmState::resolved(None),
-            )
-            .unwrap(),
-        );
+        let cache = Arc::new(HTTPCache::new(api_client, &opts, api_auth, None).unwrap());
 
         // Test concurrent access to the auth mutex
         let handles: Vec<_> = (0..5)
@@ -2772,13 +2759,7 @@ mod test {
             team_slug: None,
         };
 
-        let result = HTTPCache::new(
-            api_client,
-            &opts,
-            api_auth,
-            None,
-            LazyScmState::resolved(None),
-        );
+        let result = HTTPCache::new(api_client, &opts, api_auth, None);
 
         let err = result.err().expect("expected an error for short key");
         assert_snapshot!(err.to_string(), @"artifact signature error");
@@ -2821,13 +2802,7 @@ mod test {
             team_slug: None,
         };
 
-        let result = HTTPCache::new(
-            api_client,
-            &opts,
-            api_auth,
-            None,
-            LazyScmState::resolved(None),
-        );
+        let result = HTTPCache::new(api_client, &opts, api_auth, None);
 
         assert!(result.is_ok());
     }
@@ -2864,13 +2839,7 @@ mod test {
             team_slug: None,
         };
 
-        let result = HTTPCache::new(
-            api_client,
-            &opts,
-            api_auth,
-            None,
-            LazyScmState::resolved(None),
-        );
+        let result = HTTPCache::new(api_client, &opts, api_auth, None);
 
         assert!(result.is_ok());
     }
@@ -2905,13 +2874,7 @@ mod test {
             team_slug: None,
         };
 
-        let result = HTTPCache::new(
-            api_client,
-            &opts,
-            api_auth,
-            None,
-            LazyScmState::resolved(None),
-        );
+        let result = HTTPCache::new(api_client, &opts, api_auth, None);
 
         // The flag should not force an error when no key exists at all.
         // It only enforces minimum length on keys that ARE set.
@@ -2939,7 +2902,6 @@ mod test {
                 team_slug: None,
             },
             None,
-            LazyScmState::resolved(None),
         )
         .unwrap()
     }
@@ -2994,7 +2956,7 @@ mod test {
             .await;
 
         cache
-            .put_body(hash, spooled_artifact_body(&artifact)?, 7)
+            .put_body(hash, spooled_artifact_body(&artifact)?, 7, None, None)
             .await?;
 
         signed_at_build.assert_calls_async(1).await;
@@ -3054,7 +3016,7 @@ mod test {
 
         let artifact = archive_bytes("out.txt", "unsigned")?;
         let error = cache
-            .put_body("unsigned", spooled_artifact_body(&artifact)?, 1)
+            .put_body("unsigned", spooled_artifact_body(&artifact)?, 1, None, None)
             .await
             .unwrap_err();
         assert!(matches!(

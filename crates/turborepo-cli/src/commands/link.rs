@@ -34,6 +34,11 @@ pub enum Error {
     HomeDirectoryNotFound,
     #[error("User not found. Please login to Turborepo first by running {command}.")]
     TokenNotFound { command: StyledObject<&'static str> },
+    #[error(
+        "Vercel CLI is using a device-bound DPoP login, which Turborepo cannot reuse. Run \
+         {command} to create a Turborepo session."
+    )]
+    VercelDpopLogin { command: StyledObject<&'static str> },
     // User decided to not link the remote cache
     #[error("Link cancelled.")]
     NotLinking,
@@ -175,14 +180,14 @@ pub async fn link(
     let api_url = base.opts().api_client_opts.api_url.clone();
     let api_client = base.api_client()?;
 
-    let mut token =
-        base.opts()
-            .api_client_opts
-            .token
-            .clone()
-            .ok_or_else(|| Error::TokenNotFound {
-                command: base.color_config.apply(BOLD.apply_to("`npx turbo login`")),
-            })?;
+    let mut token = base.opts().api_client_opts.token.clone().ok_or_else(|| {
+        let command = base.color_config.apply(BOLD.apply_to("`npx turbo login`"));
+        if base.opts().api_client_opts.vercel_dpop_login_detected {
+            Error::VercelDpopLogin { command }
+        } else {
+            Error::TokenNotFound { command }
+        }
+    })?;
     if token.is_saved_vercel()
         && let Ok(Some(refreshed)) = turborepo_auth::get_token_with_refresh().await
         && refreshed.is_saved_vercel()
@@ -432,6 +437,7 @@ mod test {
             repo_root.clone(),
             "1.0.0",
             ColorConfig::new(false),
+            crate::Env::capture(),
         );
 
         let result = link::link(&mut base, None, false, false).await;
@@ -630,6 +636,7 @@ mod test {
             repo_root.clone(),
             "1.0.0",
             ColorConfig::new(false),
+            crate::Env::capture(),
         );
 
         link::link(&mut base, None, true, false).await?;
@@ -647,6 +654,55 @@ mod test {
         let team_id = updated_config.team_id();
 
         assert_eq!(team_id, Some(turborepo_vercel_api_mock::EXPECTED_TEAM_ID));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_link_reports_vercel_dpop_login_when_token_is_missing() -> Result<()> {
+        let tmp_dir = TempDir::new().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp_dir.path()).unwrap();
+        let repo_root = root.join_component("repo");
+        repo_root.create_dir_all().unwrap();
+        repo_root
+            .join_component("turbo.json")
+            .create_with_contents("{}")
+            .unwrap();
+        repo_root
+            .join_component("package.json")
+            .create_with_contents("{}")
+            .unwrap();
+
+        let vercel_cli = root.join_component("com.vercel.cli");
+        vercel_cli.create_dir_all().unwrap();
+        vercel_cli
+            .join_component("config.json")
+            .create_with_contents(r#"{"dpopLogin": true}"#)
+            .unwrap();
+
+        let file_inputs = turborepo_config::ConfigurationFileInputs {
+            global_config_path: root.join_components(&["turborepo", "config.json"]),
+            global_auth_path: root.join_components(&["turborepo", "auth.json"]),
+            legacy_auth_path: Some(vercel_cli.join_component("auth.json")),
+        };
+
+        let config = TurborepoConfigBuilder::new(&repo_root)
+            .build_with_inputs(std::collections::HashMap::new(), file_inputs)?;
+
+        let mut base = CommandBase::from_opts(
+            Opts::new(&repo_root, &Default::default(), &Default::default(), config)?,
+            repo_root,
+            "1.0.0",
+            ColorConfig::new(false),
+        );
+
+        let err = link::link(&mut base, None, false, true).await.unwrap_err();
+        assert!(matches!(err, link::Error::VercelDpopLogin { .. }), "{err}");
+        assert!(
+            err.to_string().contains("device-bound DPoP login")
+                && err.to_string().contains("turbo login"),
+            "{err}"
+        );
 
         Ok(())
     }

@@ -194,6 +194,7 @@ mod test {
             login_url_source: None,
             preflight: false,
             sso_login_callback_port: None,
+            vercel_dpop_login_detected: false,
         };
         let login_opts = ManualLoginOptions::from(&api_opts);
         assert_eq!(
@@ -220,6 +221,7 @@ mod test {
             login_url_source: None,
             preflight: false,
             sso_login_callback_port: None,
+            vercel_dpop_login_detected: false,
         };
         let login_opts = ManualLoginOptions::from(&api_opts);
         assert_eq!(
