@@ -3,6 +3,8 @@ import child_process, {
   type ChildProcess,
   type ExecException
 } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
 import {
   spyConsole,
   spyExit,
@@ -13,6 +15,17 @@ import {
 import { describe, it, expect, jest } from "@jest/globals";
 import { TurboIgnoreTelemetry, TelemetryConfig } from "@turbo/telemetry";
 import { turboIgnore } from "../src/ignore";
+
+const rootPackageJson = JSON.parse(
+  fs.readFileSync(path.resolve(__dirname, "../../../package.json"), "utf8")
+) as { devDependencies?: { turbo?: string } };
+const rootTurboVersion = rootPackageJson.devDependencies?.turbo;
+const expectedTurboPkg = rootTurboVersion
+  ? `turbo@${rootTurboVersion}`
+  : "turbo@^2";
+const expectedTurboVersionLog = rootTurboVersion
+  ? `Inferred turbo version "${rootTurboVersion}" from "package.json"`
+  : 'Inferred turbo version ^2 based on "tasks" in "turbo.json"';
 
 function expectBuild(mockExit: SpyExit) {
   expect(mockExit.exit).toHaveBeenCalledWith(1);
@@ -63,7 +76,7 @@ describe("turboIgnore()", () => {
       "npx",
       [
         "-y",
-        "turbo@^2",
+        expectedTurboPkg,
         "run",
         "build",
         "--filter=test-workspace...[HEAD^]",
@@ -106,7 +119,7 @@ describe("turboIgnore()", () => {
       "npx",
       [
         "-y",
-        "turbo@^2",
+        expectedTurboPkg,
         "run",
         "build",
         "--filter=test-workspace...[HEAD^]",
@@ -157,7 +170,7 @@ describe("turboIgnore()", () => {
       "npx",
       [
         "-y",
-        "turbo@^2",
+        expectedTurboPkg,
         "run",
         "build",
         "--filter=test-workspace...[too-far-back]",
@@ -201,7 +214,7 @@ describe("turboIgnore()", () => {
       "npx",
       [
         "-y",
-        "turbo@^2",
+        expectedTurboPkg,
         "run",
         "build",
         "--filter=test-workspace...[HEAD^]",
@@ -306,7 +319,7 @@ describe("turboIgnore()", () => {
         "Using Turborepo to determine if this project is affected by the commit...\n"
       ],
       ["≫  ", 'Inferred "test-app" as workspace from "package.json"'],
-      ["≫  ", 'Inferred turbo version ^2 based on "tasks" in "turbo.json"'],
+      ["≫  ", expectedTurboVersionLog],
       ["≫  ", 'Using "build" as the task as it was unspecified'],
       [
         "≫  ",
@@ -314,7 +327,7 @@ describe("turboIgnore()", () => {
       ],
       [
         "≫  ",
-        'Analyzing results of `npx -y turbo@^2 run build --filter="test-app...[last-deployed-sha]" --dry=json`'
+        `Analyzing results of \`npx -y ${expectedTurboPkg} run build --filter="test-app...[last-deployed-sha]" --dry=json\``
       ],
       ["≫  ", "This project and its dependencies are not affected"],
       [expect.stringContaining("⏭ Ignoring the change")]
@@ -356,7 +369,7 @@ describe("turboIgnore()", () => {
         "Using Turborepo to determine if this project is affected by the commit...\n"
       ],
       ["≫  ", 'Inferred "test-app" as workspace from "package.json"'],
-      ["≫  ", 'Inferred turbo version ^2 based on "tasks" in "turbo.json"'],
+      ["≫  ", expectedTurboVersionLog],
       ["≫  ", 'Using "workspace#build" as the task from the arguments'],
       [
         "≫  ",
@@ -364,7 +377,7 @@ describe("turboIgnore()", () => {
       ],
       [
         "≫  ",
-        'Analyzing results of `npx -y turbo@^2 run "workspace#build" --filter="test-app...[last-deployed-sha]" --dry=json`'
+        `Analyzing results of \`npx -y ${expectedTurboPkg} run "workspace#build" --filter="test-app...[last-deployed-sha]" --dry=json\``
       ],
       ["≫  ", 'This commit affects "test-app"'],
       [expect.stringContaining("✓ Proceeding with deployment")]
@@ -403,7 +416,7 @@ describe("turboIgnore()", () => {
         "Using Turborepo to determine if this project is affected by the commit...\n"
       ],
       ["≫  ", 'Inferred "test-app" as workspace from "package.json"'],
-      ["≫  ", 'Inferred turbo version ^2 based on "tasks" in "turbo.json"'],
+      ["≫  ", expectedTurboVersionLog],
       ["≫  ", 'Using "build" as the task as it was unspecified'],
       [
         "≫  ",
@@ -411,7 +424,7 @@ describe("turboIgnore()", () => {
       ],
       [
         "≫  ",
-        'Analyzing results of `npx -y turbo@^2 run build --filter="test-app...[last-deployed-sha]" --dry=json`'
+        `Analyzing results of \`npx -y ${expectedTurboPkg} run build --filter="test-app...[last-deployed-sha]" --dry=json\``
       ],
       ["≫  ", 'This commit affects "test-app" and 1 dependency (ui)'],
       [expect.stringContaining("✓ Proceeding with deployment")]
@@ -450,7 +463,7 @@ describe("turboIgnore()", () => {
         "Using Turborepo to determine if this project is affected by the commit...\n"
       ],
       ["≫  ", 'Inferred "test-app" as workspace from "package.json"'],
-      ["≫  ", 'Inferred turbo version ^2 based on "tasks" in "turbo.json"'],
+      ["≫  ", expectedTurboVersionLog],
       ["≫  ", 'Using "build" as the task as it was unspecified'],
       [
         "≫  ",
@@ -458,7 +471,7 @@ describe("turboIgnore()", () => {
       ],
       [
         "≫  ",
-        'Analyzing results of `npx -y turbo@^2 run build --filter="test-app...[last-deployed-sha]" --dry=json`'
+        `Analyzing results of \`npx -y ${expectedTurboPkg} run build --filter="test-app...[last-deployed-sha]" --dry=json\``
       ],
       [
         "≫  ",
@@ -509,7 +522,7 @@ describe("turboIgnore()", () => {
         "Using Turborepo to determine if this project is affected by the commit...\n"
       ],
       ["≫  ", 'Inferred "test-app" as workspace from "package.json"'],
-      ["≫  ", 'Inferred turbo version ^2 based on "tasks" in "turbo.json"'],
+      ["≫  ", expectedTurboVersionLog],
       ["≫  ", 'Using "workspace#build" as the task from the arguments'],
       [
         "≫  ",
@@ -518,7 +531,7 @@ describe("turboIgnore()", () => {
       ["≫  ", "Falling back to ref HEAD^2"],
       [
         "≫  ",
-        'Analyzing results of `npx -y turbo@^2 run "workspace#build" --filter="test-app...[HEAD^2]" --dry=json`'
+        `Analyzing results of \`npx -y ${expectedTurboPkg} run "workspace#build" --filter="test-app...[HEAD^2]" --dry=json\``
       ],
       ["≫  ", 'This commit affects "test-app"'],
       [expect.stringContaining("✓ Proceeding with deployment")]
@@ -545,7 +558,7 @@ describe("turboIgnore()", () => {
       "npx",
       [
         "-y",
-        "turbo@^2",
+        expectedTurboPkg,
         "run",
         "build",
         "--filter=test-app...[HEAD^]",
@@ -558,7 +571,7 @@ describe("turboIgnore()", () => {
     expect(mockConsole.error).toHaveBeenNthCalledWith(
       1,
       "≫  ",
-      'Failed to parse JSON output from `npx -y turbo@^2 run build --filter="test-app...[HEAD^]" --dry=json`.'
+      `Failed to parse JSON output from \`npx -y ${expectedTurboPkg} run build --filter="test-app...[HEAD^]" --dry=json\`.`
     );
 
     expectBuild(mockExit);
@@ -585,7 +598,7 @@ describe("turboIgnore()", () => {
       "npx",
       [
         "-y",
-        "turbo@^2",
+        expectedTurboPkg,
         "run",
         "build",
         "--filter=test-app...[HEAD^]",
@@ -598,7 +611,7 @@ describe("turboIgnore()", () => {
     expect(mockConsole.error).toHaveBeenNthCalledWith(
       1,
       "≫  ",
-      'Failed to parse JSON output from `npx -y turbo@^2 run build --filter="test-app...[HEAD^]" --dry=json`.'
+      `Failed to parse JSON output from \`npx -y ${expectedTurboPkg} run build --filter="test-app...[HEAD^]" --dry=json\`.`
     );
 
     expectBuild(mockExit);
@@ -617,7 +630,7 @@ describe("turboIgnore()", () => {
         "Using Turborepo to determine if this project is affected by the commit...\n"
       ],
       ["≫  ", 'Inferred "test-app" as workspace from "package.json"'],
-      ["≫  ", 'Inferred turbo version ^2 based on "tasks" in "turbo.json"'],
+      ["≫  ", expectedTurboVersionLog],
       ["≫  ", 'Using "build" as the task as it was unspecified'],
       ["≫  ", "Found commit message: [vercel skip]"],
       [expect.stringContaining("⏭ Ignoring the change")]
@@ -638,7 +651,7 @@ describe("turboIgnore()", () => {
         "Using Turborepo to determine if this project is affected by the commit...\n"
       ],
       ["≫  ", 'Inferred "test-app" as workspace from "package.json"'],
-      ["≫  ", 'Inferred turbo version ^2 based on "tasks" in "turbo.json"'],
+      ["≫  ", expectedTurboVersionLog],
       ["≫  ", 'Using "build" as the task as it was unspecified'],
       ["≫  ", "Found commit message: [vercel deploy]"],
       [expect.stringContaining("✓ Proceeding with deployment")]
@@ -678,7 +691,7 @@ describe("turboIgnore()", () => {
         "Using Turborepo to determine if this project is affected by the commit...\n"
       ],
       ["≫  ", 'Inferred "test-app" as workspace from "package.json"'],
-      ["≫  ", 'Inferred turbo version ^2 based on "tasks" in "turbo.json"'],
+      ["≫  ", expectedTurboVersionLog],
       ["≫  ", 'Using "build" as the task as it was unspecified'],
       [
         "≫  ",
@@ -690,7 +703,7 @@ describe("turboIgnore()", () => {
       ],
       [
         "≫  ",
-        'Analyzing results of `npx -y turbo@^2 run build --filter="test-app...[last-deployed-sha]" --dry=json`'
+        `Analyzing results of \`npx -y ${expectedTurboPkg} run build --filter="test-app...[last-deployed-sha]" --dry=json\``
       ],
       ["≫  ", "This project and its dependencies are not affected"],
       [expect.stringContaining("Ignoring the change")]
@@ -721,7 +734,7 @@ describe("turboIgnore()", () => {
       "npx",
       [
         "-y",
-        "turbo@^2",
+        expectedTurboPkg,
         "run",
         "build",
         "--filter=test-app...[HEAD^]",
@@ -758,7 +771,7 @@ describe("turboIgnore()", () => {
       "npx",
       [
         "-y",
-        "turbo@^2",
+        expectedTurboPkg,
         "run",
         "build",
         "--filter=test-app...[HEAD^]",
