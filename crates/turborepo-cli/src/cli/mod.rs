@@ -25,6 +25,7 @@ use crate::{
         info, link, login, logout, ls, managed, prune, query, run, setup, telemetry, trace, unlink,
     },
     get_version,
+    invocation::Invocation,
 };
 
 mod agent_guidance;
@@ -44,7 +45,9 @@ pub use args::{
     OutputLogsModeArg, PrintEnv, QuerySubcommand, RunArgs, SetupArgs, TelemetryCommand,
     TraceAffectedArgs, TraceCommand, TraceWhyArgs, Verbosity,
 };
-pub(crate) use configuration::resolve_configuration_from_args;
+pub(crate) use configuration::{
+    resolve_configuration_from_args, resolve_configuration_from_args_and_root,
+};
 
 fn exit_with_heap_profile(code: i32) -> ! {
     #[cfg(feature = "heap-dhat")]
@@ -396,13 +399,14 @@ pub fn run(
     logger: &TurboSubscriber,
     color_config: ColorConfig,
     query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
+    invocation: Invocation<'_>,
 ) -> Result<i32, Error> {
     // Help, version, and argument errors exit during parsing. Handle them
     // before creating worker threads, but after the shim has selected the
     // correct local binary and configured diagnostics.
     let cli_args = {
         let _span = tracing::info_span!("cli_arg_parsing").entered();
-        Args::new(env::args_os().collect())
+        Args::new(invocation.args().to_vec())
     };
 
     // Setup must not bootstrap task configuration, agent guidance, HTTP

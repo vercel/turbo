@@ -32,6 +32,7 @@ use turborepo_scm::SCM;
 use turborepo_scope::{
     ChangedFilesDetector, GitChangeDetector, GitRange, TargetSelector, filter::ResolutionError,
 };
+use turborepo_secret::Credential;
 use turborepo_shim::TurboState;
 use turborepo_signals::SignalHandler;
 use turborepo_task_id::{TaskId, TaskName};
@@ -41,9 +42,7 @@ use turborepo_telemetry::events::{
     generic::{DaemonInitStatus, GenericEventBuilder},
     repo::{RepoEventBuilder, RepoType},
 };
-use turborepo_types::{
-    Credential, FilterMode, TaskDefinition, TaskDefinitionHashInfo, TaskInputs, UIMode,
-};
+use turborepo_types::{FilterMode, TaskDefinition, TaskDefinitionHashInfo, TaskInputs, UIMode};
 use turborepo_ui::ColorConfig;
 use turborepo_vercel_api::CachingStatusResponse;
 use url::Url;
@@ -4229,7 +4228,7 @@ mod remote_cache_status_tests {
     use std::{future::Future, sync::Mutex};
 
     use turborepo_run_opts::RemoteCacheDisabledReason;
-    use turborepo_types::Credential;
+    use turborepo_secret::Credential;
     use turborepo_vercel_api::{CachingStatus, CachingStatusResponse};
 
     use super::{

@@ -432,44 +432,6 @@ impl RunOpts {
     }
 }
 
-impl turborepo_task_graph::TaskGraphRunOpts for RunOpts {
-    fn task_args(&self) -> TaskArgs<'_> {
-        self.task_args()
-    }
-
-    fn concurrency(&self) -> u32 {
-        self.concurrency
-    }
-
-    fn env_mode(&self) -> EnvMode {
-        self.env_mode
-    }
-
-    fn continue_on_error(&self) -> ContinueMode {
-        self.continue_on_error
-    }
-
-    fn log_order(&self) -> ResolvedLogOrder {
-        self.log_order
-    }
-
-    fn log_prefix(&self) -> ResolvedLogPrefix {
-        self.log_prefix
-    }
-
-    fn single_package(&self) -> bool {
-        self.single_package
-    }
-
-    fn is_github_actions(&self) -> bool {
-        self.is_github_actions
-    }
-
-    fn ui_mode(&self) -> UIMode {
-        self.ui_mode
-    }
-}
-
 impl<'a> From<OptsInputs<'a>> for RepoOpts {
     fn from(inputs: OptsInputs<'a>) -> Self {
         let root_turbo_json_path = inputs
@@ -741,14 +703,6 @@ impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
     }
 }
 
-impl RunOpts {
-    pub fn should_redirect_stderr_to_stdout(&self) -> bool {
-        // If we're running on GitHub Actions, force everything to stdout
-        // so as not to have out-of-order log lines
-        matches!(self.log_order, ResolvedLogOrder::Grouped) && self.is_github_actions
-    }
-}
-
 // Implement RunOptsInfo for RunOpts to allow use with turborepo-run-summary
 impl turborepo_types::RunOptsHashInfo for RunOpts {
     fn framework_inference(&self) -> bool {
@@ -798,24 +752,6 @@ impl<'a> From<OptsInputs<'a>> for TuiOpts {
     }
 }
 
-// Convert RunOpts to ExecutorConfig for use with the generic task executor
-impl From<&RunOpts> for turborepo_task_executor::ExecutorConfig {
-    fn from(opts: &RunOpts) -> Self {
-        Self {
-            env_mode: opts.env_mode,
-            log_order: opts.log_order,
-            log_prefix: opts.log_prefix,
-            single_package: opts.single_package,
-            is_github_actions: opts.is_github_actions,
-            concurrency: opts.concurrency,
-            ui_mode: opts.ui_mode,
-            continue_on_error: opts.continue_on_error,
-            redirect_stderr_to_stdout: opts.should_redirect_stderr_to_stdout(),
-            framework_inference: opts.framework_inference,
-        }
-    }
-}
-
 #[cfg(test)]
 mod test {
     use serde_json::json;
@@ -848,7 +784,7 @@ mod test {
 
     #[test]
     fn resolved_api_options_preserve_credential_restriction() {
-        use turborepo_types::Credential;
+        use turborepo_secret::Credential;
         let tempdir = TempDir::new().unwrap();
         let repo_root = AbsoluteSystemPathBuf::try_from(tempdir.path()).unwrap();
         for credential in [

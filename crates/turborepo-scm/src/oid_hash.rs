@@ -106,4 +106,26 @@ mod tests {
     fn from_hex_str_rejects_non_hex_ascii() {
         OidHash::from_hex_str("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz");
     }
+
+    #[test]
+    fn file_hashes_key_is_unchanged() {
+        use turbopath::RelativeUnixPathBuf;
+        use turborepo_hash::{FileHashes, TurboHash};
+
+        // The paths and hex values of `turborepo-hash`'s `file_hashes` case,
+        // which pins the same key for the same input.
+        let mut files = vec![
+            (
+                RelativeUnixPathBuf::new("a").unwrap(),
+                OidHash::from_hex_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            ),
+            (
+                RelativeUnixPathBuf::new("c").unwrap(),
+                OidHash::from_hex_str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            ),
+        ];
+        files.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+        assert_eq!(FileHashes(files).hash(), "03e24e42bd35dcaf");
+    }
 }

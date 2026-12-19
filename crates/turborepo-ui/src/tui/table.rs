@@ -172,3 +172,23 @@ impl<'a> StatefulWidget for &'a TaskTable<'a> {
         StatefulWidget::render(table, area, buf, state);
     }
 }
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::tui::input::bound_hint_events;
+
+    #[test]
+    fn test_table_hints_name_bound_keys() {
+        for hint in [
+            TASK_NAVIGATE_INSTRUCTIONS,
+            MORE_BINDS_INSTRUCTIONS,
+            TASK_HEADER,
+        ] {
+            assert!(
+                !bound_hint_events(hint).is_empty(),
+                "no key labels in {hint:?}"
+            );
+        }
+    }
+}

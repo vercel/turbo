@@ -3700,3 +3700,55 @@ fn test_artifact_identity_follows_override_resolution() {
         "an override must report the bytes of the entry it resolves to"
     );
 }
+
+#[test]
+fn test_prune_does_not_loop_on_malformed_nested_package_names() {
+    let contents = serde_json::to_string(&json!({
+        "lockfileVersion": 1,
+        "workspaces": {
+            "": {
+                "name": "monorepo",
+                "dependencies": {
+                    "parent": "1.0.0",
+                    "parent/child": "1.0.0",
+                    "parent/other": "1.0.0",
+                    "parent/@scope/a/b": "1.0.0",
+                    "parent/@scope": "1.0.0"
+                }
+            },
+            "apps/web": {
+                "name": "web",
+                "version": "0.0.0"
+            }
+        },
+        "packages": {
+            "parent": [
+                "parent@1.0.0",
+                "",
+                { "dependencies": { "valid": "1.0.0" } },
+                "sha512-parent"
+            ],
+            "parent/valid": ["valid@1.0.0", "", {}, "sha512-valid"],
+            "parent/child": ["parent/child@1.0.0", "", {}, "sha512-child"],
+            "parent/other": ["foo/bar@1.0.0", "", {}, "sha512-other"],
+            "parent/@scope/a/b": ["@scope/a/b@1.0.0", "", {}, "sha512-scoped-nested"],
+            "parent/@scope": ["@scope@1.0.0", "", {}, "sha512-bad-scope"]
+        }
+    }))
+    .unwrap();
+
+    let lockfile = BunLockfile::from_str(&contents).unwrap();
+    let subgraph = Lockfile::subgraph(&lockfile, &["apps/web".into()], &[]).unwrap();
+    let encoded = String::from_utf8(subgraph.encode().unwrap()).unwrap();
+    let reparsed = BunLockfile::from_str(&encoded).unwrap();
+
+    assert!(reparsed.data.packages.contains_key("parent"));
+    assert!(reparsed.data.packages.contains_key("valid"));
+    assert!(!reparsed.data.packages.contains_key("parent/valid"));
+    assert!(reparsed.data.packages.contains_key("parent/child"));
+    assert!(reparsed.data.packages.contains_key("parent/other"));
+    assert!(!reparsed.data.packages.contains_key("foo/bar"));
+    assert!(reparsed.data.packages.contains_key("parent/@scope/a/b"));
+    assert!(reparsed.data.packages.contains_key("parent/@scope"));
+    assert!(!reparsed.data.packages.contains_key("@scope"));
+}
