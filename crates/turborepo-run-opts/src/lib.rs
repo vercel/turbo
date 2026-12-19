@@ -704,20 +704,6 @@ impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
 }
 
 // Implement RunOptsInfo for RunOpts to allow use with turborepo-run-summary
-impl turborepo_types::RunOptsHashInfo for RunOpts {
-    fn framework_inference(&self) -> bool {
-        self.framework_inference
-    }
-
-    fn single_package(&self) -> bool {
-        self.single_package
-    }
-
-    fn pass_through_args(&self) -> &[String] {
-        &self.pass_through_args
-    }
-}
-
 impl RunOptsInfo for RunOpts {
     fn dry_run(&self) -> Option<DryRunMode> {
         self.dry_run
