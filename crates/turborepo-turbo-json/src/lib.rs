@@ -50,7 +50,7 @@ pub use processed::{
 pub use raw::{
     HasConfigBeyondExtends, Pipeline, RawExperimentalObservability, RawObservabilityOtel,
     RawObservabilityOtelMetrics, RawPackageTurboJson, RawRemoteCacheOptions, RawRootTurboJson,
-    RawTaskDefinition, RawTurboJson,
+    RawTaskDefinition, RawTurboJson, RootConfig,
 };
 pub use setup::{
     AdditionalTool, AdditionalToolSource, ArtifactFormat, ArtifactPlatform, BUILTIN_REGISTRY,
