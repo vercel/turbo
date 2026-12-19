@@ -318,31 +318,12 @@ where
             }
         }
 
-        // Cache save runs after the callback so dependent tasks can start
-        // while we walk the filesystem and write to cache.
-        if should_save_outputs_after_execute(&result)
-            && self
-                .task_access
-                .can_cache(&self.task_hash, &self.task_id_for_display)
-                .unwrap_or(true)
-        {
-            if let Err(e) = self
-                .task_cache
-                .save_outputs(task_duration, telemetry)
-                .instrument(tracing::info_span!("cache_save", task = %self.task_id))
-                .await
-            {
-                error!("error caching output: {e}");
-            } else {
-                self.hash_tracker.insert_expanded_outputs(
-                    self.task_id.clone(),
-                    self.task_cache.expanded_outputs().to_vec(),
-                );
-            }
-        }
+        let should_save = should_save_outputs_after_execute(&result);
 
-        // Tracker bookkeeping happens after the callback so dependents
-        // can start while we update summaries.
+        // Tracker bookkeeping happens after the callback so dependents can
+        // start while we update summaries, and before cache saving so the
+        // task's recorded end_time does not include waiting for Git state
+        // capture or cache writes.
         match result {
             Ok(ExecOutcome::Success(outcome)) => {
                 match outcome {
@@ -370,6 +351,30 @@ where
                 tracker.cancel();
                 self.manager.stop().await;
                 return Err(e);
+            }
+        }
+
+        // Cache save runs after the callback and summary timestamp so
+        // dependent tasks can start and recorded durations reflect task
+        // execution while we walk the filesystem and write to cache.
+        if should_save
+            && self
+                .task_access
+                .can_cache(&self.task_hash, &self.task_id_for_display)
+                .unwrap_or(true)
+        {
+            if let Err(e) = self
+                .task_cache
+                .save_outputs(task_duration, telemetry)
+                .instrument(tracing::info_span!("cache_save", task = %self.task_id))
+                .await
+            {
+                error!("error caching output: {e}");
+            } else {
+                self.hash_tracker.insert_expanded_outputs(
+                    self.task_id.clone(),
+                    self.task_cache.expanded_outputs().to_vec(),
+                );
             }
         }
 
