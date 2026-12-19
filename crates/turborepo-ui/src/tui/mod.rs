@@ -50,4 +50,6 @@ pub enum Error {
     ThreadSpawn(std::io::Error),
     #[error("TUI thread exited unexpectedly")]
     ThreadJoin,
+    #[error("Terminal screen is already owned by another TUI instance")]
+    ScreenAlreadyOwned,
 }
