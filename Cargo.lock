@@ -8405,8 +8405,6 @@ dependencies = [
  "serde_json",
  "test-case",
  "turbopath",
- "turborepo-lockfile-hash",
- "turborepo-lockfiles",
  "turborepo-types",
  "xxhash-rust",
 ]
