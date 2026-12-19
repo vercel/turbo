@@ -5315,8 +5315,8 @@ release: 1.96.0-nightly\n",
         assert!(app.descriptor.dependencies.is_none());
         assert!(app.descriptor.dev_dependencies.is_none());
         assert_eq!(
-            app.native_relationships.as_deref(),
-            Some(&[Relationship::internal("lib-a", DependencyKind::Production)][..])
+            app.native_relationships,
+            [Relationship::internal("lib-a", DependencyKind::Production)]
         );
         assert_eq!(
             app.manifest_path,
@@ -5328,7 +5328,7 @@ release: 1.96.0-nightly\n",
         let workspace = &packages[1];
         assert_eq!(workspace.manifest_path, root.join_component(CARGO_TOML));
         assert!(workspace.descriptor.dependencies.is_none());
-        let workspace_relationships = workspace.native_relationships.as_ref().unwrap();
+        let workspace_relationships = &workspace.native_relationships;
         assert_eq!(workspace_relationships.len(), 3);
         assert_eq!(
             workspace_relationships,
@@ -5398,8 +5398,8 @@ version = "0.1.0"
             .find(|package| package.name.as_deref() == Some("app"))
             .unwrap();
         assert_eq!(
-            app.native_relationships.as_deref(),
-            Some(&[Relationship::internal("lib-a", DependencyKind::Production)][..])
+            app.native_relationships,
+            [Relationship::internal("lib-a", DependencyKind::Production)]
         );
         let ExternalResolutionData::Resolved { completeness, .. } = resolutions[0].data() else {
             panic!("a patched workspace resolves through the lockfile");
