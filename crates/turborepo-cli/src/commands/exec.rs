@@ -13,6 +13,7 @@ use turborepo_ui::ColorConfig;
 use crate::{
     cli::{self, Args, PrintEnv},
     commands::{CommandBase, managed},
+    env::Env,
     get_version,
 };
 
@@ -64,12 +65,14 @@ pub fn run(
     args: &Args,
     command: &[OsString],
     color_config: ColorConfig,
+    env: &Env,
 ) -> Result<i32, cli::Error> {
     let base = CommandBase::new(
         args.clone(),
         repo_root.to_owned(),
         get_version(),
         color_config,
+        env,
     )?;
     if !base.opts.future_flags.experimental_setup {
         return Err(Error::Disabled.into());
@@ -96,12 +99,14 @@ pub fn print_env(
     args: &Args,
     format: PrintEnv,
     color_config: ColorConfig,
+    env: &Env,
 ) -> Result<i32, cli::Error> {
     let base = CommandBase::new(
         args.clone(),
         repo_root.to_owned(),
         get_version(),
         color_config,
+        env,
     )?;
     if !base.opts.future_flags.experimental_setup {
         return Err(Error::Disabled.into());

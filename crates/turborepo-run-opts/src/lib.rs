@@ -119,6 +119,10 @@ pub struct Opts {
     pub run_opts: RunOpts,
     pub runcache_opts: RunCacheOpts,
     pub scope_opts: ScopeOpts,
+    /// Source-control base ref resolved from configuration, when set.
+    pub scm_base: Option<String>,
+    /// Source-control head ref resolved from configuration, when set.
+    pub scm_head: Option<String>,
     pub tui_opts: TuiOpts,
     pub future_flags: FutureFlags,
     pub experimental_observability: Option<turborepo_config::ExperimentalObservabilityOptions>,
@@ -137,6 +141,16 @@ pub struct Opts {
 }
 
 impl Opts {
+    /// The base ref from configuration (`TURBO_SCM_BASE` or a config file).
+    pub fn scm_base(&self) -> Option<&str> {
+        self.scm_base.as_deref()
+    }
+
+    /// The head ref from configuration (`TURBO_SCM_HEAD` or a config file).
+    pub fn scm_head(&self) -> Option<&str> {
+        self.scm_head.as_deref()
+    }
+
     pub fn synthesize_command(&self) -> String {
         let mut cmd = format!("turbo run {}", self.run_opts.tasks.join(" "));
         for pattern in &self.scope_opts.filter_patterns {
@@ -208,6 +222,8 @@ impl Opts {
             cache_dir_result.path, cache_dir_result.is_shared_worktree
         );
 
+        let scm_base = config.scm_base().map(str::to_owned);
+        let scm_head = config.scm_head().map(str::to_owned);
         let inputs = OptsInputs {
             repo_root,
             run_selector,
@@ -218,7 +234,7 @@ impl Opts {
         };
         let run_opts = RunOpts::try_from(inputs)?;
         let cache_opts = CacheOpts::try_from(inputs)?;
-        let scope_opts = scope_opts_from_inputs(inputs)?;
+        let scope_opts = scope_opts_from_inputs(inputs, scm_base.as_deref(), scm_head.as_deref())?;
         let runcache_opts = RunCacheOpts::from(inputs);
         let api_client_opts = APIClientOpts::from(inputs);
         let repo_opts = RepoOpts::from(inputs);
@@ -269,6 +285,8 @@ impl Opts {
             run_opts,
             cache_opts,
             scope_opts,
+            scm_base,
+            scm_head,
             runcache_opts,
             api_client_opts,
             tui_opts,
@@ -562,7 +580,11 @@ fn parse_concurrency(concurrency_raw: &str) -> Result<u32, self::Error> {
     clippy::result_large_err,
     reason = "scope options preserve structured config errors"
 )]
-fn scope_opts_from_inputs(inputs: OptsInputs<'_>) -> Result<ScopeOpts, Error> {
+fn scope_opts_from_inputs(
+    inputs: OptsInputs<'_>,
+    scm_base: Option<&str>,
+    scm_head: Option<&str>,
+) -> Result<ScopeOpts, Error> {
     let pkg_inference_root = inputs
         .execution_selector
         .pkg_inference_root
@@ -570,14 +592,10 @@ fn scope_opts_from_inputs(inputs: OptsInputs<'_>) -> Result<ScopeOpts, Error> {
         .map(AnchoredSystemPathBuf::from_raw)
         .transpose()?;
 
-    let affected_range = inputs.execution_selector.affected.then(|| {
-        let scm_base = inputs.config.scm_base();
-        let scm_head = inputs.config.scm_head();
-        (
-            scm_base.map(|b| b.to_owned()),
-            scm_head.map(|h| h.to_string()),
-        )
-    });
+    let affected_range = inputs
+        .execution_selector
+        .affected
+        .then(|| (scm_base.map(str::to_owned), scm_head.map(str::to_owned)));
 
     Ok(ScopeOpts {
         global_deps: inputs.execution_selector.global_deps.clone(),
@@ -968,6 +986,8 @@ mod test {
                 sso_login_callback_port: None,
             },
             scope_opts,
+            scm_base: None,
+            scm_head: None,
             run_opts,
             cache_opts,
             runcache_opts,
