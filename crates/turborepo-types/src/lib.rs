@@ -377,6 +377,10 @@ pub struct APIClientOpts {
     pub preflight: bool,
     /// Port for SSO login callback (non-Vercel flows only)
     pub sso_login_callback_port: Option<u16>,
+    /// Whether no Turborepo/legacy token was found and Vercel CLI has a
+    /// device-bound DPoP login.
+    #[serde(skip)]
+    pub vercel_dpop_login_detected: bool,
 }
 
 /// Repository options.

@@ -56,7 +56,21 @@ impl<T: TokenClient> LogoutOptions<T> {
         }
 
         match AuthTokens::clear_from_config_file(path) {
-            Ok(()) => {}
+            Ok(()) => {
+                // Non-object JSON (such as `null` or `[]`) and empty files pass
+                // through `unset_path` unchanged, leaving `turborepo/auth.json`
+                // classified as invalid instead of an explicit `{}` logout
+                // marker. Normalize auth files so subsequent reads do not fall
+                // back to a preserved legacy credential.
+                if saved_vercel
+                    && !matches!(
+                        crate::read_auth_file_state(path)?,
+                        crate::AuthFileState::LoggedOut
+                    )
+                {
+                    path.create_with_contents_secret("{}")?;
+                }
+            }
             Err(Error::JsonRewrite(_)) => path.create_with_contents_secret("{}")?,
             Err(err) => return Err(err),
         }
@@ -89,7 +103,15 @@ impl<T: TokenClient> LogoutOptions<T> {
         &self,
         vercel_client: &impl TokenClient,
     ) -> Result<(), Error> {
-        let paths = AuthPaths::from_environment()?;
+        let turbo_paths = AuthPaths::turbo_from_environment()?;
+        let has_turbo_auth = turbo_paths
+            .turbo_auth_path()
+            .is_some_and(|path| path.try_exists().unwrap_or(false));
+        let paths = if has_turbo_auth {
+            turbo_paths
+        } else {
+            AuthPaths::from_environment()?
+        };
         let mut revoked = std::collections::HashMap::<String, bool>::new();
         let mut first_error = None;
         for (path, saved_vercel) in [
@@ -327,14 +349,141 @@ mod tests {
                 1,
                 "duplicate saved tokens must be revoked once"
             );
-            for path in [&auth_path, &legacy_path] {
-                assert_eq!(
-                    path.read_to_string().unwrap().contains("synthetic-saved"),
-                    fail,
-                    "failed revocations remain retryable; successful revocations clear all \
-                     duplicate stores"
-                );
+            assert_eq!(
+                auth_path
+                    .read_to_string()
+                    .unwrap()
+                    .contains("synthetic-saved"),
+                fail,
+                "failed revocations remain retryable; successful revocations clear turbo auth"
+            );
+            assert!(
+                legacy_path
+                    .read_to_string()
+                    .unwrap()
+                    .contains("synthetic-saved"),
+                "legacy Vercel auth file must stay untouched when Turbo has its own auth.json"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn logout_preserves_legacy_auth_across_repeated_calls_when_turbo_auth_exists() {
+        let _lock = crate::auth::tests::ENV_LOCK.lock().await;
+        let turbo_dir = tempdir().unwrap();
+        let vercel_dir = tempdir().unwrap();
+        let auth_path =
+            AbsoluteSystemPathBuf::try_from(turbo_dir.path().join("turborepo/auth.json")).unwrap();
+        let legacy_path =
+            AbsoluteSystemPathBuf::try_from(vercel_dir.path().join("com.vercel.cli/auth.json"))
+                .unwrap();
+        fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+        auth_path
+            .create_with_contents(r#"{"token":"turbo-session"}"#)
+            .unwrap();
+        legacy_path
+            .create_with_contents(r#"{"token":"vercel-legacy-session"}"#)
+            .unwrap();
+
+        unsafe {
+            env::set_var("TURBO_CONFIG_DIR_PATH", turbo_dir.path());
+            env::set_var("VERCEL_CONFIG_DIR_PATH", vercel_dir.path());
+        }
+
+        let vercel = VercelRevoker {
+            calls: Default::default(),
+            fail: false,
+        };
+        let options = LogoutOptions {
+            color_config: ColorConfig::new(false),
+            api_client: MockApiClient {
+                succeed_delete_request: true,
+            },
+            invalidate: true,
+            path: None,
+        };
+
+        options.remove_tokens_with_vercel(&vercel).await.unwrap();
+        options.remove_tokens_with_vercel(&vercel).await.unwrap();
+
+        unsafe {
+            env::remove_var("TURBO_CONFIG_DIR_PATH");
+            env::remove_var("VERCEL_CONFIG_DIR_PATH");
+        }
+
+        assert_eq!(auth_path.read_to_string().unwrap(), "{}");
+        assert_eq!(
+            legacy_path.read_to_string().unwrap(),
+            r#"{"token":"vercel-legacy-session"}"#
+        );
+        let revoked = vercel.calls.lock().unwrap();
+        assert_eq!(revoked.len(), 1);
+        assert_eq!(revoked[0].expose(), "turbo-session");
+    }
+
+    #[tokio::test]
+    async fn logout_normalizes_non_object_turbo_auth_so_legacy_auth_is_not_reloaded() {
+        let _lock = crate::auth::tests::ENV_LOCK.lock().await;
+        for initial in ["null", "", "[]"] {
+            let turbo_dir = tempdir().unwrap();
+            let vercel_dir = tempdir().unwrap();
+            let auth_path =
+                AbsoluteSystemPathBuf::try_from(turbo_dir.path().join("turborepo/auth.json"))
+                    .unwrap();
+            let legacy_path =
+                AbsoluteSystemPathBuf::try_from(vercel_dir.path().join("com.vercel.cli/auth.json"))
+                    .unwrap();
+            fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+            fs::create_dir_all(legacy_path.parent().unwrap()).unwrap();
+            auth_path.create_with_contents(initial).unwrap();
+            legacy_path
+                .create_with_contents(r#"{"token":"vercel-legacy-session"}"#)
+                .unwrap();
+
+            unsafe {
+                env::set_var("TURBO_CONFIG_DIR_PATH", turbo_dir.path());
+                env::set_var("VERCEL_CONFIG_DIR_PATH", vercel_dir.path());
             }
+
+            let options = LogoutOptions {
+                color_config: ColorConfig::new(false),
+                api_client: MockApiClient {
+                    succeed_delete_request: true,
+                },
+                invalidate: false,
+                path: None,
+            };
+
+            options.remove_tokens().await.unwrap();
+            let reloaded = crate::get_token_with_refresh().await.unwrap();
+
+            unsafe {
+                env::remove_var("TURBO_CONFIG_DIR_PATH");
+                env::remove_var("VERCEL_CONFIG_DIR_PATH");
+            }
+
+            assert_eq!(
+                auth_path.read_to_string().unwrap(),
+                "{}",
+                "initial content {initial:?} should be normalized to a logout marker"
+            );
+            assert!(
+                matches!(
+                    crate::read_auth_file_state(&auth_path).unwrap(),
+                    crate::AuthFileState::LoggedOut
+                ),
+                "initial content {initial:?} should classify as logged out"
+            );
+            assert!(
+                reloaded.is_none(),
+                "legacy token must not reload after logout for initial content {initial:?}"
+            );
+            assert_eq!(
+                legacy_path.read_to_string().unwrap(),
+                r#"{"token":"vercel-legacy-session"}"#,
+                "legacy Vercel auth file must stay untouched"
+            );
         }
     }
 

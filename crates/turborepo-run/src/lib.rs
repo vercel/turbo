@@ -351,6 +351,17 @@ fn remote_cache_status_message(status: RemoteCacheStatus, api_url: &str) -> (Str
                      TURBO_TEAM, or run \"turbo login\" and \"turbo link\")"
                         .to_string()
                 }
+                RemoteCacheDisabledReason::VercelDpopLogin => {
+                    "Remote caching disabled (Vercel CLI is using a device-bound DPoP login \
+                     \u{2014} run \"turbo login\" to create a Turborepo session)"
+                        .to_string()
+                }
+                RemoteCacheDisabledReason::RequestedWithVercelDpopLogin => {
+                    "Remote caching disabled (remote cache requested \u{2014} Vercel CLI is using \
+                     a device-bound DPoP login; run \"turbo login\" and \"turbo link\", or set \
+                     TURBO_TOKEN and TURBO_TEAM)"
+                        .to_string()
+                }
             };
             (msg, false)
         }
@@ -2277,6 +2288,33 @@ mod tests {
             (
                 "Remote caching disabled (remote cache requested — set TURBO_TOKEN and \
                  TURBO_TEAM, or run \"turbo login\" and \"turbo link\")"
+                    .to_string(),
+                false,
+            )
+        );
+        assert_eq!(
+            remote_cache_status_message(
+                RemoteCacheStatus::Disabled(RemoteCacheDisabledReason::VercelDpopLogin),
+                "https://cache.example.com",
+            ),
+            (
+                "Remote caching disabled (Vercel CLI is using a device-bound DPoP login — run \
+                 \"turbo login\" to create a Turborepo session)"
+                    .to_string(),
+                false,
+            )
+        );
+        assert_eq!(
+            remote_cache_status_message(
+                RemoteCacheStatus::Disabled(
+                    RemoteCacheDisabledReason::RequestedWithVercelDpopLogin
+                ),
+                "https://cache.example.com",
+            ),
+            (
+                "Remote caching disabled (remote cache requested — Vercel CLI is using a \
+                 device-bound DPoP login; run \"turbo login\" and \"turbo link\", or set \
+                 TURBO_TOKEN and TURBO_TEAM)"
                     .to_string(),
                 false,
             )

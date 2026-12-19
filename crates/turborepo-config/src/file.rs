@@ -130,7 +130,7 @@ impl AuthFile {
 impl ResolvedConfigurationOptions for AuthFile {
     fn get_configuration_options(
         &self,
-        _existing_config: &ConfigurationOptions,
+        existing_config: &ConfigurationOptions,
     ) -> Result<ConfigurationOptions, Error> {
         let load_token =
             |path: &AbsoluteSystemPath| -> Result<Option<turborepo_auth::Token>, Error> {
@@ -154,30 +154,52 @@ impl ResolvedConfigurationOptions for AuthFile {
                 }
             };
 
-        let mut token = self
-            .path
-            .as_deref()
-            .map(load_token)
-            .transpose()?
-            .flatten()
-            .map(|token| Credential::saved_vercel(token.into_inner().expose().into()));
+        let (mut token, suppress_legacy_fallback) = match self.path.as_deref() {
+            Some(path) => match turborepo_auth::read_auth_file_state(path) {
+                Ok(turborepo_auth::AuthFileState::Tokens(tokens)) => (tokens.token, false),
+                Ok(turborepo_auth::AuthFileState::LoggedOut) => (None, true),
+                Ok(turborepo_auth::AuthFileState::AbsentOrInvalid) => (None, false),
+                Err(turborepo_auth::Error::Io(error)) => {
+                    return Err(Error::FailedToReadConfig {
+                        config_path: path.to_owned(),
+                        error,
+                    });
+                }
+                Err(e) => return Err(e.into()),
+            },
+            None => (None, false),
+        };
 
         if token.is_none() {
             token = self.fallback.clone();
         }
 
         if token.is_none()
+            && !suppress_legacy_fallback
             && let Some(path) = self.legacy_path.as_ref()
         {
             token = load_token(path)?
                 .map(|token| Credential::saved_vercel(token.into_inner().expose().into()));
         }
 
-        Ok(token.map_or_else(ConfigurationOptions::default, |token| {
-            ConfigurationOptions {
+        if let Some(token) = token {
+            return Ok(ConfigurationOptions {
                 token: Some(token),
                 ..Default::default()
-            }
-        }))
+            });
+        }
+
+        let vercel_dpop_login_detected = existing_config.credential().is_none()
+            && turborepo_auth::is_vercel(existing_config.api_url())
+            && self
+                .legacy_path
+                .as_deref()
+                .and_then(AbsoluteSystemPath::parent)
+                .is_some_and(turborepo_auth::has_vercel_dpop_login_in_dir);
+
+        Ok(ConfigurationOptions {
+            vercel_dpop_login_detected: vercel_dpop_login_detected.then_some(true),
+            ..Default::default()
+        })
     }
 }
