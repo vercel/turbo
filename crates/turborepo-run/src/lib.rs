@@ -11,7 +11,7 @@ mod error;
 mod managed;
 
 pub use managed::ManagedRun;
-pub use turborepo_task_graph::ManagedEnvironment;
+pub use turborepo_task_executor::ManagedEnvironment;
 pub(crate) mod scope;
 #[cfg(test)]
 mod task_definition_test;
@@ -64,7 +64,7 @@ use turborepo_run_summary::{
 use turborepo_scm::{RepoGitIndex, SCM};
 use turborepo_signals::{ShutdownReason, SignalHandler};
 use turborepo_task_access::TaskAccess;
-use turborepo_task_graph::{ExecConfig, Visitor};
+use turborepo_task_executor::{ExecConfig, Visitor};
 use turborepo_task_hash::{
     GlobalHashableInputs, GlobalHashes, PackageInputsHashes, TaskHasher,
     collect_global_file_hash_inputs, compute_external_deps_hashes, deferred_task_hash_message,
