@@ -100,6 +100,12 @@ impl RelativeUnixPath {
 
     pub fn join_component(&self, segment: &str) -> RelativeUnixPathBuf {
         debug_assert!(!segment.contains('/'));
+        if self.0.is_empty() {
+            return RelativeUnixPathBuf(segment.to_owned());
+        }
+        if self.0.ends_with('/') {
+            return RelativeUnixPathBuf(format!("{}{}", &self.0, segment));
+        }
         RelativeUnixPathBuf(format!("{}/{}", &self.0, segment))
     }
 }
@@ -151,5 +157,23 @@ mod test {
         let stripped = path.strip_prefix(prefix).unwrap();
 
         assert_eq!(stripped.as_str(), "bar/baz");
+    }
+
+    #[test]
+    fn test_join_component_on_empty_path_has_no_leading_separator() {
+        let path = RelativeUnixPath::new("").unwrap();
+
+        let joined = path.join_component("foo");
+
+        assert_eq!(joined.as_str(), "foo");
+    }
+
+    #[test]
+    fn test_join_component_on_trailing_separator_path_has_no_double_separator() {
+        let path = RelativeUnixPath::new("foo/").unwrap();
+
+        let joined = path.join_component("bar");
+
+        assert_eq!(joined.as_str(), "foo/bar");
     }
 }
