@@ -11,16 +11,21 @@ use std::{
 };
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+#[cfg(feature = "rustls-tls")]
+use tokio::process::Command;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
-    process::Command,
     task::JoinHandle,
 };
 use tokio_rustls::TlsAcceptor;
-use turborepo_http::{Certificates, ClientConfig, Redirects};
+#[cfg(feature = "rustls-tls")]
+use turborepo_http::Certificates;
+use turborepo_http::{ClientConfig, Redirects};
 
+#[cfg(feature = "rustls-tls")]
 const P521_SERVER: &[u8] = include_bytes!("fixtures/p521-server.pem");
+#[cfg(feature = "rustls-tls")]
 const P521_CA_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/p521-ca.pem");
 const KEY: &[u8] = include_bytes!("fixtures/server-key.pem");
 
@@ -90,6 +95,7 @@ impl Local {
         })
     }
 
+    #[cfg(feature = "rustls-tls")]
     fn https_url(&self) -> String {
         format!("https://localhost:{}/artifact", self.addr.port())
     }
@@ -181,6 +187,7 @@ async fn the_configured_timeout_ends_a_stalled_request() -> TestResult {
 /// process provider can verify the P-521 chain those roots sign. Both run in a
 /// child process: the parent owns the server, and the child owns the
 /// environment the client reads.
+#[cfg(feature = "rustls-tls")]
 #[tokio::test]
 async fn bundled_certificates_trust_the_roots_in_ssl_cert_file() -> TestResult {
     let Ok(url) = std::env::var("TURBO_HTTP_TEST_URL") else {
