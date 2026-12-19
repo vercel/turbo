@@ -184,6 +184,7 @@ echo "host-node-ran:$*"
         &root.join("turbo.json"),
         true,
         Some(f.owned.home()),
+        &crate::Env::capture(),
         context,
     )
     .unwrap()

@@ -432,6 +432,7 @@ mod test {
             repo_root.clone(),
             "1.0.0",
             ColorConfig::new(false),
+            crate::Env::capture(),
         );
 
         let result = link::link(&mut base, None, false, false).await;
@@ -630,6 +631,7 @@ mod test {
             repo_root.clone(),
             "1.0.0",
             ColorConfig::new(false),
+            crate::Env::capture(),
         );
 
         link::link(&mut base, None, true, false).await?;
