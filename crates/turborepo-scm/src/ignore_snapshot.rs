@@ -21,6 +21,7 @@ use crate::GitCli;
 /// `config --path --get core.excludesFile` — so a linked worktree and a custom
 /// `core.excludesFile` are honored instead of being assumed to live at fixed
 /// paths under `.git` and in the user's XDG config.
+#[derive(Clone)]
 pub struct IgnoreSnapshot {
     root: PathBuf,
     /// Per-directory `.gitignore` matchers, keyed by the directory that holds
@@ -98,6 +99,43 @@ impl IgnoreSnapshot {
             };
             current = parent;
         }
+    }
+
+    /// Adds newly discovered `.gitignore` files to the snapshot, returning
+    /// `true` if any added matcher contains whitelist (negation) rules.
+    pub fn add_gitignores(&mut self, gitignore_paths: &[&str]) -> bool {
+        let mut has_whitelists = false;
+        for rel in gitignore_paths {
+            let path = self.root.join(rel);
+            if !path.exists() {
+                continue;
+            }
+            let Some(dir) = path.parent().map(Path::to_path_buf) else {
+                continue;
+            };
+            let mut builder = GitignoreBuilder::new(&dir);
+            add_gitignore_lines(&mut builder, &path);
+            if let Ok(matcher) = builder.build()
+                && !matcher.is_empty()
+            {
+                has_whitelists |= matcher.num_whitelists() > 0;
+                self.matchers.insert(dir, Arc::new(matcher));
+            }
+        }
+        has_whitelists
+    }
+
+    /// Evaluates whether `path` is ignored using the full ancestor chain
+    /// followed by `info/exclude` and the global excludes file.
+    pub fn is_ignored_path(&self, path: &Path, is_dir: bool) -> bool {
+        let mut chain = Vec::new();
+        let parent = if is_dir {
+            path
+        } else {
+            path.parent().unwrap_or(&self.root)
+        };
+        self.ancestor_chain(parent, &mut chain);
+        self.is_ignored(&chain, path, is_dir)
     }
 
     /// Apply git's precedence rules to a chain of ancestor matchers ordered
