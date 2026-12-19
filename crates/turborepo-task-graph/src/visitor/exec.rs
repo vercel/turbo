@@ -15,7 +15,7 @@ use turborepo_task_executor::{
     DryRunExecutor, TaskErrorCollector, TaskExecutor, TaskWarningCollector,
 };
 use turborepo_task_id::TaskId;
-use turborepo_types::{RunOptsHashInfo, RunOptsInfo};
+use turborepo_types::RunOptsInfo;
 
 use super::{
     Visitor,
@@ -92,7 +92,7 @@ pub struct ExecContextFactory<'a, R> {
     command_factory: CommandFactory<'a>,
 }
 
-impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> ExecContextFactory<'a, R> {
+impl<'a, R: RunOptsInfo + Sync> ExecContextFactory<'a, R> {
     pub fn new(
         visitor: &'a Visitor<'a, R>,
         errors: Arc<Mutex<Vec<TaskError>>>,
