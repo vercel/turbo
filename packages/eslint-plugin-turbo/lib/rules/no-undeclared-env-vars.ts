@@ -43,6 +43,17 @@ const packageJsonDepCache = new Map<string, Set<string>>();
 // lint pass), while subsequent lint runs still pick up config changes.
 const CONFIG_VALIDATION_INTERVAL_MS = 1_000;
 
+// Vite inlines these `import.meta.env` keys at build time. They are not
+// environment variables, so there is nothing to declare in turbo.json.
+// https://vite.dev/guide/env-and-mode#built-in-constants
+const VITE_BUILT_IN_ENV_KEYS = new Set([
+  "BASE_URL",
+  "MODE",
+  "DEV",
+  "PROD",
+  "SSR"
+]);
+
 export interface RuleContextWithOptions extends Rule.RuleContext {
   options: Array<{
     cwd?: string;
@@ -393,8 +404,12 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
     filePath
   );
 
-  const checkKey = (node: Node, envKey?: string) => {
+  const checkKey = (node: Node, envKey?: string, fromImportMetaEnv = false) => {
     if (!envKey) {
+      return {};
+    }
+
+    if (fromImportMetaEnv && VITE_BUILT_IN_ENV_KEYS.has(envKey)) {
       return {};
     }
 
@@ -460,8 +475,9 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
 
   return {
     MemberExpression(node) {
+      const fromImportMetaEnv = isImportMetaEnv(node);
       // we only care about complete process env declarations and non-computed keys
-      if (isProcessEnv(node) || isImportMetaEnv(node)) {
+      if (isProcessEnv(node) || fromImportMetaEnv) {
         // we're doing something with process.env
         if (!isComputed(node)) {
           // destructuring from process.env
@@ -469,7 +485,7 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
             const values = node.parent.id.properties.values();
             for (const item of Array.from(values)) {
               if ("key" in item && "name" in item.key) {
-                checkKey(node.parent, item.key.name);
+                checkKey(node.parent, item.key.name, fromImportMetaEnv);
               }
             }
           }
@@ -479,7 +495,7 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
             "property" in node.parent &&
             "name" in node.parent.property
           ) {
-            checkKey(node.parent, node.parent.property.name);
+            checkKey(node.parent, node.parent.property.name, fromImportMetaEnv);
           }
         } else if (
           "property" in node.parent &&
@@ -487,7 +503,7 @@ function create(context: RuleContextWithOptions): Rule.RuleListener {
           typeof node.parent.property.value === "string"
         ) {
           // If we're indexing by a literal, we can check it
-          checkKey(node.parent, node.parent.property.value);
+          checkKey(node.parent, node.parent.property.value, fromImportMetaEnv);
         }
       }
     }
