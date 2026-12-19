@@ -3,8 +3,8 @@
 //! This module contains the core task execution infrastructure, including:
 //! - `TaskExecutor`: Executes a single task with caching, output handling, and
 //!   error collection
-//! - Provider traits for abstracting dependencies (hash tracking, errors,
-//!   warnings)
+//! - `TaskErrorCollector` and `TaskWarningCollector`: The run's error and
+//!   warning lists, shared with each executor
 //! - Result types (`ExecOutcome`, `SuccessOutcome`, `InternalError`)
 
 use std::{
@@ -20,6 +20,7 @@ use tokio::sync::oneshot;
 use tracing::{Instrument, error};
 use turbopath::AnchoredSystemPathBuf;
 use turborepo_cache::CacheHitMetadata;
+use turborepo_engine::{TaskError, TaskWarning};
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
 use turborepo_process::{ChildExit, ChildStdin, Command, ProcessManager};
 use turborepo_run_cache::TaskCache;
@@ -189,22 +190,74 @@ pub struct CacheRecord {
 }
 
 // =============================================================================
-// Provider Traits
+// Collectors
 // =============================================================================
 
-/// Provider trait for collecting task errors.
-pub trait TaskErrorCollector: Clone + Send {
-    /// Push an error from a spawn failure.
-    fn push_spawn_error(&self, task_id: String, error: std::io::Error);
-
-    /// Push an error from task execution.
-    fn push_execution_error(&self, task_id: String, command: String, exit_code: i32);
+/// The task errors a run collected, shared with the executors it creates.
+///
+/// Clones share one list, so every task of a run reports into the same place.
+#[derive(Clone, Default)]
+pub struct TaskErrorCollector {
+    errors: Arc<Mutex<Vec<TaskError>>>,
 }
 
-/// Provider trait for collecting task warnings.
-pub trait TaskWarningCollector: Clone + Send {
+impl TaskErrorCollector {
+    /// Push an error from a spawn failure.
+    pub fn push_spawn_error(&self, task_id: String, error: std::io::Error) {
+        self.push(TaskError::from_spawn(task_id, error));
+    }
+
+    /// Push an error from task execution.
+    pub fn push_execution_error(&self, task_id: String, command: String, exit_code: i32) {
+        self.push(TaskError::from_execution(task_id, command, exit_code));
+    }
+
+    fn push(&self, error: TaskError) {
+        self.errors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(error);
+    }
+
+    /// Move the collected errors out, leaving the list empty.
+    ///
+    /// A watch-mode run spawns persistent tasks that outlive the visit and can
+    /// still hold a clone of the collector, so the list is drained rather than
+    /// reclaimed from the last reference.
+    pub fn take(&self) -> Vec<TaskError> {
+        std::mem::take(
+            &mut *self
+                .errors
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+}
+
+/// The task warnings a run collected, shared with the executors it creates.
+#[derive(Clone, Default)]
+pub struct TaskWarningCollector {
+    warnings: Arc<Mutex<Vec<TaskWarning>>>,
+}
+
+impl TaskWarningCollector {
     /// Create and push a warning for missing platform env vars, if applicable.
-    fn push_platform_env_warning(&self, task_id: &str, missing_vars: Vec<String>);
+    pub fn push_platform_env_warning(&self, task_id: &str, missing_vars: Vec<String>) {
+        if let Some(warning) = TaskWarning::new(task_id, missing_vars) {
+            self.warnings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(warning);
+        }
+    }
+
+    /// The warnings collected so far.
+    pub fn warnings(&self) -> Vec<TaskWarning> {
+        self.warnings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
 }
 
 // =============================================================================
@@ -217,10 +270,11 @@ pub trait TaskWarningCollector: Clone + Send {
 /// - Saving to cache on success
 /// - Reporting errors and warnings
 ///
-/// It uses the concrete `TaskCache` from turborepo-run-cache but is generic
-/// over the error and warning collectors and the task-access hook to allow
-/// different implementations.
-pub struct TaskExecutor<E, W, A> {
+/// It uses the concrete `TaskCache` from turborepo-run-cache and the run's
+/// error and warning collectors, and is generic over the task-access hook so
+/// that automatic caching works without this crate depending on
+/// `turborepo-task-access`.
+pub struct TaskExecutor<A> {
     // Task identification
     pub task_id: TaskId<'static>,
     pub task_id_for_display: String,
@@ -243,21 +297,16 @@ pub struct TaskExecutor<E, W, A> {
     // Cache
     pub task_cache: TaskCache,
 
-    // Providers
-    pub errors: E,
-    pub warnings: W,
+    // Collectors
+    pub errors: TaskErrorCollector,
+    pub warnings: TaskWarningCollector,
     pub task_access: A,
 
     // Platform env validation
     pub platform_env: PlatformEnv,
 }
 
-impl<E, W, A> TaskExecutor<E, W, A>
-where
-    E: TaskErrorCollector,
-    W: TaskWarningCollector,
-    A: TaskAccessProvider,
-{
+impl<A: TaskAccessProvider> TaskExecutor<A> {
     /// Execute the task.
     ///
     /// This is the main entry point for task execution. It:
@@ -878,5 +927,43 @@ mod tests {
         ] {
             assert!(!should_save_outputs_after_execute(&result));
         }
+    }
+
+    #[test]
+    fn task_errors_from_every_executor_reach_one_list() {
+        let errors = TaskErrorCollector::default();
+        let executor_errors = errors.clone();
+        executor_errors.push_spawn_error("web#build".to_owned(), std::io::Error::other("no shell"));
+        errors.push_execution_error("web#build".to_owned(), "next build".to_owned(), 2);
+
+        let collected = errors.take();
+        assert_eq!(collected.len(), 2);
+        assert_eq!(collected[0].task_id(), "web#build");
+        assert!(matches!(
+            collected[0].cause(),
+            turborepo_engine::TaskErrorCause::Spawn { .. }
+        ));
+        assert_eq!(collected[1].exit_code(), Some(2));
+        assert!(errors.take().is_empty(), "taking drains the list");
+    }
+
+    #[test]
+    fn platform_env_warnings_are_shared_and_read_back() {
+        let warnings = TaskWarningCollector::default();
+        let executor_warnings = warnings.clone();
+        executor_warnings.push_platform_env_warning("web#build", Vec::new());
+        assert!(
+            warnings.warnings().is_empty(),
+            "a task with no missing variables has no warning"
+        );
+
+        executor_warnings.push_platform_env_warning("web#build", vec!["TURBO_TOKEN".to_owned()]);
+        let collected = warnings.warnings();
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].task_id(), "web#build");
+        assert_eq!(
+            collected[0].missing_platform_env(),
+            &["TURBO_TOKEN".to_owned()]
+        );
     }
 }

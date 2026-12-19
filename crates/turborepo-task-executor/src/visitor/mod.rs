@@ -1,12 +1,13 @@
 mod command;
 mod exec;
+mod recursive_invocation;
 
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     error::Error as StdError,
     fmt,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use convert_case::{Case, Casing};
@@ -14,10 +15,11 @@ use exec::ExecContextFactory;
 use futures::{StreamExt, stream::FuturesUnordered};
 use itertools::Itertools;
 use miette::{Diagnostic, NamedSource, SourceSpan};
+pub use recursive_invocation::command_invokes_turbo;
 use tokio::{sync::mpsc, task::JoinError};
 use tracing::{Instrument, Span, debug};
 use turbopath::{AnchoredSystemPath, AnchoredSystemPathBuf};
-use turborepo_engine::{ExecuteError, ExecutionOptions, Message, TaskError, TaskNode, TaskWarning};
+use turborepo_engine::{ExecuteError, ExecutionOptions, Message, TaskError, TaskNode};
 use turborepo_env::{EnvironmentVariableMap, platform::PlatformEnv};
 use turborepo_errors::TURBO_SITE;
 use turborepo_log::grouping::{GroupingLayer, GroupingMode};
@@ -28,10 +30,6 @@ use turborepo_run_cache::{RunCache, TaskCacheContext};
 use turborepo_run_context::RepoContext;
 use turborepo_run_summary::{self as summary, GlobalHashSummary, RunTracker, TaskTracker};
 use turborepo_scm::{OidHash, RepoGitIndex};
-use turborepo_task_access::TaskAccess;
-use turborepo_task_executor::{
-    InternalError as TaskInternalError, TaskOutput, command_invokes_turbo,
-};
 use turborepo_task_hash::{
     DeferredHashInputs, Error as TaskHashError, GlobalHashes, HashConfig, PackageInputsHashes,
     TaskHashRequest, TaskHasher,
@@ -44,10 +42,13 @@ use turborepo_types::{EnvMode, ResolvedLogOrder, ResolvedLogPrefix, RunOptsInfo}
 use turborepo_ui::{ColorSelector, sender::UISender};
 use wax::Program;
 
-use crate::{Engine, ExecConfig};
+use crate::{
+    Engine, ExecConfig, InternalError as TaskInternalError, TaskAccessProvider, TaskErrorCollector,
+    TaskOutput, TaskWarningCollector,
+};
 
 // This holds the whole world
-pub struct Visitor<'a, R> {
+pub struct Visitor<'a, R, A> {
     color_cache: ColorSelector,
     dry: bool,
     global_env_mode: EnvMode,
@@ -58,14 +59,14 @@ pub struct Visitor<'a, R> {
     exec: ExecConfig<'a>,
     run_cache: Arc<RunCache>,
     run_tracker: RunTracker,
-    task_access: &'a TaskAccess,
+    task_access: &'a A,
     task_hasher: TaskHasher<'a>,
     _repo_index: Option<&'a RepoGitIndex>,
     is_watch: bool,
     ui_sender: Option<UISender>,
-    warnings: Arc<Mutex<Vec<TaskWarning>>>,
+    warnings: TaskWarningCollector,
     micro_frontends_configs: Option<&'a MicrofrontendsConfigs>,
-    managed_environment: Option<Arc<dyn turborepo_task_executor::ManagedEnvironment>>,
+    managed_environment: Option<Arc<dyn crate::ManagedEnvironment>>,
 }
 
 #[derive(Debug, thiserror::Error, Diagnostic)]
@@ -158,7 +159,7 @@ pub enum Error {
     #[error("Unable to find package manager binary: {0}")]
     Which(#[from] which::Error),
     #[error(transparent)]
-    CommandProvider(#[from] turborepo_task_executor::CommandProviderError),
+    CommandProvider(#[from] crate::CommandProviderError),
 }
 
 #[derive(Debug)]
@@ -234,11 +235,8 @@ type DependencyOutputHashes = (
     HashSet<TaskId<'static>>,
 );
 
-impl<'a, R: RunOptsInfo + Sync> Visitor<'a, R> {
-    pub fn with_managed_environment(
-        mut self,
-        tools: Arc<dyn turborepo_task_executor::ManagedEnvironment>,
-    ) -> Self {
+impl<'a, R: RunOptsInfo + Sync, A: TaskAccessProvider> Visitor<'a, R, A> {
+    pub fn with_managed_environment(mut self, tools: Arc<dyn crate::ManagedEnvironment>) -> Self {
         self.managed_environment = Some(tools);
         self
     }
@@ -251,7 +249,7 @@ impl<'a, R: RunOptsInfo + Sync> Visitor<'a, R> {
         repo: &'a RepoContext,
         run_cache: Arc<RunCache>,
         run_tracker: RunTracker,
-        task_access: &'a TaskAccess,
+        task_access: &'a A,
         run_opts: &'a R,
         exec: ExecConfig<'a>,
         hash_config: HashConfig,
@@ -743,7 +741,7 @@ impl<'a, R: RunOptsInfo + Sync> Visitor<'a, R> {
             tokio::spawn(engine.execute(ExecutionOptions::new(false, concurrency), node_sender))
         };
         let mut tasks = FuturesUnordered::new();
-        let errors = Arc::new(Mutex::new(Vec::new()));
+        let errors = TaskErrorCollector::default();
         let span = Span::current();
 
         let factory = ExecContextFactory::new(self, errors.clone(), self.manager.clone(), &engine)?;
@@ -1129,18 +1127,9 @@ impl<'a, R: RunOptsInfo + Sync> Visitor<'a, R> {
         // Write out the traced-config.json file if we have one
         self.task_access.save().await;
 
-        let errors = match Arc::try_unwrap(errors) {
-            Ok(mutex) => mutex
-                .into_inner()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-            Err(arc) => {
-                // In watch mode, fire-and-forget persistent tasks may still
-                // hold references. Drain the collected errors from the mutex.
-                std::mem::take(&mut *arc.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
-            }
-        };
-
-        Ok(errors)
+        // Move the errors out of the collector. In watch mode, fire-and-forget
+        // persistent tasks may still hold a clone of it.
+        Ok(errors.take())
     }
 
     /// Finishes visiting the tasks, creates the run summary, and either
@@ -1172,9 +1161,8 @@ impl<'a, R: RunOptsInfo + Sync> Visitor<'a, R> {
         let ui = repo.color_config;
 
         // output any warnings that we collected while running tasks
-        if let Ok(warnings) = self.warnings.lock()
-            && !warnings.is_empty()
-        {
+        let warnings = self.warnings.warnings();
+        if !warnings.is_empty() {
             turborepo_log::warn(
                 turborepo_log::Source::turbo(turborepo_log::Subsystem::Run),
                 "finished with warnings",
@@ -1183,7 +1171,7 @@ impl<'a, R: RunOptsInfo + Sync> Visitor<'a, R> {
 
             PlatformEnv::output_header(global_env_mode == EnvMode::Strict, ui);
 
-            for warning in warnings.iter() {
+            for warning in &warnings {
                 PlatformEnv::output_for_task(
                     warning.missing_platform_env().to_owned(),
                     warning.task_id(),
