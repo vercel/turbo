@@ -146,6 +146,7 @@ async fn coordinator_coalesces_classified_events_before_starting_real_tasks() {
         None,
         &TurboSubscriber::new_with_verbosity(0, &color),
         0,
+        None,
     )
     .await
     .unwrap();

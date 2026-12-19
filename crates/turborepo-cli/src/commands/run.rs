@@ -1,4 +1,4 @@
-use std::{env, future::Future, sync::Arc};
+use std::{future::Future, sync::Arc};
 
 use tracing::Instrument;
 use turborepo_api_client::SharedHttpClient;
@@ -55,6 +55,7 @@ pub async fn run(
     query_server: Option<Arc<dyn QueryServer>>,
     subscriber: &TurboSubscriber,
     verbosity: u8,
+    global_warning: Option<String>,
 ) -> Result<i32, run::Error> {
     let managed = managed::activate(&base)?;
     let signal = get_signal()?;
@@ -81,13 +82,12 @@ pub async fn run(
 
     sinks.init_logger();
 
-    if let Ok(message) = env::var(turborepo_shim::GLOBAL_WARNING_ENV_VAR) {
+    if let Some(message) = global_warning {
         turborepo_log::warn(
             turborepo_log::Source::turbo(turborepo_log::Subsystem::Shim),
             message,
         )
         .emit();
-        unsafe { env::remove_var(turborepo_shim::GLOBAL_WARNING_ENV_VAR) };
     }
 
     // When verbosity is active, redirect tracing to a file before build()

@@ -212,6 +212,15 @@ pub(crate) struct RunHashInputs {
     task_hashes: OnceLock<Arc<TaskHashes>>,
 }
 
+fn hash_config(run_opts: &turborepo_run_opts::RunOpts) -> turborepo_task_hash::HashConfig {
+    turborepo_task_hash::HashConfig {
+        framework_inference: run_opts.framework_inference,
+        single_package: run_opts.single_package,
+        env_mode: run_opts.env_mode,
+        pass_through_args: run_opts.pass_through_args.clone(),
+    }
+}
+
 impl RunHashInputs {
     /// Hash and hash reason for every task in the run's Task Graph.
     fn task_hashes(&self, run: &Run) -> Result<Arc<TaskHashes>, Error> {
@@ -230,7 +239,7 @@ impl RunHashInputs {
         let engine = &run.execution.engine;
         let mut task_hasher = TaskHasher::new(
             self.package_inputs_hashes.clone(),
-            &run.execution.opts.run_opts,
+            hash_config(&run.execution.opts.run_opts),
             &run.execution.env_at_execution_start,
             &self.global_hashes,
             run.repo_root(),
@@ -247,7 +256,6 @@ impl RunHashInputs {
         let mut order = toposort(graph, None).map_err(|_| Error::TaskGraphCycle)?;
         order.reverse();
 
-        let global_env_mode = run.execution.opts.run_opts.env_mode;
         let mut hashes = HashMap::with_capacity(order.len());
         let mut deferred = HashSet::new();
         for node in order {
@@ -265,7 +273,6 @@ impl RunHashInputs {
                 .pkg_dep_graph()
                 .package_task_context(&package_name)
                 .ok_or(Error::MissingTaskGraphEntry)?;
-            let env_mode = definition.env_mode.unwrap_or(global_env_mode);
 
             // A task with inputs that only exist after its dependencies run
             // is hashed at execution time, as a dry run reports it.
@@ -287,7 +294,6 @@ impl RunHashInputs {
                     hash: Some(task_hasher.calculate_task_hash(
                         task_id,
                         definition,
-                        env_mode,
                         &package_context,
                         &dependency_set,
                         telemetry,
@@ -343,6 +349,17 @@ fn remote_cache_status_message(status: RemoteCacheStatus, api_url: &str) -> (Str
                 RemoteCacheDisabledReason::RequestedWithoutCredentials => {
                     "Remote caching disabled (remote cache requested \u{2014} set TURBO_TOKEN and \
                      TURBO_TEAM, or run \"turbo login\" and \"turbo link\")"
+                        .to_string()
+                }
+                RemoteCacheDisabledReason::VercelDpopLogin => {
+                    "Remote caching disabled (Vercel CLI is using a device-bound DPoP login \
+                     \u{2014} run \"turbo login\" to create a Turborepo session)"
+                        .to_string()
+                }
+                RemoteCacheDisabledReason::RequestedWithVercelDpopLogin => {
+                    "Remote caching disabled (remote cache requested \u{2014} Vercel CLI is using \
+                     a device-bound DPoP login; run \"turbo login\" and \"turbo link\", or set \
+                     TURBO_TOKEN and TURBO_TEAM)"
                         .to_string()
                 }
             };
@@ -1546,6 +1563,7 @@ impl Run {
             &self.execution.task_access,
             run_opts,
             exec,
+            hash_config(run_opts),
             hash_inputs.package_inputs_hashes.clone(),
             &self.execution.env_at_execution_start,
             &hash_inputs.global_hashes,
@@ -2270,6 +2288,33 @@ mod tests {
             (
                 "Remote caching disabled (remote cache requested — set TURBO_TOKEN and \
                  TURBO_TEAM, or run \"turbo login\" and \"turbo link\")"
+                    .to_string(),
+                false,
+            )
+        );
+        assert_eq!(
+            remote_cache_status_message(
+                RemoteCacheStatus::Disabled(RemoteCacheDisabledReason::VercelDpopLogin),
+                "https://cache.example.com",
+            ),
+            (
+                "Remote caching disabled (Vercel CLI is using a device-bound DPoP login — run \
+                 \"turbo login\" to create a Turborepo session)"
+                    .to_string(),
+                false,
+            )
+        );
+        assert_eq!(
+            remote_cache_status_message(
+                RemoteCacheStatus::Disabled(
+                    RemoteCacheDisabledReason::RequestedWithVercelDpopLogin
+                ),
+                "https://cache.example.com",
+            ),
+            (
+                "Remote caching disabled (remote cache requested — Vercel CLI is using a \
+                 device-bound DPoP login; run \"turbo login\" and \"turbo link\", or set \
+                 TURBO_TOKEN and TURBO_TEAM)"
                     .to_string(),
                 false,
             )

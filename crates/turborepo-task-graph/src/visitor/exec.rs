@@ -14,9 +14,8 @@ use turborepo_task_access::TaskAccess;
 use turborepo_task_executor::{
     DryRunExecutor, TaskErrorCollector, TaskExecutor, TaskWarningCollector,
 };
-use turborepo_task_hash::TaskHashTracker;
 use turborepo_task_id::TaskId;
-use turborepo_types::{RunOptsHashInfo, RunOptsInfo};
+use turborepo_types::RunOptsInfo;
 
 use super::{
     Visitor,
@@ -74,15 +73,11 @@ impl TaskWarningCollector for TaskWarningCollectorWrapper {
 }
 
 /// Type alias for the concrete TaskExecutor used by task graph execution.
-pub type ExecContext = TaskExecutor<
-    TaskHashTracker,
-    TaskErrorCollectorWrapper,
-    TaskWarningCollectorWrapper,
-    TaskAccess,
->;
+pub type ExecContext =
+    TaskExecutor<TaskErrorCollectorWrapper, TaskWarningCollectorWrapper, TaskAccess>;
 
 /// Type alias for the concrete DryRunExecutor used by task graph execution.
-pub type DryRunExecContext = DryRunExecutor<TaskHashTracker>;
+pub type DryRunExecContext = DryRunExecutor;
 
 /// Factory for creating task execution contexts.
 ///
@@ -97,7 +92,7 @@ pub struct ExecContextFactory<'a, R> {
     command_factory: CommandFactory<'a>,
 }
 
-impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> ExecContextFactory<'a, R> {
+impl<'a, R: RunOptsInfo + Sync> ExecContextFactory<'a, R> {
     pub fn new(
         visitor: &'a Visitor<'a, R>,
         errors: Arc<Mutex<Vec<TaskError>>>,
@@ -204,7 +199,6 @@ impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> ExecContextFactory<'a, R> {
             is_github_actions: self.visitor.exec.is_github_actions,
             pretty_prefix,
             task_cache,
-            hash_tracker: self.visitor.task_hasher.task_hash_tracker(),
             errors: TaskErrorCollectorWrapper::from_arc(self.errors.clone()),
             warnings: TaskWarningCollectorWrapper::from_arc(self.visitor.warnings.clone()),
             task_access,
@@ -220,7 +214,6 @@ impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> ExecContextFactory<'a, R> {
         DryRunExecutor {
             task_id,
             task_cache,
-            hash_tracker: self.visitor.task_hasher.task_hash_tracker(),
         }
     }
 

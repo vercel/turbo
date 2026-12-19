@@ -6,10 +6,10 @@ pub use login::*;
 pub use logout::*;
 use rand::distr::{Alphanumeric, SampleString};
 pub use sso::*;
-use tracing::warn;
-use turbopath::AbsoluteSystemPath;
+use tracing::{debug, warn};
 #[cfg(test)]
 use turbopath::AbsoluteSystemPathBuf;
+use turbopath::{AbsoluteSystemPath, MAX_CONFIG_FILE_BYTES};
 use turborepo_api_client::{Client, TokenClient};
 use turborepo_secret::Credential;
 use turborepo_types::ConfigurationSource;
@@ -140,6 +140,75 @@ fn generate_csrf_state() -> String {
     Alphanumeric.sample_string(&mut rand::rng(), CSRF_STATE_LENGTH)
 }
 
+/// Reports whether a Vercel CLI config directory has a device-bound DPoP
+/// login (`config.json` has `"dpopLogin": true`, or `credentials.json` exists).
+///
+/// Never reads `credentials.json` contents; DPoP key material stays private to
+/// Vercel CLI.
+pub fn has_vercel_dpop_login_in_dir(vercel_cli_dir: &AbsoluteSystemPath) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct VercelConfig {
+        #[serde(default)]
+        dpop_login: bool,
+    }
+
+    let config_path = vercel_cli_dir.join_component(crate::VERCEL_CONFIG_FILE);
+    let has_dpop_mark = match config_path.read_existing_to_string_bounded(MAX_CONFIG_FILE_BYTES) {
+        Ok(Some(contents)) => serde_json::from_str::<VercelConfig>(&contents)
+            .map(|cfg| cfg.dpop_login)
+            .unwrap_or_else(|err| {
+                debug!("Ignoring malformed Vercel CLI config at {config_path}: {err}");
+                false
+            }),
+        Ok(None) => false,
+        Err(err) => {
+            debug!("Ignoring unreadable Vercel CLI config at {config_path}: {err}");
+            false
+        }
+    };
+
+    if has_dpop_mark {
+        return true;
+    }
+
+    let credentials_path = vercel_cli_dir.join_component(crate::VERCEL_DPOP_CREDENTIALS_FILE);
+    credentials_path.try_exists().unwrap_or(false)
+}
+
+/// Observed state of Turborepo's dedicated `turborepo/auth.json` file.
+#[derive(Debug, Clone)]
+pub enum AuthFileState {
+    /// File is missing, empty, or malformed JSON.
+    AbsentOrInvalid,
+    /// File is valid JSON with no token (such as `{}` written by `turbo
+    /// logout`).
+    LoggedOut,
+    /// File is valid JSON containing a non-empty token.
+    Tokens(crate::AuthTokens),
+}
+
+/// Classifies `turborepo/auth.json` in one read so callers distinguish an
+/// explicit logout (`{}`) from a missing, truncated, or malformed file.
+pub fn read_auth_file_state(path: &AbsoluteSystemPath) -> Result<AuthFileState, Error> {
+    let Some(contents) = path.read_existing_to_string()? else {
+        return Ok(AuthFileState::AbsentOrInvalid);
+    };
+    if contents.trim().is_empty() {
+        return Ok(AuthFileState::AbsentOrInvalid);
+    }
+
+    match crate::Token::parse_auth_file_contents(path, &contents) {
+        Ok(tokens) if tokens.token.is_some() => Ok(AuthFileState::Tokens(tokens)),
+        Ok(_) => Ok(AuthFileState::LoggedOut),
+        Err(Error::InvalidTokenFileFormat { .. }) => {
+            warn!("Ignoring malformed Turbo auth file at {path}");
+            Ok(AuthFileState::AbsentOrInvalid)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExistingTokenSource {
     TurboAuth,
@@ -199,37 +268,48 @@ pub struct LogoutOptions<T> {
 // Device-flow sessions live in Turbo's auth.json. We still fall back to the
 // legacy config.json slot for non-OAuth tokens and older persisted sessions.
 fn load_auth_tokens(paths: &AuthPaths) -> Result<crate::AuthTokens, Error> {
+    let (tokens, _) = load_auth_tokens_with_logout_state(paths)?;
+    Ok(tokens)
+}
+
+fn load_auth_tokens_with_logout_state(
+    paths: &AuthPaths,
+) -> Result<(crate::AuthTokens, bool), Error> {
     let (Some(turbo_auth_path), Some(turbo_config_path)) =
         (paths.turbo_auth_path(), paths.turbo_config_path())
     else {
-        return Ok(crate::AuthTokens::default());
+        return Ok((crate::AuthTokens::default(), false));
     };
-    let turbo_auth_tokens = load_turbo_auth_tokens_from_paths(turbo_auth_path, turbo_config_path)?;
+    let (turbo_auth_tokens, turbo_auth_logged_out) =
+        load_turbo_auth_tokens_from_paths(turbo_auth_path, turbo_config_path)?;
     let Some(turbo_token) = turbo_auth_tokens.token.as_ref() else {
-        return Ok(turbo_auth_tokens);
+        return Ok((turbo_auth_tokens, turbo_auth_logged_out));
     };
 
     if turbo_auth_tokens.refresh_token.is_some() && turbo_auth_tokens.expires_at.is_some() {
-        return Ok(turbo_auth_tokens);
+        return Ok((turbo_auth_tokens, turbo_auth_logged_out));
     }
 
     if !turbo_token.is_saved_vercel() {
-        return Ok(turbo_auth_tokens);
+        return Ok((turbo_auth_tokens, turbo_auth_logged_out));
     }
     let vercel_auth_tokens = load_legacy_auth_tokens(Some(turbo_token))?;
     if vercel_auth_tokens.token.is_none() {
-        return Ok(turbo_auth_tokens);
+        return Ok((turbo_auth_tokens, turbo_auth_logged_out));
     }
 
-    Ok(crate::AuthTokens {
-        token: turbo_auth_tokens.token,
-        refresh_token: turbo_auth_tokens
-            .refresh_token
-            .or(vercel_auth_tokens.refresh_token),
-        expires_at: turbo_auth_tokens
-            .expires_at
-            .or(vercel_auth_tokens.expires_at),
-    })
+    Ok((
+        crate::AuthTokens {
+            token: turbo_auth_tokens.token,
+            refresh_token: turbo_auth_tokens
+                .refresh_token
+                .or(vercel_auth_tokens.refresh_token),
+            expires_at: turbo_auth_tokens
+                .expires_at
+                .or(vercel_auth_tokens.expires_at),
+        },
+        turbo_auth_logged_out,
+    ))
 }
 
 fn load_tokens_from_path(
@@ -262,17 +342,19 @@ fn path_contains_token(
 fn load_turbo_auth_tokens_from_paths(
     turbo_auth_path: &AbsoluteSystemPath,
     turbo_config_path: &AbsoluteSystemPath,
-) -> Result<crate::AuthTokens, Error> {
-    if let Some(tokens) = load_tokens_from_path(turbo_auth_path, "Turbo auth file")? {
-        return Ok(tokens);
-    }
+) -> Result<(crate::AuthTokens, bool), Error> {
+    let turbo_auth_logged_out = match read_auth_file_state(turbo_auth_path)? {
+        AuthFileState::Tokens(tokens) => return Ok((tokens, false)),
+        AuthFileState::LoggedOut => true,
+        AuthFileState::AbsentOrInvalid => false,
+    };
 
     let mut tokens =
         load_tokens_from_path(turbo_config_path, "Turbo config file")?.unwrap_or_default();
     tokens.token = tokens
         .token
         .map(|token| Credential::generic(token.expose().into()));
-    Ok(tokens)
+    Ok((tokens, turbo_auth_logged_out))
 }
 
 pub(crate) fn classify_existing_vercel_token(token: &str) -> Result<ExistingTokenSource, Error> {
@@ -319,6 +401,15 @@ fn load_legacy_auth_tokens(
         }
         Err(e) => return Err(e),
     };
+
+    if expected_token.is_none()
+        && legacy_auth_tokens.token.is_none()
+        && vercel_auth_path
+            .parent()
+            .is_some_and(has_vercel_dpop_login_in_dir)
+    {
+        debug!("Vercel CLI is using a device-bound DPoP login; skipping legacy auth.json fallback");
+    }
 
     if let Some(expected_token) = expected_token
         && legacy_auth_tokens
@@ -452,7 +543,7 @@ async fn get_token_with_refresh_inner(
     let Some(turbo_auth_path) = paths.turbo_auth_path() else {
         return Ok(None);
     };
-    let auth_tokens = load_auth_tokens(&paths)?;
+    let (auth_tokens, turbo_auth_logged_out) = load_auth_tokens_with_logout_state(&paths)?;
 
     if let Some(token) = &auth_tokens.token {
         if !token.is_saved_vercel() {
@@ -479,6 +570,8 @@ async fn get_token_with_refresh_inner(
         } else {
             Ok(Some(token.clone()))
         }
+    } else if turbo_auth_logged_out {
+        Ok(None)
     } else {
         exchange_legacy_auth_token(turbo_auth_path, None, allow_legacy_token_fallback).await
     }
@@ -543,9 +636,9 @@ mod tests {
     use turborepo_secret::{Credential, SecretString};
 
     use super::{
-        ExistingTokenSource, can_refresh_token, classify_existing_vercel_token,
-        get_token_with_refresh, is_vercel, load_auth_tokens, recover_token_after_forbidden,
-        should_skip_existing_token_for_login,
+        AuthFileState, ExistingTokenSource, can_refresh_token, classify_existing_vercel_token,
+        get_token_with_refresh, has_vercel_dpop_login_in_dir, is_vercel, load_auth_tokens,
+        read_auth_file_state, recover_token_after_forbidden, should_skip_existing_token_for_login,
     };
     use crate::{AuthDirs, AuthPaths, AuthTokens, Token, current_unix_time_secs};
 
@@ -930,6 +1023,78 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_get_token_with_refresh_does_not_resurrect_legacy_after_turbo_logout() {
+        let _lock = ENV_LOCK.lock().await;
+        let vercel_config_dir = create_mock_vercel_config_dir();
+        let turbo_config_dir = create_mock_turbo_config_dir();
+        let current_time = current_unix_time_secs();
+
+        let turbo_auth_path = turbo_token_paths(&turbo_config_dir)
+            .turbo_auth_path()
+            .expect("a Turbo config dir holds the auth file")
+            .to_owned();
+        turbo_auth_path.ensure_dir().unwrap();
+        turbo_auth_path.create_with_contents("{}").unwrap();
+        setup_auth_file(
+            &vercel_config_dir,
+            "legacy_auth_token",
+            Some("refresh_token_456"),
+            Some(current_time + 3600),
+        );
+
+        unsafe {
+            env::set_var("TURBO_CONFIG_DIR_PATH", turbo_config_dir.as_path());
+            env::set_var("VERCEL_CONFIG_DIR_PATH", vercel_config_dir.as_path());
+        }
+
+        let token = get_token_with_refresh().await.unwrap();
+        assert!(token.is_none());
+
+        unsafe {
+            env::remove_var("TURBO_CONFIG_DIR_PATH");
+            env::remove_var("VERCEL_CONFIG_DIR_PATH");
+        }
+    }
+
+    #[test]
+    fn test_read_auth_file_state_distinguishes_logout_from_malformed_and_empty() {
+        let dir = create_mock_turbo_config_dir();
+        let auth_path = dir.join_component("auth.json");
+
+        assert!(matches!(
+            read_auth_file_state(&auth_path).unwrap(),
+            AuthFileState::AbsentOrInvalid
+        ));
+
+        auth_path.create_with_contents("").unwrap();
+        assert!(matches!(
+            read_auth_file_state(&auth_path).unwrap(),
+            AuthFileState::AbsentOrInvalid
+        ));
+
+        auth_path.create_with_contents("{not-json").unwrap();
+        assert!(matches!(
+            read_auth_file_state(&auth_path).unwrap(),
+            AuthFileState::AbsentOrInvalid
+        ));
+
+        auth_path.create_with_contents("{}").unwrap();
+        assert!(matches!(
+            read_auth_file_state(&auth_path).unwrap(),
+            AuthFileState::LoggedOut
+        ));
+
+        auth_path
+            .create_with_contents(r#"{"token":"turbo-token"}"#)
+            .unwrap();
+        assert!(matches!(
+            read_auth_file_state(&auth_path).unwrap(),
+            AuthFileState::Tokens(tokens)
+                if tokens.token.as_ref().map(Credential::expose) == Some("turbo-token")
+        ));
+    }
+
     #[test]
     fn test_load_auth_tokens_backfills_matching_legacy_metadata() {
         let _lock = ENV_LOCK.blocking_lock();
@@ -1257,5 +1422,36 @@ mod tests {
             false,
             "https://cache.example.com"
         ));
+    }
+
+    #[test]
+    fn test_has_vercel_dpop_login_in_dir() {
+        let dir = create_mock_vercel_config_dir();
+        let cli_dir = dir.join_component("com.vercel.cli");
+        assert!(!has_vercel_dpop_login_in_dir(&cli_dir));
+
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        assert!(!has_vercel_dpop_login_in_dir(&cli_dir));
+
+        let config_path = cli_dir.join_component("config.json");
+        config_path
+            .create_with_contents(r#"{"dpopLogin": false}"#)
+            .unwrap();
+        assert!(!has_vercel_dpop_login_in_dir(&cli_dir));
+
+        config_path
+            .create_with_contents(r#"{"dpopLogin": true}"#)
+            .unwrap();
+        assert!(has_vercel_dpop_login_in_dir(&cli_dir));
+
+        config_path.create_with_contents("{not-json").unwrap();
+        assert!(!has_vercel_dpop_login_in_dir(&cli_dir));
+
+        let credentials_path = cli_dir.join_component("credentials.json");
+        credentials_path.create_with_contents("{}").unwrap();
+        assert!(has_vercel_dpop_login_in_dir(&cli_dir));
+
+        std::fs::remove_file(&config_path).unwrap();
+        assert!(has_vercel_dpop_login_in_dir(&cli_dir));
     }
 }

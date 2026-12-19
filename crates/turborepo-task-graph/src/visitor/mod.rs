@@ -33,14 +33,14 @@ use turborepo_task_executor::{
     InternalError as TaskInternalError, TaskOutput, command_invokes_turbo,
 };
 use turborepo_task_hash::{
-    DeferredHashInputs, Error as TaskHashError, GlobalHashes, PackageInputsHashes, TaskHashRequest,
-    TaskHasher,
+    DeferredHashInputs, Error as TaskHashError, GlobalHashes, HashConfig, PackageInputsHashes,
+    TaskHashRequest, TaskHasher,
 };
 use turborepo_task_id::TaskId;
 use turborepo_telemetry::events::{
     EventBuilder, TrackedErrors, generic::GenericEventBuilder, task::PackageTaskEventBuilder,
 };
-use turborepo_types::{EnvMode, ResolvedLogOrder, ResolvedLogPrefix, RunOptsHashInfo, RunOptsInfo};
+use turborepo_types::{EnvMode, ResolvedLogOrder, ResolvedLogPrefix, RunOptsInfo};
 use turborepo_ui::{ColorSelector, sender::UISender};
 use wax::Program;
 
@@ -59,7 +59,7 @@ pub struct Visitor<'a, R> {
     run_cache: Arc<RunCache>,
     run_tracker: RunTracker,
     task_access: &'a TaskAccess,
-    task_hasher: TaskHasher<'a, R>,
+    task_hasher: TaskHasher<'a>,
     _repo_index: Option<&'a RepoGitIndex>,
     is_watch: bool,
     ui_sender: Option<UISender>,
@@ -234,7 +234,7 @@ type DependencyOutputHashes = (
     HashSet<TaskId<'static>>,
 );
 
-impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> Visitor<'a, R> {
+impl<'a, R: RunOptsInfo + Sync> Visitor<'a, R> {
     pub fn with_managed_environment(
         mut self,
         tools: Arc<dyn turborepo_task_executor::ManagedEnvironment>,
@@ -254,6 +254,7 @@ impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> Visitor<'a, R> {
         task_access: &'a TaskAccess,
         run_opts: &'a R,
         exec: ExecConfig<'a>,
+        hash_config: HashConfig,
         package_inputs_hashes: PackageInputsHashes,
         env_at_execution_start: &'a EnvironmentVariableMap,
         global_hashes: &'a GlobalHashes,
@@ -270,7 +271,7 @@ impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> Visitor<'a, R> {
             let _span = tracing::info_span!("visitor_new").entered();
             let mut task_hasher = TaskHasher::new(
                 package_inputs_hashes,
-                run_opts,
+                hash_config,
                 env_at_execution_start,
                 global_hashes,
                 &repo.repo_root,
@@ -357,7 +358,7 @@ impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> Visitor<'a, R> {
             .task_definition(task_id)
             .ok_or(Error::MissingDefinition)?;
 
-        let task_env_mode = task_definition.env_mode.unwrap_or(self.global_env_mode);
+        let task_env_mode = self.task_hasher.task_env_mode(task_definition);
 
         let dependency_set = engine
             .dependencies(task_id)
@@ -371,15 +372,12 @@ impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> Visitor<'a, R> {
         let task_hash = self.task_hasher.calculate_task_hash(
             task_id,
             task_definition,
-            task_env_mode,
             &package_context,
             &dependency_set,
             task_hash_telemetry,
         )?;
 
-        let execution_env = self
-            .task_hasher
-            .env(task_id, task_env_mode, task_definition)?;
+        let execution_env = self.task_hasher.env(task_id, task_definition)?;
 
         Ok(PrecomputedTask::Ready {
             task_hash,
@@ -657,7 +655,6 @@ impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> Visitor<'a, R> {
                 let task_definition = engine
                     .task_definition(task_id)
                     .ok_or(Error::MissingDefinition)?;
-                let task_env_mode = task_definition.env_mode.unwrap_or(self.global_env_mode);
 
                 let dependency_set = engine
                     .dependencies(task_id)
@@ -686,7 +683,6 @@ impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> Visitor<'a, R> {
                         self.task_hasher.insert_deferred_hash(
                             task_id,
                             task_definition,
-                            task_env_mode,
                             &package_context,
                         )?;
                     }
@@ -839,8 +835,6 @@ impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> Visitor<'a, R> {
                             EnvironmentVariableMap::default(),
                         )
                     } else {
-                        let task_env_mode =
-                            task_definition.env_mode.unwrap_or(self.global_env_mode);
                         let dependency_set = match engine.dependencies(&info) {
                             Some(dependency_set) => dependency_set,
                             None => {
@@ -865,7 +859,6 @@ impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> Visitor<'a, R> {
                                 TaskHashRequest {
                                     task_id: &info,
                                     task_definition,
-                                    task_env_mode,
                                     package_context: &package_context,
                                     dependency_set: &dependency_set,
                                     telemetry: task_hash_telemetry,
@@ -890,7 +883,6 @@ impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> Visitor<'a, R> {
                             match self.task_hasher.calculate_task_hash(
                                 &info,
                                 task_definition,
-                                task_env_mode,
                                 &package_context,
                                 &dependency_set,
                                 task_hash_telemetry,
@@ -902,14 +894,13 @@ impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> Visitor<'a, R> {
                                 }
                             }
                         };
-                        let execution_env =
-                            match self.task_hasher.env(&info, task_env_mode, task_definition) {
-                                Ok(env) => env,
-                                Err(err) => {
-                                    dispatch_error = Some(Error::TaskHash(err));
-                                    break;
-                                }
-                            };
+                        let execution_env = match self.task_hasher.env(&info, task_definition) {
+                            Ok(env) => env,
+                            Err(err) => {
+                                dispatch_error = Some(Error::TaskHash(err));
+                                break;
+                            }
+                        };
                         if let Err(err) = self.precompute_unblocked_deferred_hashes(
                             &engine,
                             telemetry,
@@ -950,9 +941,20 @@ impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> Visitor<'a, R> {
                 true => {
                     let dry_run_exec_context =
                         factory.dry_run_exec_context(info.clone(), task_cache);
+                    let task_hash_tracker = self.task_hasher.task_hash_tracker();
+                    let tracker_task_id = info.clone();
                     let tracker = self.run_tracker.track_task(info.into_owned());
                     tasks.push(tokio::spawn(async move {
-                        dry_run_exec_context.execute_dry_run(tracker).await
+                        dry_run_exec_context
+                            .execute_dry_run(tracker)
+                            .await
+                            .map(|record| {
+                                task_hash_tracker.record_cache(
+                                    tracker_task_id,
+                                    record.hit,
+                                    record.expanded_outputs,
+                                )
+                            })
                     }));
                 }
                 false => {
@@ -1016,6 +1018,8 @@ impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> Visitor<'a, R> {
                         })
                         .collect::<Vec<_>>();
                     let manager = self.manager.clone();
+                    let task_hash_tracker = self.task_hasher.task_hash_tracker();
+                    let tracker_task_id = info.clone();
 
                     if self.is_watch && task_definition.persistent {
                         // In watch mode, persistent tasks are "fire-and-forget":
@@ -1045,7 +1049,13 @@ impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> Visitor<'a, R> {
                                 )
                                 .await;
                             manager.stop_tasks(&with_tasks).await;
-                            result
+                            result.map(|record| {
+                                task_hash_tracker.record_cache(
+                                    tracker_task_id,
+                                    record.hit,
+                                    record.expanded_outputs,
+                                )
+                            })
                         });
                     } else {
                         let tracker = self.run_tracker.track_task(info.into_owned());
@@ -1061,7 +1071,13 @@ impl<'a, R: RunOptsInfo + RunOptsHashInfo + Sync> Visitor<'a, R> {
                                 )
                                 .await;
                             manager.stop_tasks(&with_tasks).await;
-                            result
+                            result.map(|record| {
+                                task_hash_tracker.record_cache(
+                                    tracker_task_id,
+                                    record.hit,
+                                    record.expanded_outputs,
+                                )
+                            })
                         }));
                     }
                 }
