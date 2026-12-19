@@ -17,6 +17,9 @@ turborepo-types = { path = "../turborepo-types" }
 # Package graph types for command providers
 turborepo-repository = { path = "../turborepo-repository" }
 
+# Microfrontends configuration the command providers read
+turborepo-microfrontends-config = { path = "../turborepo-microfrontends-config" }
+
 # Cache
 turborepo-cache = { path = "../turborepo-cache" }
 turborepo-run-cache = { path = "../turborepo-run-cache" }
@@ -68,3 +71,4 @@ which = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
+turborepo-microfrontends = { workspace = true }

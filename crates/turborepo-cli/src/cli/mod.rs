@@ -46,7 +46,9 @@ pub use args::{
     OutputLogsModeArg, PrintEnv, QuerySubcommand, RunArgs, SetupArgs, TelemetryCommand,
     TraceAffectedArgs, TraceCommand, TraceWhyArgs, Verbosity,
 };
-pub(crate) use configuration::resolve_configuration_from_args;
+pub(crate) use configuration::{
+    resolve_configuration_from_args, resolve_configuration_from_args_and_root,
+};
 
 fn exit_with_heap_profile(code: i32) -> ! {
     #[cfg(feature = "heap-dhat")]
