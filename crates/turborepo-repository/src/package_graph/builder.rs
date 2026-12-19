@@ -1563,6 +1563,7 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             root_package_json,
             lockfile,
             javascript,
+            extra_contributors,
             repo_root,
             ..
         } = self;
@@ -1701,6 +1702,10 @@ impl<'a, T: PackageDiscovery + Send + Sync> BuildState<'a, ResolvedPackageManage
             task_contract_knowledge,
             change_knowledge,
             prune_knowledge,
+            resolution_diffs: extra_contributors
+                .iter()
+                .filter_map(|contributor| contributor.resolution_diff())
+                .collect(),
             // Single-package construction is always eager: every contributor
             // was fully discovered, so no scope is inventory-only.
             unloaded_scopes: BTreeMap::new(),
@@ -2065,6 +2070,7 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
             native_change_observations,
             native_prune_domains,
             root_package_json,
+            extra_contributors,
             unloaded_scopes,
             ..
         } = self;
@@ -2167,6 +2173,10 @@ impl<T: PackageDiscovery + Send + Sync> BuildState<'_, ResolvedLockfile, T> {
             task_contract_knowledge,
             change_knowledge,
             prune_knowledge,
+            resolution_diffs: extra_contributors
+                .iter()
+                .filter_map(|contributor| contributor.resolution_diff())
+                .collect(),
             unloaded_scopes,
         })
     }

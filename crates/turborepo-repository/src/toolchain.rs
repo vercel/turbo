@@ -659,6 +659,11 @@ pub trait RepositoryContributor: Send + Sync {
     fn discover_static_dependencies(&self) -> DiscoverStaticDependenciesFuture<'_> {
         Box::pin(async { Ok(None) })
     }
+
+    /// This contributor's comparison of its own changed resolution file.
+    fn resolution_diff(&self) -> Option<Arc<dyn crate::resolution_diff::ResolutionDiff>> {
+        None
+    }
 }
 
 pub type DiscoverStaticDependenciesFuture<'a> = Pin<
