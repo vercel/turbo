@@ -1,6 +1,5 @@
 use std::{
     collections::HashSet,
-    env,
     future::Future,
     ops::DerefMut as _,
     sync::{Arc, Mutex},
@@ -452,6 +451,10 @@ impl WatchClient {
         clippy::result_large_err,
         reason = "retain the structured watch-mode error type"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the watch client wires its long-lived collaborators at construction"
+    )]
     pub async fn new(
         base: RunBuilderInput,
         select_managed: ManagedSelector,
@@ -460,6 +463,7 @@ impl WatchClient {
         query_server: Option<Arc<dyn turborepo_query_api::QueryServer>>,
         subscriber: &TurboSubscriber,
         verbosity: u8,
+        global_warning: Option<String>,
     ) -> Result<Self, Error> {
         let signal = get_signal()?;
         let handler = SignalHandler::new(signal);
@@ -557,13 +561,12 @@ impl WatchClient {
         let sinks = LogSinks::new(base.color_config);
         sinks.init_logger();
 
-        if let Ok(message) = env::var(turborepo_shim::GLOBAL_WARNING_ENV_VAR) {
+        if let Some(message) = global_warning {
             turborepo_log::warn(
                 turborepo_log::Source::turbo(turborepo_log::Subsystem::Shim),
                 message,
             )
             .emit();
-            unsafe { env::remove_var(turborepo_shim::GLOBAL_WARNING_ENV_VAR) };
         }
 
         if verbosity > 0

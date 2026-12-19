@@ -345,6 +345,11 @@ pub struct ConfigurationOptions {
     /// turbo.json or `TURBO_LOG_FILE` env var.
     #[serde(rename = "logFile")]
     pub log_file: Option<LogFileConfig>,
+    /// True when no Turborepo or legacy Vercel auth token was found, the
+    /// resolved API URL is Vercel, and Vercel CLI has a device-bound DPoP
+    /// login.
+    #[serde(skip)]
+    pub vercel_dpop_login_detected: Option<bool>,
 }
 
 impl Merge for ConfigurationOptions {
@@ -358,7 +363,7 @@ impl Merge for ConfigurationOptions {
             remote_only, remote_cache_read_only, run_summary,
             allow_no_turbo_json, tui_scrollback_length, concurrency,
             no_update_notifier, agent_guidance, sso_login_callback_port, future_flags,
-            log_file; nested = experimental_observability
+            log_file, vercel_dpop_login_detected; nested = experimental_observability
         );
     }
 }
@@ -485,6 +490,10 @@ impl ConfigurationOptions {
 
     pub fn token(&self) -> Option<&str> {
         self.credential().map(Credential::expose)
+    }
+
+    pub fn vercel_dpop_login_detected(&self) -> bool {
+        self.vercel_dpop_login_detected.unwrap_or(false)
     }
 
     pub fn signature(&self) -> bool {
@@ -1944,5 +1953,79 @@ mod test {
             config.login_url_source(),
             Some(ConfigurationSource::Environment)
         );
+    }
+
+    #[test]
+    fn test_detects_vercel_dpop_login_only_when_unauthenticated_against_vercel() {
+        let tmp = TempDir::new().unwrap();
+        let root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+        let repo = root.join_component("repo");
+        repo.create_dir_all().unwrap();
+        let vercel_cli = root.join_component("com.vercel.cli");
+        vercel_cli.create_dir_all().unwrap();
+        vercel_cli
+            .join_component("config.json")
+            .create_with_contents(r#"{"dpopLogin": true}"#)
+            .unwrap();
+
+        let inputs = crate::ConfigurationFileInputs {
+            global_config_path: root.join_components(&["turborepo", "config.json"]),
+            global_auth_path: root.join_components(&["turborepo", "auth.json"]),
+            legacy_auth_path: Some(vercel_cli.join_component("auth.json")),
+        };
+
+        let unauthenticated = TurborepoConfigBuilder::new(&repo)
+            .build_with_inputs(HashMap::new(), inputs.clone())
+            .unwrap();
+        assert!(unauthenticated.token().is_none());
+        assert!(unauthenticated.vercel_dpop_login_detected());
+
+        let with_custom_api = TurborepoConfigBuilder::new(&repo)
+            .with_api_url(Some("https://cache.example.com".into()))
+            .build_with_inputs(HashMap::new(), inputs.clone())
+            .unwrap();
+        assert!(!with_custom_api.vercel_dpop_login_detected());
+
+        let with_env_token = TurborepoConfigBuilder::new(&repo)
+            .build_with_inputs(
+                HashMap::from([(OsString::from("TURBO_TOKEN"), OsString::from("env-token"))]),
+                inputs.clone(),
+            )
+            .unwrap();
+        assert!(!with_env_token.vercel_dpop_login_detected());
+
+        inputs.global_auth_path.ensure_dir().unwrap();
+        inputs
+            .global_auth_path
+            .create_with_contents(r#"{"token":"turbo-token"}"#)
+            .unwrap();
+        let with_turbo_auth = TurborepoConfigBuilder::new(&repo)
+            .build_with_inputs(HashMap::new(), inputs.clone())
+            .unwrap();
+        assert_eq!(with_turbo_auth.token(), Some("turbo-token"));
+        assert!(!with_turbo_auth.vercel_dpop_login_detected());
+
+        vercel_cli
+            .join_component("auth.json")
+            .create_with_contents(r#"{"token":"legacy-vercel-token"}"#)
+            .unwrap();
+        inputs.global_auth_path.create_with_contents("{}").unwrap();
+        let logged_out_turbo_auth = TurborepoConfigBuilder::new(&repo)
+            .build_with_inputs(HashMap::new(), inputs.clone())
+            .unwrap();
+        assert!(logged_out_turbo_auth.token().is_none());
+        assert!(logged_out_turbo_auth.vercel_dpop_login_detected());
+
+        for broken in ["", "{not-json"] {
+            inputs
+                .global_auth_path
+                .create_with_contents(broken)
+                .unwrap();
+            let with_broken_turbo_auth = TurborepoConfigBuilder::new(&repo)
+                .build_with_inputs(HashMap::new(), inputs.clone())
+                .unwrap();
+            assert_eq!(with_broken_turbo_auth.token(), Some("legacy-vercel-token"));
+            assert!(!with_broken_turbo_auth.vercel_dpop_login_detected());
+        }
     }
 }

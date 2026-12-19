@@ -75,6 +75,12 @@ pub enum RemoteCacheDisabledReason {
     /// The cache config (via `TURBO_CACHE` or `--cache`) explicitly requests
     /// remote caching, but no credentials are configured.
     RequestedWithoutCredentials,
+    /// A team is configured, no Turborepo token was found, and Vercel CLI is
+    /// using a device-bound DPoP login that Turborepo cannot reuse.
+    VercelDpopLogin,
+    /// Remote caching was explicitly requested without credentials, and Vercel
+    /// CLI is using a device-bound DPoP login.
+    RequestedWithVercelDpopLogin,
 }
 
 #[derive(Debug, Error)]
@@ -119,6 +125,10 @@ pub struct Opts {
     pub run_opts: RunOpts,
     pub runcache_opts: RunCacheOpts,
     pub scope_opts: ScopeOpts,
+    /// Source-control base ref resolved from configuration, when set.
+    pub scm_base: Option<String>,
+    /// Source-control head ref resolved from configuration, when set.
+    pub scm_head: Option<String>,
     pub tui_opts: TuiOpts,
     pub future_flags: FutureFlags,
     pub experimental_observability: Option<turborepo_config::ExperimentalObservabilityOptions>,
@@ -137,6 +147,16 @@ pub struct Opts {
 }
 
 impl Opts {
+    /// The base ref from configuration (`TURBO_SCM_BASE` or a config file).
+    pub fn scm_base(&self) -> Option<&str> {
+        self.scm_base.as_deref()
+    }
+
+    /// The head ref from configuration (`TURBO_SCM_HEAD` or a config file).
+    pub fn scm_head(&self) -> Option<&str> {
+        self.scm_head.as_deref()
+    }
+
     pub fn synthesize_command(&self) -> String {
         let mut cmd = format!("turbo run {}", self.run_opts.tasks.join(" "));
         for pattern in &self.scope_opts.filter_patterns {
@@ -208,6 +228,8 @@ impl Opts {
             cache_dir_result.path, cache_dir_result.is_shared_worktree
         );
 
+        let scm_base = config.scm_base().map(str::to_owned);
+        let scm_head = config.scm_head().map(str::to_owned);
         let inputs = OptsInputs {
             repo_root,
             run_selector,
@@ -218,7 +240,7 @@ impl Opts {
         };
         let run_opts = RunOpts::try_from(inputs)?;
         let cache_opts = CacheOpts::try_from(inputs)?;
-        let scope_opts = scope_opts_from_inputs(inputs)?;
+        let scope_opts = scope_opts_from_inputs(inputs, scm_base.as_deref(), scm_head.as_deref())?;
         let runcache_opts = RunCacheOpts::from(inputs);
         let api_client_opts = APIClientOpts::from(inputs);
         let repo_opts = RepoOpts::from(inputs);
@@ -229,18 +251,26 @@ impl Opts {
         let remote_cache_disabled_reason = if !cache_opts.cache.remote.should_use() {
             let is_linked = turborepo_api_client::is_linked(&api_auth);
             if !is_linked {
-                let has_token_env = std::env::var("TURBO_TOKEN")
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .is_some();
+                let has_token_env = config.credential().is_some()
+                    && std::env::var("TURBO_TOKEN")
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .is_some();
+                let has_team = team_id.is_some() || team_slug.is_some();
                 let user_requested_remote = config
                     .cache()
                     .map(|c| c.remote.should_use())
                     .unwrap_or(false);
                 if has_token_env {
                     Some(RemoteCacheDisabledReason::TokenWithoutTeam)
+                } else if config.vercel_dpop_login_detected() && has_team {
+                    Some(RemoteCacheDisabledReason::VercelDpopLogin)
                 } else if user_requested_remote {
-                    Some(RemoteCacheDisabledReason::RequestedWithoutCredentials)
+                    if config.vercel_dpop_login_detected() {
+                        Some(RemoteCacheDisabledReason::RequestedWithVercelDpopLogin)
+                    } else {
+                        Some(RemoteCacheDisabledReason::RequestedWithoutCredentials)
+                    }
                 } else {
                     Some(RemoteCacheDisabledReason::NotLinked)
                 }
@@ -269,6 +299,8 @@ impl Opts {
             run_opts,
             cache_opts,
             scope_opts,
+            scm_base,
+            scm_head,
             runcache_opts,
             api_client_opts,
             tui_opts,
@@ -562,7 +594,11 @@ fn parse_concurrency(concurrency_raw: &str) -> Result<u32, self::Error> {
     clippy::result_large_err,
     reason = "scope options preserve structured config errors"
 )]
-fn scope_opts_from_inputs(inputs: OptsInputs<'_>) -> Result<ScopeOpts, Error> {
+fn scope_opts_from_inputs(
+    inputs: OptsInputs<'_>,
+    scm_base: Option<&str>,
+    scm_head: Option<&str>,
+) -> Result<ScopeOpts, Error> {
     let pkg_inference_root = inputs
         .execution_selector
         .pkg_inference_root
@@ -570,14 +606,10 @@ fn scope_opts_from_inputs(inputs: OptsInputs<'_>) -> Result<ScopeOpts, Error> {
         .map(AnchoredSystemPathBuf::from_raw)
         .transpose()?;
 
-    let affected_range = inputs.execution_selector.affected.then(|| {
-        let scm_base = inputs.config.scm_base();
-        let scm_head = inputs.config.scm_head();
-        (
-            scm_base.map(|b| b.to_owned()),
-            scm_head.map(|h| h.to_string()),
-        )
-    });
+    let affected_range = inputs
+        .execution_selector
+        .affected
+        .then(|| (scm_base.map(str::to_owned), scm_head.map(str::to_owned)));
 
     Ok(ScopeOpts {
         global_deps: inputs.execution_selector.global_deps.clone(),
@@ -598,6 +630,7 @@ impl<'a> From<OptsInputs<'a>> for APIClientOpts {
         let team_slug = inputs.config.team_slug().map(|s| s.to_string());
         let login_url = inputs.config.login_url().to_string();
         let sso_login_callback_port = inputs.config.sso_login_callback_port();
+        let vercel_dpop_login_detected = inputs.config.vercel_dpop_login_detected();
 
         APIClientOpts {
             api_url,
@@ -611,6 +644,7 @@ impl<'a> From<OptsInputs<'a>> for APIClientOpts {
             login_url_source: inputs.config.login_url_source(),
             preflight,
             sso_login_callback_port,
+            vercel_dpop_login_detected,
         }
     }
 }
@@ -704,20 +738,6 @@ impl<'a> TryFrom<OptsInputs<'a>> for CacheOpts {
 }
 
 // Implement RunOptsInfo for RunOpts to allow use with turborepo-run-summary
-impl turborepo_types::RunOptsHashInfo for RunOpts {
-    fn framework_inference(&self) -> bool {
-        self.framework_inference
-    }
-
-    fn single_package(&self) -> bool {
-        self.single_package
-    }
-
-    fn pass_through_args(&self) -> &[String] {
-        &self.pass_through_args
-    }
-}
-
 impl RunOptsInfo for RunOpts {
     fn dry_run(&self) -> Option<DryRunMode> {
         self.dry_run
@@ -980,8 +1000,11 @@ mod test {
                 login_url_source: None,
                 preflight: false,
                 sso_login_callback_port: None,
+                vercel_dpop_login_detected: false,
             },
             scope_opts,
+            scm_base: None,
+            scm_head: None,
             run_opts,
             cache_opts,
             runcache_opts,
@@ -1354,5 +1377,64 @@ mod test {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn remote_cache_disabled_reason_surfaces_vercel_dpop_login() {
+        let tmp = TempDir::new().unwrap();
+        let repo_root = AbsoluteSystemPathBuf::try_from(tmp.path()).unwrap();
+
+        let unlinked_dpop = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector::default(),
+            ConfigurationOptions {
+                vercel_dpop_login_detected: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            unlinked_dpop.remote_cache_disabled_reason,
+            Some(crate::RemoteCacheDisabledReason::NotLinked)
+        );
+
+        let linked_dpop = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector::default(),
+            ConfigurationOptions {
+                team_id: Some("team_123".into()),
+                vercel_dpop_login_detected: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            linked_dpop.remote_cache_disabled_reason,
+            Some(crate::RemoteCacheDisabledReason::VercelDpopLogin)
+        );
+
+        let requested_dpop = Opts::new(
+            &repo_root,
+            &RunSelector::default(),
+            &ExecutionSelector::default(),
+            ConfigurationOptions {
+                cache: Some(turborepo_cache::CacheConfig {
+                    local: turborepo_cache::CacheActions::default(),
+                    remote: turborepo_cache::CacheActions {
+                        read: true,
+                        write: true,
+                    },
+                }),
+                vercel_dpop_login_detected: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            requested_dpop.remote_cache_disabled_reason,
+            Some(crate::RemoteCacheDisabledReason::RequestedWithVercelDpopLogin)
+        );
     }
 }

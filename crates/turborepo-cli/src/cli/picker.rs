@@ -9,13 +9,15 @@ use turborepo_run_opts::Opts;
 use turborepo_signals::SignalHandler;
 use turborepo_ui::ColorConfig;
 
-pub(super) fn interactive() -> bool {
+use crate::env::Env;
+
+pub(super) fn interactive(env: &Env) -> bool {
     io::stdin().is_terminal()
         && turborepo_stdio::stdout().is_terminal()
         && turborepo_stdio::stderr().is_terminal()
-        && !turborepo_ci::is_ci()
-        && std::env::var("TERM").as_deref() != Ok("dumb")
-        && !(cfg!(windows) && std::env::var_os("__TURBO_WINDOWS_CTRL_C_FD").is_some())
+        && !env.ci()
+        && env.term() != Some("dumb")
+        && !(cfg!(windows) && env.var_os("__TURBO_WINDOWS_CTRL_C_FD").is_some())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

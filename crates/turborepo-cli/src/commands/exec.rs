@@ -13,6 +13,7 @@ use turborepo_ui::ColorConfig;
 use crate::{
     cli::{self, Args, PrintEnv},
     commands::{CommandBase, managed},
+    env::Env,
     get_version,
 };
 
@@ -64,12 +65,14 @@ pub fn run(
     args: &Args,
     command: &[OsString],
     color_config: ColorConfig,
+    env: &Env,
 ) -> Result<i32, cli::Error> {
     let base = CommandBase::new(
         args.clone(),
         repo_root.to_owned(),
         get_version(),
         color_config,
+        env,
     )?;
     if !base.opts.future_flags.experimental_setup {
         return Err(Error::Disabled.into());
@@ -96,12 +99,14 @@ pub fn print_env(
     args: &Args,
     format: PrintEnv,
     color_config: ColorConfig,
+    env: &Env,
 ) -> Result<i32, cli::Error> {
     let base = CommandBase::new(
         args.clone(),
         repo_root.to_owned(),
         get_version(),
         color_config,
+        env,
     )?;
     if !base.opts.future_flags.experimental_setup {
         return Err(Error::Disabled.into());
@@ -210,6 +215,9 @@ pub(crate) fn spawn(
         .args(arguments)
         .current_dir(cwd.as_std_path())
         .envs(overrides.iter());
+    if let Some(config_dirs) = turborepo_dirs::ConfigDirs::installed() {
+        config_dirs.apply_to_command(&mut child);
+    }
     let status = launch(child).map_err(|source| Error::Spawn {
         program: display(),
         source,
