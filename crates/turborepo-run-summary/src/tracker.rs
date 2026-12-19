@@ -1014,7 +1014,8 @@ mod tests {
             user: "user".to_string(),
             scm: serde_json::from_value(json!({ "type": "git", "sha": null, "branch": null }))
                 .expect("scm state deserializes"),
-            repo_root: AbsoluteSystemPath::new("/repo").expect("absolute path"),
+            repo_root: AbsoluteSystemPath::new(if cfg!(windows) { r"C:\repo" } else { "/repo" })
+                .expect("absolute path"),
             should_save: false,
             run_type: RunType::Real,
             observability_handle: None,
