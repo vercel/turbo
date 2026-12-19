@@ -97,6 +97,16 @@ impl ToolchainId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// This toolchain's key in a task's `command` map.
+    ///
+    /// `turbo.json` keys per-toolchain `command` defaults by canonical
+    /// toolchain id, so the key is the id itself. A scope still opts in to a
+    /// key separately from its provenance, because a producer may resolve the
+    /// commands of a toolchain other than its own.
+    pub fn into_command_map_key(self) -> Cow<'static, str> {
+        self.0
+    }
 }
 
 impl Default for ToolchainId {
