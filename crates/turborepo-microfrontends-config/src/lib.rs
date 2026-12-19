@@ -12,7 +12,6 @@ use turborepo_repository::{
     package_graph::{PackageGraph, PackageName},
     toolchain::ToolchainId,
 };
-use turborepo_task_executor::MfeConfigProvider;
 use turborepo_task_id::{TaskId, TaskName};
 use turborepo_turbo_json::{LoaderError, TurboJson, TurboJsonUpdater};
 
@@ -407,45 +406,6 @@ impl TurboJsonUpdater for MicrofrontendsConfigs {
         turbo_json: Result<TurboJson, LoaderError>,
     ) -> Result<TurboJson, Self::Error> {
         MicrofrontendsConfigs::update_turbo_json(self, package_name, turbo_json)
-    }
-}
-
-impl MfeConfigProvider for MicrofrontendsConfigs {
-    fn task_has_mfe_proxy(&self, task_id: &TaskId) -> bool {
-        MicrofrontendsConfigs::task_has_mfe_proxy(self, task_id)
-    }
-
-    fn dev_task_port(&self, task_id: &TaskId) -> Option<u16> {
-        MicrofrontendsConfigs::dev_task_port(self, task_id)
-    }
-
-    fn task_uses_turborepo_proxy(&self, task_id: &TaskId) -> bool {
-        MicrofrontendsConfigs::task_uses_turborepo_proxy(self, task_id)
-    }
-
-    fn has_dev_task<'a>(&self, task_ids: impl Iterator<Item = &'a TaskId<'static>>) -> bool {
-        MicrofrontendsConfigs::has_dev_task(self, task_ids)
-    }
-
-    fn should_use_turborepo_proxy(&self) -> bool {
-        MicrofrontendsConfigs::should_use_turborepo_proxy(self)
-    }
-
-    fn dev_tasks(&self, package_name: &str) -> Option<Vec<(TaskId<'static>, String)>> {
-        self.configs.get(package_name).map(|info| {
-            info.tasks
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect()
-        })
-    }
-
-    fn config_filename(&self, package_name: &str) -> Option<String> {
-        self.configs
-            .get(package_name)?
-            .path
-            .as_ref()
-            .map(|p| p.to_string())
     }
 }
 

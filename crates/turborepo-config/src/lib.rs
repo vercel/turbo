@@ -51,7 +51,7 @@ use turborepo_repository::{
 };
 use turborepo_scm::WorktreeInfo;
 use turborepo_secret::Credential;
-use turborepo_turbo_json::FutureFlags;
+use turborepo_turbo_json::{FutureFlags, RootConfig};
 /// Configuration file names, shared with the loader.
 pub use turborepo_types::{CONFIG_FILE, CONFIG_FILE_JSONC};
 use turborepo_types::{ConfigurationSource, EnvMode, LogOrder, UIMode};
@@ -821,6 +821,26 @@ impl TurborepoConfigBuilder {
         environment: HashMap<OsString, OsString>,
         file_inputs: Option<ConfigurationFileInputs>,
     ) -> Result<ConfigurationOptions, Error> {
+        self.build_with_optional_inputs_with_root(environment, file_inputs)
+            .map(|(config, _)| config)
+    }
+
+    /// Resolves configuration against an explicit environment snapshot and
+    /// explicit global config/auth file paths, returning the loaded root
+    /// configuration alongside the resolved settings.
+    pub fn build_with_inputs_and_root(
+        &self,
+        environment: HashMap<OsString, OsString>,
+        file_inputs: ConfigurationFileInputs,
+    ) -> Result<(ConfigurationOptions, Option<RootConfig>), Error> {
+        self.build_with_optional_inputs_with_root(environment, Some(file_inputs))
+    }
+
+    fn build_with_optional_inputs_with_root(
+        &self,
+        environment: HashMap<OsString, OsString>,
+        file_inputs: Option<ConfigurationFileInputs>,
+    ) -> Result<(ConfigurationOptions, Option<RootConfig>), Error> {
         let environment = environment
             .into_iter()
             .map(|(key, value)| (key.to_ascii_lowercase(), value))
@@ -864,7 +884,7 @@ impl TurborepoConfigBuilder {
         let env_var_config = EnvVars::new(&env_vars)?;
         let override_env_var_config = OverrideEnvVars::new(&env_vars)?;
 
-        let sources: [(ConfigurationSource, Box<dyn ResolvedConfigurationOptions>); 6] = [
+        let sources: [(ConfigurationSource, Box<dyn ResolvedConfigurationOptions>); 5] = [
             (ConfigurationSource::Cli, Box::new(&self.override_config)),
             (ConfigurationSource::Environment, Box::new(env_var_config)),
             (
@@ -873,7 +893,6 @@ impl TurborepoConfigBuilder {
             ),
             (ConfigurationSource::LocalConfig, Box::new(local_config)),
             (ConfigurationSource::GlobalConfig, Box::new(&global_config)),
-            (ConfigurationSource::TurboJson, Box::new(turbo_json)),
         ];
 
         let mut config = sources.into_iter().try_fold(
@@ -885,8 +904,18 @@ impl TurborepoConfigBuilder {
                 Ok(acc)
             },
         )?;
+
+        // The shared turbo.json is the lowest-priority source, and its path is
+        // resolved from the already-merged higher-priority settings, so a
+        // `--root-turbo-json` flag or `TURBO_ROOT_TURBO_JSON` environment
+        // variable is honored before the file is read. Load the root config
+        // once and derive the settings from that loaded value.
+        let root_config = turbo_json.load_root_config(&config)?;
+        let turbo_options = TurboJsonReader::configuration_options_from_root(root_config.as_ref())?;
+        config.merge(turbo_options.with_url_sources(ConfigurationSource::TurboJson));
+
         config.merge(global_auth.get_configuration_options(&config)?);
-        Ok(config)
+        Ok((config, root_config))
     }
 }
 
